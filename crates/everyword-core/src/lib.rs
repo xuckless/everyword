@@ -7,7 +7,7 @@ pub mod style;
 
 pub use document::{
     Block, BlockId, BlockKind, CodeBlock, Document, HeaderFooter, ImageBlock, InlineRun, Margins,
-    PageSetup, TextFormat, ThreeColumnBand,
+    PageSetup, TemplateKind, TextFormat, ThreeColumnBand,
 };
 pub use image::{FitOutcome, ImageDimensions, SpaceBudget, check_image_fit};
 pub use style::{
@@ -19,6 +19,8 @@ pub use style::{
 pub enum CoreError {
     #[error("unknown style id: {0}")]
     UnknownStyle(String),
+    #[error("cannot delete built-in style: {0}")]
+    CannotDeleteBuiltInStyle(String),
     #[error("block not found: {0}")]
     BlockNotFound(u64),
     #[error("image dimensions must be positive, got {width}x{height}")]

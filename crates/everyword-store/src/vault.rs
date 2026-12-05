@@ -125,6 +125,39 @@ impl Vault {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
+    /// Lists saved global style set slugs in sorted order.
+    pub fn list_style_sets(&self) -> Result<Vec<String>, VaultError> {
+        let dir = self.root.join("styles");
+        let entries = fs::read_dir(&dir).map_err(|source| VaultError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        let mut slugs = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|source| VaultError::Io {
+                path: dir.clone(),
+                source,
+            })?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("json")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                slugs.push(stem.to_string());
+            }
+        }
+        slugs.sort();
+        Ok(slugs)
+    }
+
+    /// Default local vault path (`$HOME/.everyword` or temp fallback).
+    pub fn default_root() -> PathBuf {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(".everyword")
+    }
+
     fn document_path(&self, id: &str) -> PathBuf {
         self.root.join("documents").join(format!("{id}.ewd.json"))
     }
@@ -212,6 +245,7 @@ mod tests {
         vault.save_style_set("assignment-qa", &set)?;
         let loaded_set = vault.load_style_set("assignment-qa")?;
         assert_eq!(loaded_set, set);
+        assert_eq!(vault.list_style_sets()?, vec!["assignment-qa".to_string()]);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

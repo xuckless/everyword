@@ -56,6 +56,9 @@ pub struct AutoNumbering {
     pub prefix: String,
     pub suffix: String,
     pub format: NumberingFormat,
+    /// Optional style whose appearance resets this counter back to 0 (e.g., `heading-1`).
+    #[serde(default)]
+    pub reset_on: Option<StyleId>,
 }
 
 impl AutoNumbering {
@@ -332,6 +335,7 @@ impl StyleSet {
                 prefix: "Q".to_string(),
                 suffix: ". ".to_string(),
                 format: NumberingFormat::Decimal,
+                reset_on: Some(StyleId::new("heading-1")),
             }),
             decoration: BlockDecoration {
                 background_rgb: Some(0xeff6ff),
@@ -363,12 +367,154 @@ impl StyleSet {
         set
     }
 
+    /// Style Set for Technical Specs: `Step` auto-numbers (`Step 1:`) and resets under `Heading 1`,
+    /// plus a highlighted `Callout` style.
+    pub fn technical_spec_preset() -> Self {
+        let mut set = Self::default_presets();
+        set.name = "Technical Spec".to_string();
+
+        set.upsert(StyleDef {
+            id: StyleId::new("step"),
+            name: "Step".to_string(),
+            built_in: false,
+            font_family: "System".to_string(),
+            font_size_pt: 12.0,
+            font_weight: FontWeight::SemiBold,
+            line_height: 1.45,
+            space_before_pt: 10.0,
+            space_after_pt: 4.0,
+            text_rgb: 0x0f766e,
+            align: TextAlign::Left,
+            next_style: Some(StyleId::new("body")),
+            numbering: Some(AutoNumbering {
+                counter: "step".to_string(),
+                prefix: "Step ".to_string(),
+                suffix: ": ".to_string(),
+                format: NumberingFormat::Decimal,
+                reset_on: Some(StyleId::new("heading-1")),
+            }),
+            decoration: BlockDecoration::default(),
+        });
+
+        set.upsert(StyleDef {
+            id: StyleId::new("callout"),
+            name: "Callout".to_string(),
+            built_in: false,
+            font_family: "System".to_string(),
+            font_size_pt: 11.5,
+            font_weight: FontWeight::Medium,
+            line_height: 1.5,
+            space_before_pt: 8.0,
+            space_after_pt: 10.0,
+            text_rgb: 0x92400e,
+            align: TextAlign::Left,
+            next_style: Some(StyleId::new("body")),
+            numbering: None,
+            decoration: BlockDecoration {
+                background_rgb: Some(0xfffbeb),
+                left_accent_rgb: Some(0xd97706),
+                left_accent_pt: 3.0,
+                border_rgb: Some(0xfde68a),
+                border_pt: 1.0,
+                padding_pt: 10.0,
+            },
+        });
+
+        set
+    }
+
+    /// Style Set for Meeting Notes: `Action Item` auto-numbers (`AI-1`) and stays on `Action Item`.
+    pub fn meeting_notes_preset() -> Self {
+        let mut set = Self::default_presets();
+        set.name = "Meeting Notes".to_string();
+
+        set.upsert(StyleDef {
+            id: StyleId::new("action-item"),
+            name: "Action Item".to_string(),
+            built_in: false,
+            font_family: "System".to_string(),
+            font_size_pt: 11.5,
+            font_weight: FontWeight::Medium,
+            line_height: 1.45,
+            space_before_pt: 6.0,
+            space_after_pt: 4.0,
+            text_rgb: 0x1e3a8a,
+            align: TextAlign::Left,
+            next_style: Some(StyleId::new("action-item")),
+            numbering: Some(AutoNumbering {
+                counter: "action".to_string(),
+                prefix: "AI-".to_string(),
+                suffix: " · ".to_string(),
+                format: NumberingFormat::Decimal,
+                reset_on: Some(StyleId::new("heading-1")),
+            }),
+            decoration: BlockDecoration {
+                background_rgb: Some(0xf0f9ff),
+                left_accent_rgb: Some(0x0284c7),
+                left_accent_pt: 3.0,
+                border_rgb: None,
+                border_pt: 0.0,
+                padding_pt: 8.0,
+            },
+        });
+
+        set
+    }
+
     pub fn upsert(&mut self, style: StyleDef) {
         self.styles.insert(style.id.clone(), style);
     }
 
     pub fn get(&self, id: &StyleId) -> Option<&StyleDef> {
         self.styles.get(id)
+    }
+
+    pub fn get_mut(&mut self, id: &StyleId) -> Option<&mut StyleDef> {
+        self.styles.get_mut(id)
+    }
+
+    /// Creates a new custom style cloned from `base`, generating a unique slug [`StyleId`].
+    pub fn create_custom(
+        &mut self,
+        name: impl Into<String>,
+        base: &StyleId,
+    ) -> Result<StyleId, CoreError> {
+        let template = self
+            .styles
+            .get(base)
+            .ok_or_else(|| CoreError::UnknownStyle(base.0.clone()))?
+            .clone();
+        let name = name.into();
+        let slug = slugify(&name);
+        let mut candidate = StyleId::new(slug.clone());
+        let mut suffix = 2u32;
+        while self.styles.contains_key(&candidate) {
+            candidate = StyleId::new(format!("{slug}-{suffix}"));
+            suffix += 1;
+        }
+        self.styles.insert(
+            candidate.clone(),
+            StyleDef {
+                id: candidate.clone(),
+                name,
+                built_in: false,
+                ..template
+            },
+        );
+        Ok(candidate)
+    }
+
+    /// Removes a user-created style. Built-in styles cannot be deleted.
+    pub fn remove(&mut self, id: &StyleId) -> Result<StyleDef, CoreError> {
+        let Some(existing) = self.styles.get(id) else {
+            return Err(CoreError::UnknownStyle(id.0.clone()));
+        };
+        if existing.built_in {
+            return Err(CoreError::CannotDeleteBuiltInStyle(id.0.clone()));
+        }
+        self.styles
+            .remove(id)
+            .ok_or_else(|| CoreError::UnknownStyle(id.0.clone()))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &StyleDef> {
@@ -385,6 +531,26 @@ impl StyleSet {
             Some(next) if self.styles.contains_key(next) => Ok(next.clone()),
             _ => Ok(current.clone()),
         }
+    }
+}
+
+fn slugify(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_end_matches('-');
+    if trimmed.is_empty() {
+        "custom-style".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -433,8 +599,26 @@ mod tests {
                 prefix: prefix.to_string(),
                 suffix: suffix.to_string(),
                 format,
+                reset_on: None,
             };
             assert_eq!(rule.format_label(index), expected, "case: {name}");
         }
+    }
+
+    #[test]
+    fn custom_style_create_and_remove_rules() {
+        let mut set = StyleSet::default_presets();
+        let first = set.create_custom("Key Takeaway", &StyleId::new("body"));
+        assert_eq!(first, Ok(StyleId::new("key-takeaway")));
+
+        let duplicate = set.create_custom("Key Takeaway", &StyleId::new("body"));
+        assert_eq!(duplicate, Ok(StyleId::new("key-takeaway-2")));
+
+        assert_eq!(
+            set.remove(&StyleId::new("body")),
+            Err(CoreError::CannotDeleteBuiltInStyle("body".to_string()))
+        );
+        assert!(set.remove(&StyleId::new("key-takeaway")).is_ok());
+        assert!(set.get(&StyleId::new("key-takeaway")).is_none());
     }
 }
