@@ -1,11 +1,11 @@
 //! `everyword` application shell built the Parallax 0.6 way.
 //!
-//! Apple Pages-inspired facade with:
-//! - Unified frosted-glass top bar (draggable area, Format inspector toggle, Min/Max/Close)
-//! - Soft light-gray workspace with OS-natural rounded window corners
-//! - Real `ScrollView` scrolling (mouse wheel, trackpad, draggable scrollbar) on canvas & inspector
-//! - Real `TextField` live editing in every block + 3-column headers/footers, with `Enter`
-//!   automatically flowing to the style's `next_style` (e.g., `Question` -> `Answer`) and focusing it.
+//! Phase 1 Core Text Editing + Phase 2 Style Studio:
+//! - Wrapped multi-line paragraphs (`Chord::Plain` Enter splits/flows, Shift+Enter soft break)
+//! - Backspace at column 0 merges with previous paragraph at exact join caret offset
+//! - Up/Down arrow navigation across block boundaries
+//! - Inline formatting (Bold, Italic, Underline, Strikethrough, Inline Code) + Undo/Redo + Shortcuts
+//! - Unified frosted-glass top bar, formatting bar, scrollable canvas, and compact Pages Inspector.
 
 mod inspector;
 mod theme;
@@ -13,22 +13,42 @@ mod theme;
 use std::collections::BTreeMap;
 
 use everyword_core::{
-    Block, BlockId, BlockKind, Document, FontWeight, StyleDef, StyleId, TemplateKind, TextAlign,
+    Block, BlockId, BlockKind, Document, EditHistory, FontWeight, FormatFlag, StyleDef, StyleId,
+    TemplateKind, TextAlign, TextFormat,
 };
 use everyword_store::{SaveEvent, SaveState, Vault, transition_save_state};
+use parallax::ext::text_selection::Selection;
 use parallax::gpui::{
-    App, Bounds, ClickEvent, Context, Entity, FontWeight as GpuiFontWeight, Hsla, MouseButton,
-    MouseDownEvent, ScrollHandle, Subscription, TitlebarOptions, Window,
+    App, Bounds, ClickEvent, Context, Entity, FontWeight as GpuiFontWeight, Hsla, KeyBinding,
+    KeyDownEvent, MouseButton, MouseDownEvent, ScrollHandle, Subscription, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowOptions,
     div, prelude::*, px, rgb, size, transparent_black,
 };
-use parallax::widgets::text_field::{TextField, TextFieldEvent, TextFieldPart};
+use parallax::widgets::text_field::{Chord, TextField, TextFieldEvent, TextFieldPart};
 use parallax::widgets::{
     Appearance, Button, ButtonVariant, ControlSize, Root, ScrollView, Scrollbars, SegmentItem,
     SegmentedControl, Theme,
 };
 
 use crate::theme::{everyword_theme, frosted_backdrop};
+
+parallax::gpui::actions!(
+    everyword,
+    [
+        Undo,
+        Redo,
+        SaveDocument,
+        ToggleBold,
+        ToggleItalic,
+        ToggleUnderline,
+        ToggleStrikethrough,
+        ToggleInlineCode,
+        ApplyHeading1,
+        ApplyHeading2,
+        ApplyHeading3,
+        ApplyBody
+    ]
+);
 
 /// Explicit state enum for the right-side Apple Pages Inspector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +96,7 @@ enum BandSlot {
 /// Root view state for a single open document window.
 pub struct EditorShell {
     pub(crate) document: Document,
+    history: EditHistory,
     pub(crate) save_state: SaveState,
     inspector_tab: InspectorTab,
     inspector_open: bool,
@@ -119,7 +140,6 @@ impl EditorShell {
             block_fields.insert(block.id, field);
         }
 
-        // Focus the first question block so typing works immediately on launch.
         if let Some(id) = selected_block
             && let Some(field) = block_fields.get(&id)
         {
@@ -128,6 +148,7 @@ impl EditorShell {
 
         Self {
             document,
+            history: EditHistory::new(100),
             save_state: SaveState::Saved { revision: 1 },
             inspector_tab: InspectorTab::Styles,
             inspector_open: true,
@@ -211,56 +232,99 @@ impl EditorShell {
         let placeholder = if is_code { "Write code..." } else { "Type here..." };
         let ink_rgb = style.map(|s| s.text_rgb).unwrap_or(0x1f2937);
         let font_size = style.map(|s| s.font_size_pt).unwrap_or(11.5);
-        let weight = style.map(|s| map_weight(s.font_weight)).unwrap_or(GpuiFontWeight::NORMAL);
+        let base_weight = style
+            .map(|s| map_weight(s.font_weight))
+            .unwrap_or(GpuiFontWeight::NORMAL);
+        let inline_fmt = block_primary_format(block);
 
         let field = cx.new(|cx| {
             let mut tf = TextField::new(format!("block-input-{}", block_id.0), cx)
                 .placeholder(placeholder)
-                .part(TextFieldPart::Field, |s| {
-                    s.bg(transparent_black())
+                .part(TextFieldPart::Field, move |s| {
+                    let mut s = s
+                        .bg(if inline_fmt.inline_code {
+                            rgb(0xf3f4f6).into()
+                        } else {
+                            transparent_black()
+                        })
                         .border_0()
                         .px(px(0.))
-                        .py(px(2.))
+                        .py(px(2.));
+                    if inline_fmt.inline_code {
+                        s = s.px(px(4.)).rounded(px(4.));
+                    }
+                    s
                 })
                 .part(TextFieldPart::Input, move |s| {
-                    s.text_color(rgb(ink_rgb))
+                    let mut s = s
+                        .text_color(rgb(ink_rgb))
                         .text_size(px(font_size))
-                        .font_weight(weight)
+                        .font_weight(if inline_fmt.bold {
+                            GpuiFontWeight::BOLD
+                        } else {
+                            base_weight
+                        });
+                    if inline_fmt.italic {
+                        s = s.italic();
+                    }
+                    if inline_fmt.underline {
+                        s = s.underline();
+                    }
+                    if inline_fmt.strikethrough {
+                        s = s.line_through();
+                    }
+                    s
                 })
                 .part(TextFieldPart::Placeholder, |s| s.text_color(rgb(0x9ca3af)))
                 .part(TextFieldPart::Caret, |s| s.bg(rgb(0x2563eb)));
-            if is_code {
-                tf = tf.multi_line(2, Some(24), None);
-            }
+
+            // Paragraphs wrap naturally across lines; Enter splits/flows, Shift+Enter inserts newline.
+            // Code blocks keep Enter as newline.
+            tf = if is_code {
+                tf.multi_line(2, Some(28), None)
+            } else {
+                tf.multi_line(1, None, Some(Chord::Plain))
+            };
             tf.set_text(&initial, window, cx);
             tf
         });
 
-        let sub = cx.subscribe_in(&field, window, move |this, field, event: &TextFieldEvent, window, cx| {
-            match event {
-                TextFieldEvent::Focus => {
-                    this.selected_block = Some(block_id);
-                    if let Some(b) = this.document.blocks.iter().find(|b| b.id == block_id) {
-                        this.selected_style = b.style.clone();
+        let sub =
+            cx.subscribe_in(&field, window, move |this, field, event: &TextFieldEvent, window, cx| {
+                match event {
+                    TextFieldEvent::Focus => {
+                        this.selected_block = Some(block_id);
+                        if let Some(b) = this.document.blocks.iter().find(|b| b.id == block_id) {
+                            this.selected_style = b.style.clone();
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
+                    TextFieldEvent::Change => {
+                        let text = field.read(cx).text().to_string();
+                        let _ = this.document.set_block_text(block_id, text);
+                        this.mark_dirty(cx);
+                    }
+                    TextFieldEvent::Submit => {
+                        let offset = field.read(cx).selection().extent;
+                        this.split_block_and_focus(block_id, offset, window, cx);
+                    }
+                    _ => {}
                 }
-                TextFieldEvent::Change => {
-                    let text = field.read(cx).text().to_string();
-                    let _ = this.document.set_block_text(block_id, text);
-                    this.mark_dirty(cx);
-                }
-                TextFieldEvent::Submit => {
-                    this.insert_next_block_and_focus(block_id, window, cx);
-                }
-                _ => {}
-            }
-        });
+            });
         subs.push(sub);
         field
     }
 
     fn rebuild_all_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rebuild_all_fields_with_caret(None, window, cx);
+    }
+
+    fn rebuild_all_fields_with_caret(
+        &mut self,
+        caret: Option<(BlockId, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self._field_subs.clear();
         self.block_fields.clear();
         self.band_fields =
@@ -270,10 +334,157 @@ impl EditorShell {
             let field = Self::build_block_field(block, style, window, cx, &mut self._field_subs);
             self.block_fields.insert(block.id, field);
         }
-        if let Some(id) = self.selected_block
+
+        let target = caret
+            .map(|(id, off)| (id, Some(off)))
+            .or_else(|| self.selected_block.map(|id| (id, None)));
+        if let Some((id, offset)) = target
             && let Some(field) = self.block_fields.get(&id)
         {
-            field.update(cx, |tf, cx| tf.focus(window, cx));
+            field.update(cx, |tf, cx| {
+                tf.focus(window, cx);
+                if let Some(off) = offset {
+                    tf.set_selection(Selection::collapsed(off), window, cx);
+                }
+            });
+        }
+    }
+
+    fn split_block_and_focus(
+        &mut self,
+        block_id: BlockId,
+        byte_offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.history.record(self.document.clone());
+        if let Ok(new_id) = self.document.split_block_at(block_id, byte_offset) {
+            self.selected_block = Some(new_id);
+            if let Some(b) = self.document.blocks.iter().find(|b| b.id == new_id) {
+                self.selected_style = b.style.clone();
+            }
+            self.rebuild_all_fields_with_caret(Some((new_id, 0)), window, cx);
+            self.mark_dirty(cx);
+        }
+    }
+
+    fn handle_block_boundary_key(
+        &mut self,
+        block_id: BlockId,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers.control || event.keystroke.modifiers.platform {
+            return;
+        }
+        let Some(field) = self.block_fields.get(&block_id) else {
+            return;
+        };
+        let (sel, len) = {
+            let tf = field.read(cx);
+            (tf.selection(), tf.text().len())
+        };
+
+        match event.keystroke.key.as_str() {
+            "backspace" if sel.base == 0 && sel.extent == 0 => {
+                self.history.record(self.document.clone());
+                if let Ok(Some((prev_id, join_offset))) = self.document.merge_with_previous(block_id)
+                {
+                    self.selected_block = Some(prev_id);
+                    if let Some(b) = self.document.blocks.iter().find(|b| b.id == prev_id) {
+                        self.selected_style = b.style.clone();
+                    }
+                    self.rebuild_all_fields_with_caret(Some((prev_id, join_offset)), window, cx);
+                    self.mark_dirty(cx);
+                }
+            }
+            "up" if sel.base == 0 && sel.extent == 0 => {
+                self.focus_adjacent_block(block_id, -1, window, cx);
+            }
+            "down" if sel.base == len && sel.extent == len => {
+                self.focus_adjacent_block(block_id, 1, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn focus_adjacent_block(
+        &mut self,
+        block_id: BlockId,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.document.blocks.iter().position(|b| b.id == block_id) else {
+            return;
+        };
+        let Some(next_idx) = idx.checked_add_signed(delta) else {
+            return;
+        };
+        let Some(target) = self.document.blocks.get(next_idx) else {
+            return;
+        };
+        let target_id = target.id;
+        let target_style = target.style.clone();
+        if let Some(field) = self.block_fields.get(&target_id) {
+            let caret = if delta < 0 {
+                field.read(cx).text().len()
+            } else {
+                0
+            };
+            field.update(cx, |tf, cx| {
+                tf.focus(window, cx);
+                tf.set_selection(Selection::collapsed(caret), window, cx);
+            });
+            self.selected_block = Some(target_id);
+            self.selected_style = target_style;
+            cx.notify();
+        }
+    }
+
+    fn toggle_format_on_active(
+        &mut self,
+        flag: FormatFlag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(block_id) = self.selected_block else {
+            return;
+        };
+        let range = self
+            .block_fields
+            .get(&block_id)
+            .map(|f| {
+                let s = f.read(cx).selection();
+                s.base.min(s.extent)..s.base.max(s.extent)
+            })
+            .unwrap_or(0..0);
+        let caret = range.end;
+        self.history.record(self.document.clone());
+        if self
+            .document
+            .toggle_inline_format(block_id, range, flag)
+            .is_ok()
+        {
+            self.rebuild_all_fields_with_caret(Some((block_id, caret)), window, cx);
+            self.mark_dirty(cx);
+        }
+    }
+
+    fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prev) = self.history.undo(self.document.clone()) {
+            self.document = prev;
+            self.rebuild_all_fields(window, cx);
+            self.mark_dirty(cx);
+        }
+    }
+
+    fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(next) = self.history.redo(self.document.clone()) {
+            self.document = next;
+            self.rebuild_all_fields(window, cx);
+            self.mark_dirty(cx);
         }
     }
 
@@ -283,6 +494,7 @@ impl EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.history.record(self.document.clone());
         if let Ok(new_id) = self.document.insert_next_block_after(after_id)
             && let Some(new_block) = self.document.blocks.iter().find(|b| b.id == new_id).cloned()
         {
@@ -298,6 +510,7 @@ impl EditorShell {
     }
 
     fn insert_code_block_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history.record(self.document.clone());
         if let Ok(new_id) = self
             .document
             .push_code_block("rust", "// new code block", true)
@@ -327,6 +540,7 @@ impl EditorShell {
     ) {
         self.selected_style = id.clone();
         if let Some(block_id) = self.selected_block {
+            self.history.record(self.document.clone());
             let _ = self.document.set_block_style(block_id, id);
             self.rebuild_all_fields(window, cx);
             self.mark_dirty(cx);
@@ -342,6 +556,7 @@ impl EditorShell {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut StyleDef),
     ) {
+        self.history.record(self.document.clone());
         if let Some(def) = self.document.styles.get_mut(id) {
             f(def);
             self.rebuild_all_fields(window, cx);
@@ -434,6 +649,7 @@ impl EditorShell {
             return;
         };
         if let Ok(set) = vault.load_style_set(slug) {
+            self.history.record(self.document.clone());
             self.document.styles = set;
             self.status_note = Some(format!("Applied vault set '{slug}'"));
             self.rebuild_all_fields(window, cx);
@@ -447,6 +663,7 @@ impl EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.history.record(self.document.clone());
         self.document = Document::from_template(template);
         self.selected_block = self.document.blocks.first().map(|b| b.id);
         self.selected_style = self
@@ -497,6 +714,13 @@ impl EditorShell {
             SaveState::Failed { .. } => "Retry Save".to_string(),
         }
     }
+
+    fn active_format(&self) -> TextFormat {
+        self.selected_block
+            .and_then(|id| self.document.blocks.iter().find(|b| b.id == id))
+            .map(block_primary_format)
+            .unwrap_or_default()
+    }
 }
 
 impl Render for EditorShell {
@@ -518,6 +742,14 @@ impl Render for EditorShell {
             SaveState::Dirty { .. } | SaveState::Failed { .. }
         );
         let is_maximized = window.is_maximized();
+        let active_fmt = self.active_format();
+        let (words, chars) = self.document.word_and_char_count();
+        let active_style_name = self
+            .document
+            .styles
+            .get(&self.selected_style)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Body".to_string());
 
         let prefixes = self.document.resolved_prefixes();
         let view = cx.entity().clone();
@@ -532,10 +764,41 @@ impl Render for EditorShell {
             })
             .backdrop(bg_glass)
             .text_color(fg)
-            // Apple Pages-style unified top bar (46px): draggable title, actions, Format toggle, window controls
+            // Wire document-wide keyboard shortcuts (Pages / Google Docs standard)
+            .on_action(cx.listener(|this, _: &Undo, window, cx| this.undo(window, cx)))
+            .on_action(cx.listener(|this, _: &Redo, window, cx| this.redo(window, cx)))
+            .on_action(cx.listener(|this, _: &SaveDocument, _, cx| this.flush_save(cx)))
+            .on_action(cx.listener(|this, _: &ToggleBold, window, cx| {
+                this.toggle_format_on_active(FormatFlag::Bold, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleItalic, window, cx| {
+                this.toggle_format_on_active(FormatFlag::Italic, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleUnderline, window, cx| {
+                this.toggle_format_on_active(FormatFlag::Underline, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleStrikethrough, window, cx| {
+                this.toggle_format_on_active(FormatFlag::Strikethrough, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleInlineCode, window, cx| {
+                this.toggle_format_on_active(FormatFlag::InlineCode, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ApplyHeading1, window, cx| {
+                this.select_and_apply_style(StyleId::new("heading-1"), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ApplyHeading2, window, cx| {
+                this.select_and_apply_style(StyleId::new("heading-2"), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ApplyHeading3, window, cx| {
+                this.select_and_apply_style(StyleId::new("heading-3"), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ApplyBody, window, cx| {
+                this.select_and_apply_style(StyleId::new("body"), window, cx)
+            }))
+            // Unified top bar (44px): draggable title, actions, Format toggle, window controls
             .child(
                 div()
-                    .h(px(46.))
+                    .h(px(44.))
                     .px(px(12.))
                     .flex()
                     .items_center()
@@ -543,7 +806,6 @@ impl Render for EditorShell {
                     .backdrop(container_glass)
                     .border_b_1()
                     .border_color(border)
-                    // Draggable title & empty top-bar area (hold to drag, double-click to maximize)
                     .child(
                         div()
                             .id("titlebar-drag-area")
@@ -573,12 +835,11 @@ impl Render for EditorShell {
                                     .child(format!("· {}", self.document.styles.name)),
                             ),
                     )
-                    // Apple Pages-style center/right insertion & save actions
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(4.))
                             .child(
                                 Button::new("add-next-block")
                                     .size(ControlSize::Small)
@@ -634,9 +895,7 @@ impl Render for EditorShell {
                                     })),
                             ),
                     )
-                    // Hairline separator before window controls
                     .child(div().w(px(1.)).h(px(18.)).bg(border))
-                    // Minimize, Maximize/Restore, Close window controls
                     .child(
                         div()
                             .flex()
@@ -678,7 +937,90 @@ impl Render for EditorShell {
                             ),
                     ),
             )
-            // Main split: scrollable paginated canvas + collapsible fixed-width Format Inspector
+            // Compact Google Docs / Pages-style inline formatting bar (34px)
+            .child(
+                div()
+                    .h(px(34.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .backdrop(container_glass)
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                Button::new("fmt-undo")
+                                    .size(ControlSize::Small)
+                                    .variant(ButtonVariant::Ghost)
+                                    .accessibility_label("Undo")
+                                    .child("↶")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.undo(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("fmt-redo")
+                                    .size(ControlSize::Small)
+                                    .variant(ButtonVariant::Ghost)
+                                    .accessibility_label("Redo")
+                                    .child("↷")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.redo(window, cx);
+                                    })),
+                            )
+                            .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(border))
+                            .child(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(primary.opacity(0.14))
+                                    .text_xs()
+                                    .font_weight(GpuiFontWeight::MEDIUM)
+                                    .text_color(primary)
+                                    .child(active_style_name),
+                            )
+                            .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(border))
+                            .children(
+                                [
+                                    ("fmt-bold", "B", FormatFlag::Bold, active_fmt.bold),
+                                    ("fmt-italic", "I", FormatFlag::Italic, active_fmt.italic),
+                                    ("fmt-underline", "U", FormatFlag::Underline, active_fmt.underline),
+                                    ("fmt-strike", "S", FormatFlag::Strikethrough, active_fmt.strikethrough),
+                                    ("fmt-code", "</>", FormatFlag::InlineCode, active_fmt.inline_code),
+                                ]
+                                .into_iter()
+                                .map(|(id, label, flag, active)| {
+                                    Button::new(id)
+                                        .size(ControlSize::Small)
+                                        .variant(if active {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Ghost
+                                        })
+                                        .accessibility_label(format!("Toggle {flag:?}"))
+                                        .child(label)
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, window, cx| {
+                                                this.toggle_format_on_active(flag, window, cx);
+                                            },
+                                        ))
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(format!("{words} words · {chars} chars")),
+                    ),
+            )
+            // Main split: scrollable paginated canvas + collapsible Format Inspector
             .child(
                 div()
                     .flex_1()
@@ -686,7 +1028,6 @@ impl Render for EditorShell {
                     .overflow_hidden()
                     .flex()
                     .flex_row()
-                    // Scrollable paginated document canvas
                     .child(
                         div()
                             .flex_1()
@@ -715,20 +1056,17 @@ impl Render for EditorShell {
                                                     .shadow_md()
                                                     .border_1()
                                                     .border_color(border)
-                                                    // Apple Pages 1-inch margin feel (56px horizontal, 40px vertical)
                                                     .px(px(56.))
                                                     .py(px(40.))
                                                     .flex()
                                                     .flex_col()
                                                     .justify_between()
                                                     .gap(px(20.))
-                                                    // Editable 3-column Header (Apple Pages style)
                                                     .child(render_three_column_band(
                                                         &self.band_fields[0..3],
                                                         border,
                                                         true,
                                                     ))
-                                                    // Editable document body blocks
                                                     .child(
                                                         div()
                                                             .flex_1()
@@ -741,16 +1079,17 @@ impl Render for EditorShell {
                                                                     .iter()
                                                                     .zip(prefixes)
                                                                     .map(|(block, prefix)| {
+                                                                        let block_id = block.id;
                                                                         let style = self
                                                                             .document
                                                                             .styles
                                                                             .get(&block.style);
                                                                         let is_selected = self
                                                                             .selected_block
-                                                                            == Some(block.id);
+                                                                            == Some(block_id);
                                                                         let field = self
                                                                             .block_fields
-                                                                            .get(&block.id)
+                                                                            .get(&block_id)
                                                                             .cloned();
                                                                         render_block(
                                                                             block,
@@ -760,10 +1099,24 @@ impl Render for EditorShell {
                                                                             is_selected,
                                                                             primary,
                                                                         )
+                                                                        .capture_key_down(
+                                                                            cx.listener(
+                                                                                move |this,
+                                                                                      event: &KeyDownEvent,
+                                                                                      window,
+                                                                                      cx| {
+                                                                                    this.handle_block_boundary_key(
+                                                                                        block_id,
+                                                                                        event,
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            ),
+                                                                        )
                                                                     }),
                                                             ),
                                                     )
-                                                    // Editable 3-column Footer (Apple Pages style)
                                                     .child(render_three_column_band(
                                                         &self.band_fields[3..6],
                                                         border,
@@ -773,11 +1126,10 @@ impl Render for EditorShell {
                                     ),
                             ),
                     )
-                    // Collapsible Apple Pages fixed-width Format Inspector (272px, scrollable)
                     .when(self.inspector_open, |row| {
                         row.child(
                             div()
-                                .w(px(272.))
+                                .w(px(264.))
                                 .min_h(px(0.))
                                 .overflow_hidden()
                                 .backdrop(container_glass)
@@ -785,10 +1137,9 @@ impl Render for EditorShell {
                                 .border_color(border)
                                 .flex()
                                 .flex_col()
-                                // Fixed top segmented bar inside inspector
                                 .child(
                                     div()
-                                        .p(px(12.))
+                                        .p(px(10.))
                                         .border_b_1()
                                         .border_color(border)
                                         .child(
@@ -809,7 +1160,6 @@ impl Render for EditorShell {
                                                 }),
                                         ),
                                 )
-                                // Scrollable inspector body
                                 .child(
                                     div()
                                         .flex_1()
@@ -821,7 +1171,7 @@ impl Render for EditorShell {
                                                 .track_scroll(&self.inspector_scroll)
                                                 .scrollbar(Scrollbars::Auto)
                                                 .accessibility_label("Format inspector")
-                                                .child(div().p(px(12.)).child(
+                                                .child(div().p(px(10.)).child(
                                                     match self.inspector_tab {
                                                         InspectorTab::Styles => {
                                                             inspector::render_styles_tab(
@@ -846,6 +1196,13 @@ impl Render for EditorShell {
                     }),
             )
             .into_any_element()
+    }
+}
+
+fn block_primary_format(block: &Block) -> TextFormat {
+    match &block.kind {
+        BlockKind::Paragraph { runs } => runs.first().map(|r| r.format).unwrap_or_default(),
+        _ => TextFormat::default(),
     }
 }
 
@@ -913,14 +1270,14 @@ fn render_block(
     }
 
     if is_selected {
-        container = container.border_1().border_color(primary);
+        container = container.border_1().border_color(primary.opacity(0.45));
     }
 
     match &block.kind {
         BlockKind::Paragraph { .. } => {
-            let mut row = div().w_full().flex().flex_row().items_baseline().gap(px(4.));
+            let mut row = div().w_full().flex().flex_row().items_start().gap(px(4.));
             if let Some(p) = prefix {
-                row = row.child(div().flex_shrink_0().child(p.to_string()));
+                row = row.child(div().flex_shrink_0().pt(px(2.)).child(p.to_string()));
             }
             if let Some(tf) = field {
                 row = row.child(div().flex_1().min_w(px(0.)).child(tf));
@@ -956,9 +1313,24 @@ fn map_weight(weight: FontWeight) -> GpuiFontWeight {
     }
 }
 
-/// Initializes Parallax widgets and applies `everyword`'s unified frosted-glass theme.
+/// Initializes Parallax widgets, global editor keybindings, and `everyword`'s unified theme.
 pub fn launch(cx: &mut App) {
     parallax::widgets::init(cx);
+    cx.bind_keys([
+        KeyBinding::new("secondary-z", Undo, None),
+        KeyBinding::new("secondary-shift-z", Redo, None),
+        KeyBinding::new("secondary-y", Redo, None),
+        KeyBinding::new("secondary-s", SaveDocument, None),
+        KeyBinding::new("secondary-b", ToggleBold, None),
+        KeyBinding::new("secondary-i", ToggleItalic, None),
+        KeyBinding::new("secondary-u", ToggleUnderline, None),
+        KeyBinding::new("secondary-shift-x", ToggleStrikethrough, None),
+        KeyBinding::new("secondary-e", ToggleInlineCode, None),
+        KeyBinding::new("secondary-alt-1", ApplyHeading1, None),
+        KeyBinding::new("secondary-alt-2", ApplyHeading2, None),
+        KeyBinding::new("secondary-alt-3", ApplyHeading3, None),
+        KeyBinding::new("secondary-alt-0", ApplyBody, None),
+    ]);
     match parallax::platform::behaviour::current_behaviour() {
         Ok(behaviour) => everyword_theme(Appearance::Light, &behaviour).set(cx),
         Err(error) => log::error!("cannot resolve platform behaviour: {error}"),

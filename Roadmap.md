@@ -15,11 +15,11 @@ A strictly-typed, local-first document editor built with Rust and `xuckless/para
 - [x] Local-first vault foundation (`SaveState` machine + JSON persistence) and runnable Parallax 0.6 desktop shell showing the Apple Pages-inspired 3-column header/footer page canvas and style inspector.
 
 ## Phase 1 — Core Editing & Typography
-- [ ] Interactive block & inline text editing (caret, selection, copy/paste, IME support via Parallax/GPUI text system).
-- [ ] Rich inline formatting: bold, italic, underline, strikethrough, inline code, links, text & highlight colors.
-- [ ] Keyboard-driven style switching (e.g., `Cmd/Ctrl+Alt+1..3`, quick style picker) and automatic `Enter` flow transitions (`Question` → `Answer`).
-- [ ] Live 3-column header & footer editing (page numbers, document title, date tokens, custom text).
-- [ ] Multi-page flow & pagination engine (margins, page breaks, widow/orphan control).
+- [x] Interactive wrapped multi-line block editing (caret, selection, copy/paste, IME, Enter split/flow, Shift+Enter soft break, Backspace merge at column 0, Up/Down cross-block navigation, Undo/Redo).
+- [x] Inline formatting toggles & shortcuts (`Ctrl/Cmd+B/I/U`, Strikethrough, Inline Code) + formatting toolbar strip and live word/character counter.
+- [x] Keyboard-driven style switching (`Ctrl/Cmd+Alt+1..3` for Headings, `Ctrl/Cmd+Alt+0` for Body) and automatic `Enter` flow transitions (`Question` → `Answer`).
+- [x] Live 3-column header & footer editing (Left, Center, Right).
+- [ ] Sub-span rich text rendering (mixed bold/italic/links inside a single paragraph) & multi-page pagination engine (page breaks, widow/orphan control).
 
 ## Phase 2 — Custom Style Studio & Templates
 - [x] Full Apple Pages-style right Inspector for editing any preset or custom style live (typography, spacing, numbering, borders, accent bars, next-block flow).
