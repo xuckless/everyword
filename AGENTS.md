@@ -91,6 +91,8 @@ cargo test --workspace
 # Typecheck and lint everything
 cargo clippy --workspace --all-targets
 
-# Run the desktop app via Parallax CLI
-cargo parallax run --manifest-path crates/everyword-app/Cargo.toml
+# Run the desktop app (from workspace root, or via Parallax CLI inside crates/everyword-app)
+cargo run -p everyword-app
+# or (requires cargo-parallax ^0.6):
+(cd crates/everyword-app && cargo parallax run)
 ```
