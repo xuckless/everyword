@@ -2,41 +2,56 @@
 //!
 //! Design strategy: one unified cross-platform look built from Parallax's generic widget library
 //! (`Theme::neutral` transformed as data) with frosted glass `BackdropMaterial` on every container
-//! and window background. OS-native UI is reserved strictly for OS dialogs/pickers/functions.
+//! and window background, soft light-gray workspace (never pure OLED black), and OS-natural
+//! rounded window corners.
 
-use everyword_core::{Block, BlockKind, Document, FontWeight, StyleDef, StyleId, ThreeColumnBand};
-use everyword_store::{SaveEvent, SaveState, transition_save_state};
+mod inspector;
+mod theme;
+
+use everyword_core::{
+    Block, BlockId, BlockKind, Document, FontWeight, StyleDef, StyleId, TemplateKind, TextAlign,
+    ThreeColumnBand,
+};
+use everyword_store::{SaveEvent, SaveState, Vault, transition_save_state};
 use parallax::gpui::{
-    App, BackdropMaterial, Bounds, ClickEvent, Context, FontWeight as GpuiFontWeight, MouseButton,
+    App, Bounds, ClickEvent, Context, FontWeight as GpuiFontWeight, Hsla, MouseButton,
     MouseDownEvent, SharedString, Subscription, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowOptions,
     div, prelude::*, px, rgb, size,
 };
 use parallax::widgets::{
-    Appearance, Button, ButtonVariant, Card, ControlSize, Root, SegmentItem, SegmentedControl,
-    Theme,
+    Appearance, Button, ButtonVariant, ControlSize, Root, SegmentItem, SegmentedControl, Theme,
 };
+
+use crate::theme::{everyword_theme, frosted_backdrop};
 
 /// Explicit state enum for the right-side Apple Pages Inspector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InspectorTab {
     Styles,
-    Page,
+    Studio,
+    Templates,
 }
 
 impl InspectorTab {
-    const ALL: [(Self, &'static str); 2] = [(Self::Styles, "Styles"), (Self::Page, "Page")];
+    const ALL: [(Self, &'static str); 3] = [
+        (Self::Styles, "Styles"),
+        (Self::Studio, "Studio"),
+        (Self::Templates, "Templates"),
+    ];
 
     fn index(self) -> usize {
         match self {
             Self::Styles => 0,
-            Self::Page => 1,
+            Self::Studio => 1,
+            Self::Templates => 2,
         }
     }
 
     fn from_index(index: usize) -> Self {
         match index {
-            1 => Self::Page,
+            1 => Self::Studio,
+            2 => Self::Templates,
             _ => Self::Styles,
         }
     }
@@ -44,16 +59,27 @@ impl InspectorTab {
 
 /// Root view state for a single open document window.
 pub struct EditorShell {
-    document: Document,
-    save_state: SaveState,
+    pub(crate) document: Document,
+    pub(crate) save_state: SaveState,
     inspector_tab: InspectorTab,
-    selected_style: StyleId,
+    pub(crate) selected_style: StyleId,
+    selected_block: Option<BlockId>,
+    vault: Option<Vault>,
+    pub(crate) saved_style_sets: Vec<String>,
+    pub(crate) status_note: Option<String>,
     _appearance_sync: Option<Subscription>,
 }
 
 impl EditorShell {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let document = Document::sample_assignment();
+        let selected_block = document.blocks.get(1).map(|b| b.id);
+        let vault = Vault::open(Vault::default_root()).ok();
+        let saved_style_sets = vault
+            .as_ref()
+            .and_then(|v| v.list_style_sets().ok())
+            .unwrap_or_default();
+
         let appearance_sync = parallax::platform::behaviour::current_behaviour()
             .ok()
             .map(|row| {
@@ -67,12 +93,161 @@ impl EditorShell {
             save_state: SaveState::Saved { revision: 1 },
             inspector_tab: InspectorTab::Styles,
             selected_style: StyleId::new("question"),
+            selected_block,
+            vault,
+            saved_style_sets,
+            status_note: None,
             _appearance_sync: appearance_sync,
         }
     }
 
     fn mark_dirty(&mut self, cx: &mut Context<Self>) {
         self.save_state = transition_save_state(self.save_state.clone(), SaveEvent::Edited);
+        cx.notify();
+    }
+
+    pub(crate) fn select_and_apply_style(&mut self, id: StyleId, cx: &mut Context<Self>) {
+        self.selected_style = id.clone();
+        if let Some(block_id) = self.selected_block {
+            let _ = self.document.set_block_style(block_id, id);
+            self.mark_dirty(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn mutate_style(
+        &mut self,
+        id: &StyleId,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut StyleDef),
+    ) {
+        if let Some(def) = self.document.styles.get_mut(id) {
+            f(def);
+            self.mark_dirty(cx);
+        }
+    }
+
+    pub(crate) fn cycle_next_style(&mut self, id: &StyleId, cx: &mut Context<Self>) {
+        let ids: Vec<StyleId> = self.document.styles.iter().map(|s| s.id.clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let current_next = self
+            .document
+            .styles
+            .get(id)
+            .and_then(|s| s.next_style.clone());
+        let next = match current_next {
+            None => Some(ids[0].clone()),
+            Some(ref cur) => ids
+                .iter()
+                .position(|candidate| candidate == cur)
+                .and_then(|idx| ids.get(idx + 1).cloned()),
+        };
+        self.mutate_style(id, cx, |def| def.next_style = next);
+    }
+
+    pub(crate) fn create_custom_style_from_selection(&mut self, cx: &mut Context<Self>) {
+        let base = self.selected_style.clone();
+        let next_num = self.document.styles.iter().filter(|s| !s.built_in).count() + 1;
+        let name = format!("Custom Style {next_num}");
+        if let Ok(new_id) = self.document.styles.create_custom(name, &base) {
+            self.selected_style = new_id;
+            self.inspector_tab = InspectorTab::Studio;
+            self.status_note = Some("Created custom style".to_string());
+            self.mark_dirty(cx);
+        }
+    }
+
+    pub(crate) fn delete_selected_custom_style(&mut self, cx: &mut Context<Self>) {
+        let target = self.selected_style.clone();
+        if self.document.styles.remove(&target).is_ok() {
+            for block in &mut self.document.blocks {
+                if block.style == target {
+                    block.style = StyleId::new("body");
+                }
+            }
+            self.selected_style = StyleId::new("body");
+            self.status_note = Some("Deleted custom style".to_string());
+            self.mark_dirty(cx);
+        }
+    }
+
+    pub(crate) fn save_style_set_to_vault(&mut self, cx: &mut Context<Self>) {
+        let Some(vault) = &self.vault else {
+            self.status_note = Some("Local vault unavailable".to_string());
+            cx.notify();
+            return;
+        };
+        let slug = self
+            .document
+            .styles
+            .name
+            .to_lowercase()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+        match vault.save_style_set(&slug, &self.document.styles) {
+            Ok(_) => {
+                self.saved_style_sets = vault.list_style_sets().unwrap_or_default();
+                self.status_note = Some(format!("Saved style set '{slug}'"));
+            }
+            Err(err) => {
+                self.status_note = Some(format!("Vault error: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn load_style_set_from_vault(&mut self, slug: &str, cx: &mut Context<Self>) {
+        let Some(vault) = &self.vault else {
+            return;
+        };
+        if let Ok(set) = vault.load_style_set(slug) {
+            self.document.styles = set;
+            self.status_note = Some(format!("Applied vault set '{slug}'"));
+            self.mark_dirty(cx);
+        }
+    }
+
+    pub(crate) fn load_template(&mut self, template: TemplateKind, cx: &mut Context<Self>) {
+        self.document = Document::from_template(template);
+        self.selected_block = self.document.blocks.first().map(|b| b.id);
+        self.selected_style = self
+            .document
+            .blocks
+            .first()
+            .map(|b| b.style.clone())
+            .unwrap_or_else(|| StyleId::new("body"));
+        self.status_note = Some(format!("Loaded {} template", template.label()));
+        self.mark_dirty(cx);
+    }
+
+    fn flush_save(&mut self, cx: &mut Context<Self>) {
+        let rev = match self.save_state {
+            SaveState::Saved { revision }
+            | SaveState::Dirty { revision }
+            | SaveState::Saving { revision }
+            | SaveState::Failed { revision, .. } => revision,
+        };
+        self.save_state = transition_save_state(self.save_state.clone(), SaveEvent::FlushStarted);
+        let outcome = match &self.vault {
+            Some(vault) => vault.save_document(&self.document).map(|_| ()),
+            None => Ok(()),
+        };
+        self.save_state = match outcome {
+            Ok(()) => transition_save_state(
+                self.save_state.clone(),
+                SaveEvent::FlushSucceeded {
+                    flushed_revision: rev,
+                },
+            ),
+            Err(err) => transition_save_state(
+                self.save_state.clone(),
+                SaveEvent::FlushFailed {
+                    reason: err.to_string(),
+                },
+            ),
+        };
         cx.notify();
     }
 
@@ -92,14 +267,18 @@ impl Render for EditorShell {
             return div().child("Theme not initialized").into_any_element();
         };
 
-        let bg = theme.colors.muted;
+        let bg = theme.colors.background;
         let surface = theme.colors.surface;
         let fg = theme.colors.foreground;
         let muted_fg = theme.colors.muted_foreground;
         let border = theme.colors.border;
-        let bg_glass = frosted_backdrop(bg, 22., 0.16);
-        let container_glass = frosted_backdrop(surface, 18., 0.24);
-        let is_dirty = matches!(self.save_state, SaveState::Dirty { .. } | SaveState::Failed { .. });
+        let primary = theme.colors.primary;
+        let bg_glass = frosted_backdrop(bg, 22., 0.20);
+        let container_glass = frosted_backdrop(surface, 18., 0.28);
+        let is_dirty = matches!(
+            self.save_state,
+            SaveState::Dirty { .. } | SaveState::Failed { .. }
+        );
         let is_maximized = window.is_maximized();
 
         let prefixes = self.document.resolved_prefixes();
@@ -109,12 +288,16 @@ impl Render for EditorShell {
             .size_full()
             .flex()
             .flex_col()
+            .overflow_hidden()
+            .when(!is_maximized, |el| {
+                el.rounded(px(12.)).border_1().border_color(border)
+            })
             .backdrop(bg_glass)
             .text_color(fg)
             // Themed client-side top bar with frosted glass, draggable area & window controls
             .child(
                 div()
-                    .h(px(52.))
+                    .h(px(50.))
                     .px(px(14.))
                     .flex()
                     .items_center()
@@ -164,8 +347,19 @@ impl Render for EditorShell {
                                     .accessibility_label("Insert next block using flow rule")
                                     .child("+ Next Block")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        if let Some(last_id) = this.document.blocks.last().map(|b| b.id) {
-                                            let _ = this.document.insert_next_block_after(last_id);
+                                        let anchor = this
+                                            .selected_block
+                                            .or_else(|| this.document.blocks.last().map(|b| b.id));
+                                        if let Some(after_id) = anchor
+                                            && let Ok(new_id) =
+                                                this.document.insert_next_block_after(after_id)
+                                        {
+                                            this.selected_block = Some(new_id);
+                                            if let Some(b) =
+                                                this.document.blocks.iter().find(|b| b.id == new_id)
+                                            {
+                                                this.selected_style = b.style.clone();
+                                            }
                                             this.mark_dirty(cx);
                                         }
                                     })),
@@ -177,12 +371,15 @@ impl Render for EditorShell {
                                     .accessibility_label("Insert in-house code block")
                                     .child("+ Code")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        let _ = this.document.push_code_block(
+                                        if let Ok(new_id) = this.document.push_code_block(
                                             "rust",
                                             "// new code block",
                                             true,
-                                        );
-                                        this.mark_dirty(cx);
+                                        ) {
+                                            this.selected_block = Some(new_id);
+                                            this.selected_style = StyleId::new("code");
+                                            this.mark_dirty(cx);
+                                        }
                                     })),
                             )
                             .child(
@@ -193,26 +390,10 @@ impl Render for EditorShell {
                                     } else {
                                         ButtonVariant::Secondary
                                     })
-                                    .accessibility_label("Save document")
+                                    .accessibility_label("Save document to local vault")
                                     .child(self.save_label())
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        let rev = match this.save_state {
-                                            SaveState::Saved { revision }
-                                            | SaveState::Dirty { revision }
-                                            | SaveState::Saving { revision }
-                                            | SaveState::Failed { revision, .. } => revision,
-                                        };
-                                        this.save_state = transition_save_state(
-                                            this.save_state.clone(),
-                                            SaveEvent::FlushStarted,
-                                        );
-                                        this.save_state = transition_save_state(
-                                            this.save_state.clone(),
-                                            SaveEvent::FlushSucceeded {
-                                                flushed_revision: rev,
-                                            },
-                                        );
-                                        cx.notify();
+                                        this.flush_save(cx);
                                     })),
                             ),
                     )
@@ -260,7 +441,7 @@ impl Render for EditorShell {
                             ),
                     ),
             )
-            // Main split: paginated document canvas + right-side Apple Pages Inspector
+            // Main split: paginated document canvas + right-side frosted Style Studio Inspector
             .child(
                 div()
                     .flex_1()
@@ -279,6 +460,7 @@ impl Render for EditorShell {
                                 div()
                                     .w(px(self.document.page_setup.width_pt))
                                     .min_h(px(self.document.page_setup.height_pt))
+                                    .rounded(px(4.))
                                     .bg(rgb(0xffffff))
                                     .border_1()
                                     .border_color(border)
@@ -294,7 +476,7 @@ impl Render for EditorShell {
                                         border,
                                         true,
                                     ))
-                                    // Document body blocks
+                                    // Document body blocks (click any block to select it for styling)
                                     .child(
                                         div()
                                             .flex_1()
@@ -303,8 +485,30 @@ impl Render for EditorShell {
                                             .gap(px(8.))
                                             .children(self.document.blocks.iter().zip(prefixes).map(
                                                 |(block, prefix)| {
+                                                    let block_id = block.id;
+                                                    let block_style = block.style.clone();
                                                     let style = self.document.styles.get(&block.style);
-                                                    render_block(block, style, prefix.as_deref())
+                                                    let is_selected =
+                                                        self.selected_block == Some(block_id);
+                                                    render_block(
+                                                        block,
+                                                        style,
+                                                        prefix.as_deref(),
+                                                        is_selected,
+                                                        primary,
+                                                    )
+                                                    .id(SharedString::from(format!(
+                                                        "block-{}",
+                                                        block_id.0
+                                                    )))
+                                                    .on_click(cx.listener(
+                                                        move |this, _: &ClickEvent, _, cx| {
+                                                            this.selected_block = Some(block_id);
+                                                            this.selected_style =
+                                                                block_style.clone();
+                                                            cx.notify();
+                                                        },
+                                                    ))
                                                 },
                                             )),
                                     )
@@ -320,7 +524,7 @@ impl Render for EditorShell {
                     // Right-side Inspector container with frosted glass backdrop
                     .child(
                         div()
-                            .w(px(280.))
+                            .w(px(300.))
                             .backdrop(container_glass)
                             .border_l_1()
                             .border_color(border)
@@ -345,68 +549,15 @@ impl Render for EditorShell {
                                     }),
                             )
                             .child(match self.inspector_tab {
-                                InspectorTab::Styles => div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .children(self.document.styles.iter().map(|style| {
-                                        let id = style.id.clone();
-                                        let is_selected = self.selected_style == id;
-                                        let flow = style
-                                            .next_style
-                                            .as_ref()
-                                            .map(|next| format!("Enter -> {}", next.as_str()))
-                                            .unwrap_or_else(|| "Enter -> same".to_string());
-                                        let card_id = SharedString::from(format!("style-{}", id.as_str()));
-                                        Card::new(card_id)
-                                            .accessibility_label(format!("Select style {}", style.name))
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                                this.selected_style = id.clone();
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.))
-                                                    .child(
-                                                        div()
-                                                            .font_weight(if is_selected {
-                                                                GpuiFontWeight::BOLD
-                                                            } else {
-                                                                GpuiFontWeight::MEDIUM
-                                                            })
-                                                            .child(style.name.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(muted_fg)
-                                                            .child(flow),
-                                                    ),
-                                            )
-                                    }))
-                                    .into_any_element(),
-                                InspectorTab::Page => Card::new("page-metrics")
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.))
-                                            .text_sm()
-                                            .child(format!(
-                                                "Page: {:.0} × {:.0} pt",
-                                                self.document.page_setup.width_pt,
-                                                self.document.page_setup.height_pt
-                                            ))
-                                            .child(format!(
-                                                "Content: {:.0} × {:.0} pt",
-                                                self.document.page_setup.content_width_pt(),
-                                                self.document.page_setup.content_height_pt()
-                                            ))
-                                            .child(format!("Blocks: {}", self.document.blocks.len())),
-                                    )
-                                    .into_any_element(),
+                                InspectorTab::Styles => {
+                                    inspector::render_styles_tab(self, muted_fg, primary, cx)
+                                }
+                                InspectorTab::Studio => {
+                                    inspector::render_studio_tab(self, muted_fg, border, cx)
+                                }
+                                InspectorTab::Templates => {
+                                    inspector::render_templates_tab(self, muted_fg, cx)
+                                }
                             }),
                     ),
             )
@@ -416,8 +567,8 @@ impl Render for EditorShell {
 
 fn render_three_column_band(
     band: &ThreeColumnBand,
-    color: parallax::gpui::Hsla,
-    border: parallax::gpui::Hsla,
+    color: Hsla,
+    border: Hsla,
     is_header: bool,
 ) -> parallax::gpui::Div {
     let row = div()
@@ -444,14 +595,22 @@ fn render_block(
     block: &Block,
     style: Option<&StyleDef>,
     prefix: Option<&str>,
+    is_selected: bool,
+    primary: Hsla,
 ) -> parallax::gpui::Div {
-    let mut container = div().w_full().flex().flex_col();
+    let mut container = div().w_full().flex().flex_col().rounded(px(4.));
 
     if let Some(def) = style {
         container = container
             .text_size(px(def.font_size_pt))
             .text_color(rgb(def.text_rgb))
             .font_weight(map_weight(def.font_weight));
+
+        container = match def.align {
+            TextAlign::Left | TextAlign::Justify => container.items_start(),
+            TextAlign::Center => container.items_center(),
+            TextAlign::Right => container.items_end(),
+        };
 
         if let Some(bg) = def.decoration.background_rgb {
             container = container.bg(rgb(bg));
@@ -468,6 +627,10 @@ fn render_block(
                 .border(px(def.decoration.border_pt))
                 .border_color(rgb(border_rgb));
         }
+    }
+
+    if is_selected {
+        container = container.border_1().border_color(primary);
     }
 
     match &block.kind {
@@ -509,31 +672,6 @@ fn map_weight(weight: FontWeight) -> GpuiFontWeight {
     }
 }
 
-/// Unified `everyword` theme across all platforms, derived from Parallax's neutral baseline.
-fn everyword_theme(
-    appearance: Appearance,
-    behaviour: &parallax::platform::behaviour::Behaviour,
-) -> Theme {
-    let mut theme = Theme::neutral(appearance, behaviour);
-    theme.colors.primary = rgb(0x2563eb).into();
-    theme.size.min_touch_target = px(36.);
-    theme
-}
-
-/// Frosted glass backdrop material with a clean theme-token solid fallback.
-fn frosted_backdrop(
-    tint: parallax::gpui::Hsla,
-    frost: f32,
-    milk: f32,
-) -> BackdropMaterial {
-    let mut material = BackdropMaterial::glass();
-    material.frost = frost;
-    material.milk = milk;
-    material.tint = tint;
-    material.fallback = tint;
-    material
-}
-
 /// Initializes Parallax widgets and applies `everyword`'s unified frosted-glass theme.
 pub fn launch(cx: &mut App) {
     parallax::widgets::init(cx);
@@ -546,7 +684,7 @@ pub fn launch(cx: &mut App) {
 
 /// Opens the primary `everyword` window wrapped in [`Root`] with frosted blurred background.
 pub fn open_window(cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1140.), px(880.)), cx);
+    let bounds = Bounds::centered(None, size(px(1160.), px(880.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {

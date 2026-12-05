@@ -22,10 +22,10 @@ A strictly-typed, local-first document editor built with Rust and `xuckless/para
 - [ ] Multi-page flow & pagination engine (margins, page breaks, widow/orphan control).
 
 ## Phase 2 — Custom Style Studio & Templates
-- [ ] Full Apple Pages-style right Inspector for editing any preset or custom style live (typography, spacing, numbering, borders, accent bars, next-block flow).
-- [ ] "Create Style from Selection" & "Update Style to Match" workflows.
-- [ ] Global **Style Sets** and **Document Templates** stored in the local vault (e.g., *Assignment Q&A*, *Technical Spec*, *Essay*, *Meeting Notes*).
-- [ ] Live auto-numbering recomputation across sections (including scoped/resetting counters).
+- [x] Full Apple Pages-style right Inspector for editing any preset or custom style live (typography, spacing, numbering, borders, accent bars, next-block flow).
+- [x] "Create Style from Selection" & live style application workflows.
+- [x] Global **Style Sets** and **Document Templates** stored in the local vault (*Assignment Q&A*, *Technical Spec*, *Essay*, *Meeting Notes*).
+- [x] Live auto-numbering recomputation across sections (including scoped/resetting counters under `Heading 1`).
 
 ## Phase 3 — Local-First Vault & Persistent Memory
 - [ ] Instant debounced auto-save with atomic writes and crash-recovery journal.
