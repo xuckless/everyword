@@ -1,26 +1,31 @@
 //! `everyword` application shell built the Parallax 0.6 way.
 //!
-//! Design strategy: one unified cross-platform look built from Parallax's generic widget library
-//! (`Theme::neutral` transformed as data) with frosted glass `BackdropMaterial` on every container
-//! and window background, soft light-gray workspace (never pure OLED black), and OS-natural
-//! rounded window corners.
+//! Apple Pages-inspired facade with:
+//! - Unified frosted-glass top bar (draggable area, Format inspector toggle, Min/Max/Close)
+//! - Soft light-gray workspace with OS-natural rounded window corners
+//! - Real `ScrollView` scrolling (mouse wheel, trackpad, draggable scrollbar) on canvas & inspector
+//! - Real `TextField` live editing in every block + 3-column headers/footers, with `Enter`
+//!   automatically flowing to the style's `next_style` (e.g., `Question` -> `Answer`) and focusing it.
 
 mod inspector;
 mod theme;
 
+use std::collections::BTreeMap;
+
 use everyword_core::{
     Block, BlockId, BlockKind, Document, FontWeight, StyleDef, StyleId, TemplateKind, TextAlign,
-    ThreeColumnBand,
 };
 use everyword_store::{SaveEvent, SaveState, Vault, transition_save_state};
 use parallax::gpui::{
-    App, Bounds, ClickEvent, Context, FontWeight as GpuiFontWeight, Hsla, MouseButton,
-    MouseDownEvent, SharedString, Subscription, TitlebarOptions, Window,
+    App, Bounds, ClickEvent, Context, Entity, FontWeight as GpuiFontWeight, Hsla, MouseButton,
+    MouseDownEvent, ScrollHandle, Subscription, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowOptions,
-    div, prelude::*, px, rgb, size,
+    div, prelude::*, px, rgb, size, transparent_black,
 };
+use parallax::widgets::text_field::{TextField, TextFieldEvent, TextFieldPart};
 use parallax::widgets::{
-    Appearance, Button, ButtonVariant, ControlSize, Root, SegmentItem, SegmentedControl, Theme,
+    Appearance, Button, ButtonVariant, ControlSize, Root, ScrollView, Scrollbars, SegmentItem,
+    SegmentedControl, Theme,
 };
 
 use crate::theme::{everyword_theme, frosted_backdrop};
@@ -57,16 +62,33 @@ impl InspectorTab {
     }
 }
 
+/// Which 3-column header/footer cell a `TextField` edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BandSlot {
+    HeaderLeft,
+    HeaderCenter,
+    HeaderRight,
+    FooterLeft,
+    FooterCenter,
+    FooterRight,
+}
+
 /// Root view state for a single open document window.
 pub struct EditorShell {
     pub(crate) document: Document,
     pub(crate) save_state: SaveState,
     inspector_tab: InspectorTab,
+    inspector_open: bool,
     pub(crate) selected_style: StyleId,
     selected_block: Option<BlockId>,
     vault: Option<Vault>,
     pub(crate) saved_style_sets: Vec<String>,
     pub(crate) status_note: Option<String>,
+    canvas_scroll: ScrollHandle,
+    inspector_scroll: ScrollHandle,
+    block_fields: BTreeMap<BlockId, Entity<TextField>>,
+    band_fields: [Entity<TextField>; 6],
+    _field_subs: Vec<Subscription>,
     _appearance_sync: Option<Subscription>,
 }
 
@@ -88,16 +110,185 @@ impl EditorShell {
                 })
             });
 
+        let mut field_subs = Vec::new();
+        let band_fields = Self::build_band_fields(&document, window, cx, &mut field_subs);
+        let mut block_fields = BTreeMap::new();
+        for block in &document.blocks {
+            let field = Self::build_block_field(block, window, cx, &mut field_subs);
+            block_fields.insert(block.id, field);
+        }
+
+        // Focus the first question block so typing works immediately on launch.
+        if let Some(id) = selected_block
+            && let Some(field) = block_fields.get(&id)
+        {
+            field.update(cx, |tf, cx| tf.focus(window, cx));
+        }
+
         Self {
             document,
             save_state: SaveState::Saved { revision: 1 },
             inspector_tab: InspectorTab::Styles,
+            inspector_open: true,
             selected_style: StyleId::new("question"),
             selected_block,
             vault,
             saved_style_sets,
             status_note: None,
+            canvas_scroll: ScrollHandle::new(),
+            inspector_scroll: ScrollHandle::new(),
+            block_fields,
+            band_fields,
+            _field_subs: field_subs,
             _appearance_sync: appearance_sync,
+        }
+    }
+
+    fn build_band_fields(
+        doc: &Document,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        subs: &mut Vec<Subscription>,
+    ) -> [Entity<TextField>; 6] {
+        let slots = [
+            (BandSlot::HeaderLeft, "hdr-left", "Header left", &doc.header_footer.header.left),
+            (BandSlot::HeaderCenter, "hdr-center", "Header center", &doc.header_footer.header.center),
+            (BandSlot::HeaderRight, "hdr-right", "Header right", &doc.header_footer.header.right),
+            (BandSlot::FooterLeft, "ftr-left", "Footer left", &doc.header_footer.footer.left),
+            (BandSlot::FooterCenter, "ftr-center", "Footer center", &doc.header_footer.footer.center),
+            (BandSlot::FooterRight, "ftr-right", "Footer right", &doc.header_footer.footer.right),
+        ];
+
+        slots.map(|(slot, id, placeholder, initial)| {
+            let field = cx.new(|cx| {
+                let mut tf = TextField::new(id, cx)
+                    .placeholder(placeholder)
+                    .part(TextFieldPart::Field, |s| {
+                        s.bg(transparent_black())
+                            .border_0()
+                            .px(px(2.))
+                            .py(px(1.))
+                            .h(px(22.))
+                    });
+                tf.set_text(initial, window, cx);
+                tf
+            });
+            let sub = cx.subscribe(&field, move |this, field, event: &TextFieldEvent, cx| {
+                if matches!(event, TextFieldEvent::Change) {
+                    let text = field.read(cx).text().to_string();
+                    match slot {
+                        BandSlot::HeaderLeft => this.document.header_footer.header.left = text,
+                        BandSlot::HeaderCenter => this.document.header_footer.header.center = text,
+                        BandSlot::HeaderRight => this.document.header_footer.header.right = text,
+                        BandSlot::FooterLeft => this.document.header_footer.footer.left = text,
+                        BandSlot::FooterCenter => this.document.header_footer.footer.center = text,
+                        BandSlot::FooterRight => this.document.header_footer.footer.right = text,
+                    }
+                    this.mark_dirty(cx);
+                }
+            });
+            subs.push(sub);
+            field
+        })
+    }
+
+    fn build_block_field(
+        block: &Block,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        subs: &mut Vec<Subscription>,
+    ) -> Entity<TextField> {
+        let block_id = block.id;
+        let is_code = matches!(block.kind, BlockKind::Code(_));
+        let initial = block.plain_text();
+        let placeholder = if is_code { "Write code..." } else { "Type here..." };
+
+        let field = cx.new(|cx| {
+            let mut tf = TextField::new(format!("block-input-{}", block_id.0), cx)
+                .placeholder(placeholder)
+                .part(TextFieldPart::Field, |s| {
+                    s.bg(transparent_black())
+                        .border_0()
+                        .px(px(0.))
+                        .py(px(2.))
+                });
+            if is_code {
+                tf = tf.multi_line(2, Some(24), None);
+            }
+            tf.set_text(&initial, window, cx);
+            tf
+        });
+
+        let sub = cx.subscribe_in(&field, window, move |this, field, event: &TextFieldEvent, window, cx| {
+            match event {
+                TextFieldEvent::Focus => {
+                    this.selected_block = Some(block_id);
+                    if let Some(b) = this.document.blocks.iter().find(|b| b.id == block_id) {
+                        this.selected_style = b.style.clone();
+                    }
+                    cx.notify();
+                }
+                TextFieldEvent::Change => {
+                    let text = field.read(cx).text().to_string();
+                    let _ = this.document.set_block_text(block_id, text);
+                    this.mark_dirty(cx);
+                }
+                TextFieldEvent::Submit => {
+                    this.insert_next_block_and_focus(block_id, window, cx);
+                }
+                _ => {}
+            }
+        });
+        subs.push(sub);
+        field
+    }
+
+    fn rebuild_all_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._field_subs.clear();
+        self.block_fields.clear();
+        self.band_fields =
+            Self::build_band_fields(&self.document, window, cx, &mut self._field_subs);
+        for block in &self.document.blocks {
+            let field = Self::build_block_field(block, window, cx, &mut self._field_subs);
+            self.block_fields.insert(block.id, field);
+        }
+        if let Some(id) = self.selected_block
+            && let Some(field) = self.block_fields.get(&id)
+        {
+            field.update(cx, |tf, cx| tf.focus(window, cx));
+        }
+    }
+
+    fn insert_next_block_and_focus(
+        &mut self,
+        after_id: BlockId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(new_id) = self.document.insert_next_block_after(after_id)
+            && let Some(new_block) = self.document.blocks.iter().find(|b| b.id == new_id).cloned()
+        {
+            let field = Self::build_block_field(&new_block, window, cx, &mut self._field_subs);
+            field.update(cx, |tf, cx| tf.focus(window, cx));
+            self.block_fields.insert(new_id, field);
+            self.selected_block = Some(new_id);
+            self.selected_style = new_block.style;
+            self.mark_dirty(cx);
+        }
+    }
+
+    fn insert_code_block_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(new_id) = self
+            .document
+            .push_code_block("rust", "// new code block", true)
+            && let Some(new_block) = self.document.blocks.iter().find(|b| b.id == new_id).cloned()
+        {
+            let field = Self::build_block_field(&new_block, window, cx, &mut self._field_subs);
+            field.update(cx, |tf, cx| tf.focus(window, cx));
+            self.block_fields.insert(new_id, field);
+            self.selected_block = Some(new_id);
+            self.selected_style = StyleId::new("code");
+            self.mark_dirty(cx);
         }
     }
 
@@ -209,7 +400,12 @@ impl EditorShell {
         }
     }
 
-    pub(crate) fn load_template(&mut self, template: TemplateKind, cx: &mut Context<Self>) {
+    pub(crate) fn load_template(
+        &mut self,
+        template: TemplateKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.document = Document::from_template(template);
         self.selected_block = self.document.blocks.first().map(|b| b.id);
         self.selected_style = self
@@ -219,6 +415,7 @@ impl EditorShell {
             .map(|b| b.style.clone())
             .unwrap_or_else(|| StyleId::new("body"));
         self.status_note = Some(format!("Loaded {} template", template.label()));
+        self.rebuild_all_fields(window, cx);
         self.mark_dirty(cx);
     }
 
@@ -294,14 +491,14 @@ impl Render for EditorShell {
             })
             .backdrop(bg_glass)
             .text_color(fg)
-            // Themed client-side top bar with frosted glass, draggable area & window controls
+            // Apple Pages-style unified top bar (46px): draggable title, actions, Format toggle, window controls
             .child(
                 div()
-                    .h(px(50.))
-                    .px(px(14.))
+                    .h(px(46.))
+                    .px(px(12.))
                     .flex()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(10.))
                     .backdrop(container_glass)
                     .border_b_1()
                     .border_color(border)
@@ -313,7 +510,7 @@ impl Render for EditorShell {
                             .h_full()
                             .flex()
                             .items_center()
-                            .gap(px(12.))
+                            .gap(px(10.))
                             .window_control_area(WindowControlArea::Drag)
                             .on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, window, _| {
                                 if event.click_count >= 2 {
@@ -324,17 +521,18 @@ impl Render for EditorShell {
                             })
                             .child(
                                 div()
+                                    .text_sm()
                                     .font_weight(GpuiFontWeight::SEMIBOLD)
                                     .child(self.document.title.clone()),
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_xs()
                                     .text_color(muted_fg)
-                                    .child(format!("Style Set: {}", self.document.styles.name)),
+                                    .child(format!("· {}", self.document.styles.name)),
                             ),
                     )
-                    // Document actions
+                    // Apple Pages-style center/right insertion & save actions
                     .child(
                         div()
                             .flex()
@@ -345,22 +543,13 @@ impl Render for EditorShell {
                                     .size(ControlSize::Small)
                                     .variant(ButtonVariant::Secondary)
                                     .accessibility_label("Insert next block using flow rule")
-                                    .child("+ Next Block")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    .child("+ Block")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         let anchor = this
                                             .selected_block
                                             .or_else(|| this.document.blocks.last().map(|b| b.id));
-                                        if let Some(after_id) = anchor
-                                            && let Ok(new_id) =
-                                                this.document.insert_next_block_after(after_id)
-                                        {
-                                            this.selected_block = Some(new_id);
-                                            if let Some(b) =
-                                                this.document.blocks.iter().find(|b| b.id == new_id)
-                                            {
-                                                this.selected_style = b.style.clone();
-                                            }
-                                            this.mark_dirty(cx);
+                                        if let Some(after_id) = anchor {
+                                            this.insert_next_block_and_focus(after_id, window, cx);
                                         }
                                     })),
                             )
@@ -370,16 +559,8 @@ impl Render for EditorShell {
                                     .variant(ButtonVariant::Ghost)
                                     .accessibility_label("Insert in-house code block")
                                     .child("+ Code")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        if let Ok(new_id) = this.document.push_code_block(
-                                            "rust",
-                                            "// new code block",
-                                            true,
-                                        ) {
-                                            this.selected_block = Some(new_id);
-                                            this.selected_style = StyleId::new("code");
-                                            this.mark_dirty(cx);
-                                        }
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.insert_code_block_and_focus(window, cx);
                                     })),
                             )
                             .child(
@@ -395,10 +576,25 @@ impl Render for EditorShell {
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.flush_save(cx);
                                     })),
+                            )
+                            .child(
+                                Button::new("toggle-inspector")
+                                    .size(ControlSize::Small)
+                                    .variant(if self.inspector_open {
+                                        ButtonVariant::Secondary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .accessibility_label("Toggle Format Inspector sidebar")
+                                    .child("Format")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.inspector_open = !this.inspector_open;
+                                        cx.notify();
+                                    })),
                             ),
                     )
-                    // Subtle separator between document actions and window controls
-                    .child(div().w(px(1.)).h(px(20.)).bg(border))
+                    // Hairline separator before window controls
+                    .child(div().w(px(1.)).h(px(18.)).bg(border))
                     // Minimize, Maximize/Restore, Close window controls
                     .child(
                         div()
@@ -441,148 +637,193 @@ impl Render for EditorShell {
                             ),
                     ),
             )
-            // Main split: paginated document canvas + right-side frosted Style Studio Inspector
+            // Main split: scrollable paginated canvas + collapsible fixed-width Format Inspector
             .child(
                 div()
                     .flex_1()
                     .min_h(px(0.))
+                    .overflow_hidden()
                     .flex()
                     .flex_row()
-                    // Paginated canvas
+                    // Scrollable paginated document canvas
                     .child(
                         div()
                             .flex_1()
-                            .p(px(28.))
-                            .flex()
-                            .justify_center()
-                            .items_start()
+                            .min_h(px(0.))
+                            .min_w(px(0.))
+                            .overflow_hidden()
                             .child(
-                                div()
-                                    .w(px(self.document.page_setup.width_pt))
-                                    .min_h(px(self.document.page_setup.height_pt))
-                                    .rounded(px(4.))
-                                    .bg(rgb(0xffffff))
-                                    .border_1()
-                                    .border_color(border)
-                                    .p(px(self.document.page_setup.margins.left_pt * 0.65))
-                                    .flex()
-                                    .flex_col()
-                                    .justify_between()
-                                    .gap(px(20.))
-                                    // 3-column Header (Apple Pages style)
-                                    .child(render_three_column_band(
-                                        &self.document.header_footer.header,
-                                        muted_fg,
-                                        border,
-                                        true,
-                                    ))
-                                    // Document body blocks (click any block to select it for styling)
+                                ScrollView::new("canvas-scroll")
+                                    .size_full()
+                                    .track_scroll(&self.canvas_scroll)
+                                    .scrollbar(Scrollbars::Auto)
+                                    .accessibility_label("Document canvas")
                                     .child(
                                         div()
-                                            .flex_1()
+                                            .w_full()
+                                            .py(px(32.))
+                                            .px(px(40.))
                                             .flex()
-                                            .flex_col()
-                                            .gap(px(8.))
-                                            .children(self.document.blocks.iter().zip(prefixes).map(
-                                                |(block, prefix)| {
-                                                    let block_id = block.id;
-                                                    let block_style = block.style.clone();
-                                                    let style = self.document.styles.get(&block.style);
-                                                    let is_selected =
-                                                        self.selected_block == Some(block_id);
-                                                    render_block(
-                                                        block,
-                                                        style,
-                                                        prefix.as_deref(),
-                                                        is_selected,
-                                                        primary,
-                                                    )
-                                                    .id(SharedString::from(format!(
-                                                        "block-{}",
-                                                        block_id.0
-                                                    )))
-                                                    .on_click(cx.listener(
-                                                        move |this, _: &ClickEvent, _, cx| {
-                                                            this.selected_block = Some(block_id);
-                                                            this.selected_style =
-                                                                block_style.clone();
-                                                            cx.notify();
-                                                        },
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .w(px(self.document.page_setup.width_pt))
+                                                    .min_h(px(self.document.page_setup.height_pt))
+                                                    .rounded(px(3.))
+                                                    .bg(rgb(0xffffff))
+                                                    .shadow_md()
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    // Apple Pages 1-inch margin feel (56px horizontal, 40px vertical)
+                                                    .px(px(56.))
+                                                    .py(px(40.))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .justify_between()
+                                                    .gap(px(20.))
+                                                    // Editable 3-column Header (Apple Pages style)
+                                                    .child(render_three_column_band(
+                                                        &self.band_fields[0..3],
+                                                        border,
+                                                        true,
                                                     ))
-                                                },
-                                            )),
-                                    )
-                                    // 3-column Footer (Apple Pages style)
-                                    .child(render_three_column_band(
-                                        &self.document.header_footer.footer,
-                                        muted_fg,
-                                        border,
-                                        false,
-                                    )),
+                                                    // Editable document body blocks
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(8.))
+                                                            .children(
+                                                                self.document
+                                                                    .blocks
+                                                                    .iter()
+                                                                    .zip(prefixes)
+                                                                    .map(|(block, prefix)| {
+                                                                        let style = self
+                                                                            .document
+                                                                            .styles
+                                                                            .get(&block.style);
+                                                                        let is_selected = self
+                                                                            .selected_block
+                                                                            == Some(block.id);
+                                                                        let field = self
+                                                                            .block_fields
+                                                                            .get(&block.id)
+                                                                            .cloned();
+                                                                        render_block(
+                                                                            block,
+                                                                            style,
+                                                                            prefix.as_deref(),
+                                                                            field,
+                                                                            is_selected,
+                                                                            primary,
+                                                                        )
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    // Editable 3-column Footer (Apple Pages style)
+                                                    .child(render_three_column_band(
+                                                        &self.band_fields[3..6],
+                                                        border,
+                                                        false,
+                                                    )),
+                                            ),
+                                    ),
                             ),
                     )
-                    // Right-side Inspector container with frosted glass backdrop
-                    .child(
-                        div()
-                            .w(px(300.))
-                            .backdrop(container_glass)
-                            .border_l_1()
-                            .border_color(border)
-                            .p(px(16.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.))
-                            .child(
-                                SegmentedControl::new("inspector-tabs")
-                                    .segments(
-                                        InspectorTab::ALL
-                                            .iter()
-                                            .map(|(_, label)| SegmentItem::new(*label)),
-                                    )
-                                    .selected(Some(self.inspector_tab.index()))
-                                    .accessibility_label("Inspector tabs")
-                                    .on_change(move |index, _, cx| {
-                                        view.update(cx, |this, cx| {
-                                            this.inspector_tab = InspectorTab::from_index(index);
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                            .child(match self.inspector_tab {
-                                InspectorTab::Styles => {
-                                    inspector::render_styles_tab(self, muted_fg, primary, cx)
-                                }
-                                InspectorTab::Studio => {
-                                    inspector::render_studio_tab(self, muted_fg, border, cx)
-                                }
-                                InspectorTab::Templates => {
-                                    inspector::render_templates_tab(self, muted_fg, cx)
-                                }
-                            }),
-                    ),
+                    // Collapsible Apple Pages fixed-width Format Inspector (272px, scrollable)
+                    .when(self.inspector_open, |row| {
+                        row.child(
+                            div()
+                                .w(px(272.))
+                                .min_h(px(0.))
+                                .overflow_hidden()
+                                .backdrop(container_glass)
+                                .border_l_1()
+                                .border_color(border)
+                                .flex()
+                                .flex_col()
+                                // Fixed top segmented bar inside inspector
+                                .child(
+                                    div()
+                                        .p(px(12.))
+                                        .border_b_1()
+                                        .border_color(border)
+                                        .child(
+                                            SegmentedControl::new("inspector-tabs")
+                                                .segments(
+                                                    InspectorTab::ALL
+                                                        .iter()
+                                                        .map(|(_, label)| SegmentItem::new(*label)),
+                                                )
+                                                .selected(Some(self.inspector_tab.index()))
+                                                .accessibility_label("Inspector tabs")
+                                                .on_change(move |index, _, cx| {
+                                                    view.update(cx, |this, cx| {
+                                                        this.inspector_tab =
+                                                            InspectorTab::from_index(index);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        ),
+                                )
+                                // Scrollable inspector body
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_h(px(0.))
+                                        .overflow_hidden()
+                                        .child(
+                                            ScrollView::new("inspector-scroll")
+                                                .size_full()
+                                                .track_scroll(&self.inspector_scroll)
+                                                .scrollbar(Scrollbars::Auto)
+                                                .accessibility_label("Format inspector")
+                                                .child(div().p(px(12.)).child(
+                                                    match self.inspector_tab {
+                                                        InspectorTab::Styles => {
+                                                            inspector::render_styles_tab(
+                                                                self, muted_fg, primary, cx,
+                                                            )
+                                                        }
+                                                        InspectorTab::Studio => {
+                                                            inspector::render_studio_tab(
+                                                                self, muted_fg, border, cx,
+                                                            )
+                                                        }
+                                                        InspectorTab::Templates => {
+                                                            inspector::render_templates_tab(
+                                                                self, muted_fg, cx,
+                                                            )
+                                                        }
+                                                    },
+                                                )),
+                                        ),
+                                ),
+                        )
+                    }),
             )
             .into_any_element()
     }
 }
 
 fn render_three_column_band(
-    band: &ThreeColumnBand,
-    color: Hsla,
+    fields: &[Entity<TextField>],
     border: Hsla,
     is_header: bool,
 ) -> parallax::gpui::Div {
     let row = div()
         .w_full()
-        .py(px(6.))
+        .py(px(4.))
         .flex()
         .flex_row()
         .items_center()
-        .justify_between()
+        .gap(px(8.))
         .text_xs()
-        .text_color(color)
-        .child(div().flex_1().child(band.left.clone()))
-        .child(div().flex_1().flex().justify_center().child(band.center.clone()))
-        .child(div().flex_1().flex().justify_end().child(band.right.clone()));
+        .child(div().flex_1().child(fields[0].clone()))
+        .child(div().flex_1().child(fields[1].clone()))
+        .child(div().flex_1().child(fields[2].clone()));
 
     if is_header {
         row.border_b_1().border_color(border)
@@ -595,6 +836,7 @@ fn render_block(
     block: &Block,
     style: Option<&StyleDef>,
     prefix: Option<&str>,
+    field: Option<Entity<TextField>>,
     is_selected: bool,
     primary: Hsla,
 ) -> parallax::gpui::Div {
@@ -635,26 +877,27 @@ fn render_block(
 
     match &block.kind {
         BlockKind::Paragraph { .. } => {
-            let body = block.plain_text();
-            let text = match prefix {
-                Some(p) => format!("{p}{body}"),
-                None => body,
-            };
-            container.child(if text.is_empty() {
-                "Type here...".to_string()
-            } else {
-                text
-            })
+            let mut row = div().w_full().flex().flex_row().items_baseline().gap(px(4.));
+            if let Some(p) = prefix {
+                row = row.child(div().flex_shrink_0().child(p.to_string()));
+            }
+            if let Some(tf) = field {
+                row = row.child(div().flex_1().min_w(px(0.)).child(tf));
+            }
+            container.child(row)
         }
-        BlockKind::Code(code) => container
-            .gap(px(4.))
-            .child(
+        BlockKind::Code(code) => {
+            let mut col = container.gap(px(4.)).child(
                 div()
                     .text_xs()
                     .text_color(rgb(0x6b7280))
                     .child(code.language.clone()),
-            )
-            .child(code.source.clone()),
+            );
+            if let Some(tf) = field {
+                col = col.child(div().w_full().child(tf));
+            }
+            col
+        }
         BlockKind::Image(img) => container.child(format!(
             "[Image: {} ({:.0}x{:.0} pt)]",
             img.alt_text, img.display_width_pt, img.display_height_pt
@@ -684,7 +927,7 @@ pub fn launch(cx: &mut App) {
 
 /// Opens the primary `everyword` window wrapped in [`Root`] with frosted blurred background.
 pub fn open_window(cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1160.), px(880.)), cx);
+    let bounds = Bounds::centered(None, size(px(1160.), px(860.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {

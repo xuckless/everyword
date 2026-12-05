@@ -568,8 +568,8 @@ pub fn render_templates_tab(
                 .children(TemplateKind::ALL.into_iter().map(|(kind, label)| {
                     Card::new(SharedString::from(format!("tpl-{label}")))
                         .accessibility_label(format!("Load {label} template"))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.load_template(kind, cx);
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.load_template(kind, window, cx);
                         }))
                         .child(
                             div()

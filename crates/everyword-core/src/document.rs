@@ -403,6 +403,33 @@ impl Document {
         Ok(())
     }
 
+    /// Replaces the plain text content of a paragraph or code block.
+    pub fn set_block_text(
+        &mut self,
+        block_id: BlockId,
+        text: impl Into<String>,
+    ) -> Result<(), CoreError> {
+        let block = self
+            .blocks
+            .iter_mut()
+            .find(|b| b.id == block_id)
+            .ok_or(CoreError::BlockNotFound(block_id.0))?;
+        let text = text.into();
+        match &mut block.kind {
+            BlockKind::Paragraph { runs } => {
+                *runs = vec![InlineRun::plain(text)];
+            }
+            BlockKind::Code(code) => {
+                code.source = text;
+            }
+            BlockKind::Image(img) => {
+                img.alt_text = text;
+            }
+            BlockKind::Divider => {}
+        }
+        Ok(())
+    }
+
     /// Computes formatted auto-numbering prefixes (e.g. `"Q1. "`, `"Q2. "`) for every block in order,
     /// resetting counters whenever a block matches a rule's `reset_on` style.
     pub fn resolved_prefixes(&self) -> Vec<Option<String>> {
