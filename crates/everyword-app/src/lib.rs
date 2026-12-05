@@ -1,36 +1,84 @@
-//! `everyword` application shell built on `xuckless/parallax`.
+//! `everyword` application shell built the Parallax 0.6 way.
 //!
-//! Layout follows Apple Pages: top toolbar, centered paginated canvas with 3-column header and
-//! footer bands, and a right-hand style inspector driven by `everyword_core::StyleSet`.
+//! Uses `parallax-presets` (`Look::LaptopLiquid27`), `Button`, `SegmentedControl`, and `Card`
+//! around an Apple Pages-inspired paginated canvas with 3-column headers/footers.
 
-use everyword_core::{Block, BlockKind, Document, FontWeight, StyleDef, ThreeColumnBand};
-use everyword_store::SaveState;
+use everyword_core::{Block, BlockKind, Document, FontWeight, StyleDef, StyleId, ThreeColumnBand};
+use everyword_store::{SaveEvent, SaveState, transition_save_state};
 use parallax::gpui::{
-    App, Bounds, Context, FontWeight as GpuiFontWeight, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, rgb, size,
+    App, Bounds, ClickEvent, Context, FontWeight as GpuiFontWeight, SharedString, Subscription,
+    Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
-use parallax::widgets::{Appearance, Root, Theme};
+use parallax::widgets::{
+    Appearance, Button, ButtonVariant, Card, Root, SegmentItem, SegmentedControl, Theme,
+};
+use parallax_presets::Look;
+
+/// Explicit state enum for the right-side Apple Pages Inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectorTab {
+    Styles,
+    Page,
+}
+
+impl InspectorTab {
+    const ALL: [(Self, &'static str); 2] = [(Self::Styles, "Styles"), (Self::Page, "Page")];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Styles => 0,
+            Self::Page => 1,
+        }
+    }
+
+    fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::Page,
+            _ => Self::Styles,
+        }
+    }
+}
 
 /// Root view state for a single open document window.
 pub struct EditorShell {
     document: Document,
     save_state: SaveState,
+    inspector_tab: InspectorTab,
+    selected_style: StyleId,
+    _appearance_sync: Option<Subscription>,
 }
 
 impl EditorShell {
-    fn new(_cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let document = Document::sample_assignment();
+        let appearance_sync = parallax::platform::behaviour::current_behaviour()
+            .ok()
+            .map(|row| {
+                Theme::sync_system_appearance(window, cx, move |appearance| {
+                    Look::LaptopLiquid27.theme(appearance, &row)
+                })
+            });
+
         Self {
-            document: Document::sample_assignment(),
+            document,
             save_state: SaveState::Saved { revision: 1 },
+            inspector_tab: InspectorTab::Styles,
+            selected_style: StyleId::new("question"),
+            _appearance_sync: appearance_sync,
         }
     }
 
-    fn save_badge(&self) -> String {
+    fn mark_dirty(&mut self, cx: &mut Context<Self>) {
+        self.save_state = transition_save_state(self.save_state.clone(), SaveEvent::Edited);
+        cx.notify();
+    }
+
+    fn save_label(&self) -> String {
         match &self.save_state {
-            SaveState::Saved { revision } => format!("Saved · rev {revision}"),
-            SaveState::Dirty { revision } => format!("Editing · rev {revision}"),
-            SaveState::Saving { revision } => format!("Saving · rev {revision}"),
-            SaveState::Failed { reason, .. } => format!("Save failed: {reason}"),
+            SaveState::Saved { revision } => format!("Saved · r{revision}"),
+            SaveState::Dirty { revision } => format!("Save · r{revision}"),
+            SaveState::Saving { revision } => format!("Saving · r{revision}"),
+            SaveState::Failed { .. } => "Retry Save".to_string(),
         }
     }
 }
@@ -46,8 +94,10 @@ impl Render for EditorShell {
         let fg = theme.colors.foreground;
         let muted_fg = theme.colors.muted_foreground;
         let border = theme.colors.border;
+        let is_dirty = matches!(self.save_state, SaveState::Dirty { .. } | SaveState::Failed { .. });
 
         let prefixes = self.document.resolved_prefixes();
+        let view = cx.entity().clone();
 
         div()
             .size_full()
@@ -55,10 +105,10 @@ impl Render for EditorShell {
             .flex_col()
             .bg(bg)
             .text_color(fg)
-            // Top toolbar
+            // Top toolbar built with Parallax Buttons styled by Look::LaptopLiquid27
             .child(
                 div()
-                    .h(px(44.))
+                    .h(px(52.))
                     .px(px(16.))
                     .flex()
                     .items_center()
@@ -70,8 +120,12 @@ impl Render for EditorShell {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.))
-                            .child(div().font_weight(GpuiFontWeight::SEMIBOLD).child(self.document.title.clone()))
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .font_weight(GpuiFontWeight::SEMIBOLD)
+                                    .child(self.document.title.clone()),
+                            )
                             .child(
                                 div()
                                     .text_sm()
@@ -79,9 +133,69 @@ impl Render for EditorShell {
                                     .child(format!("Style Set: {}", self.document.styles.name)),
                             ),
                     )
-                    .child(div().text_sm().text_color(muted_fg).child(self.save_badge())),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("add-next-block")
+                                    .variant(ButtonVariant::Secondary)
+                                    .accessibility_label("Insert next block using flow rule")
+                                    .child("+ Next Block")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        if let Some(last_id) = this.document.blocks.last().map(|b| b.id) {
+                                            let _ = this.document.insert_next_block_after(last_id);
+                                            this.mark_dirty(cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("add-code-block")
+                                    .variant(ButtonVariant::Ghost)
+                                    .accessibility_label("Insert in-house code block")
+                                    .child("+ Code")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        let _ = this.document.push_code_block(
+                                            "rust",
+                                            "// new code block",
+                                            true,
+                                        );
+                                        this.mark_dirty(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("save-doc")
+                                    .variant(if is_dirty {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .accessibility_label("Save document")
+                                    .child(self.save_label())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        let rev = match this.save_state {
+                                            SaveState::Saved { revision }
+                                            | SaveState::Dirty { revision }
+                                            | SaveState::Saving { revision }
+                                            | SaveState::Failed { revision, .. } => revision,
+                                        };
+                                        this.save_state = transition_save_state(
+                                            this.save_state.clone(),
+                                            SaveEvent::FlushStarted,
+                                        );
+                                        this.save_state = transition_save_state(
+                                            this.save_state.clone(),
+                                            SaveEvent::FlushSucceeded {
+                                                flushed_revision: rev,
+                                            },
+                                        );
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
             )
-            // Main split: paginated document canvas + right-side Style Inspector
+            // Main split: paginated document canvas + right-side Apple Pages Inspector
             .child(
                 div()
                     .flex_1()
@@ -138,43 +252,97 @@ impl Render for EditorShell {
                                     )),
                             ),
                     )
-                    // Right-side Style Inspector
+                    // Right-side Inspector built with SegmentedControl + Cards
                     .child(
                         div()
-                            .w(px(260.))
+                            .w(px(280.))
                             .bg(surface)
                             .border_l_1()
                             .border_color(border)
                             .p(px(16.))
                             .flex()
                             .flex_col()
-                            .gap(px(10.))
+                            .gap(px(12.))
                             .child(
-                                div()
-                                    .font_weight(GpuiFontWeight::SEMIBOLD)
-                                    .child("Styles"),
+                                SegmentedControl::new("inspector-tabs")
+                                    .segments(
+                                        InspectorTab::ALL
+                                            .iter()
+                                            .map(|(_, label)| SegmentItem::new(*label)),
+                                    )
+                                    .selected(Some(self.inspector_tab.index()))
+                                    .accessibility_label("Inspector tabs")
+                                    .on_change(move |index, _, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.inspector_tab = InspectorTab::from_index(index);
+                                            cx.notify();
+                                        });
+                                    }),
                             )
-                            .children(self.document.styles.iter().map(|style| {
-                                let flow = style
-                                    .next_style
-                                    .as_ref()
-                                    .map(|next| format!("Enter -> {}", next.as_str()))
-                                    .unwrap_or_else(|| "Enter -> same".to_string());
-                                div()
-                                    .p(px(8.))
-                                    .rounded(px(6.))
-                                    .border_1()
-                                    .border_color(border)
+                            .child(match self.inspector_tab {
+                                InspectorTab::Styles => div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.))
+                                    .gap(px(6.))
+                                    .children(self.document.styles.iter().map(|style| {
+                                        let id = style.id.clone();
+                                        let is_selected = self.selected_style == id;
+                                        let flow = style
+                                            .next_style
+                                            .as_ref()
+                                            .map(|next| format!("Enter -> {}", next.as_str()))
+                                            .unwrap_or_else(|| "Enter -> same".to_string());
+                                        let card_id = SharedString::from(format!("style-{}", id.as_str()));
+                                        Card::new(card_id)
+                                            .accessibility_label(format!("Select style {}", style.name))
+                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                this.selected_style = id.clone();
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .font_weight(if is_selected {
+                                                                GpuiFontWeight::BOLD
+                                                            } else {
+                                                                GpuiFontWeight::MEDIUM
+                                                            })
+                                                            .child(style.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted_fg)
+                                                            .child(flow),
+                                                    ),
+                                            )
+                                    }))
+                                    .into_any_element(),
+                                InspectorTab::Page => Card::new("page-metrics")
                                     .child(
                                         div()
-                                            .font_weight(GpuiFontWeight::MEDIUM)
-                                            .child(style.name.clone()),
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.))
+                                            .text_sm()
+                                            .child(format!(
+                                                "Page: {:.0} × {:.0} pt",
+                                                self.document.page_setup.width_pt,
+                                                self.document.page_setup.height_pt
+                                            ))
+                                            .child(format!(
+                                                "Content: {:.0} × {:.0} pt",
+                                                self.document.page_setup.content_width_pt(),
+                                                self.document.page_setup.content_height_pt()
+                                            ))
+                                            .child(format!("Blocks: {}", self.document.blocks.len())),
                                     )
-                                    .child(div().text_xs().text_color(muted_fg).child(flow))
-                            })),
+                                    .into_any_element(),
+                            }),
                     ),
             )
             .into_any_element()
@@ -227,9 +395,13 @@ fn render_block(
             container = container.p(px(def.decoration.padding_pt));
         }
         if let Some(accent) = def.decoration.left_accent_rgb {
-            container = container.border_l(px(def.decoration.left_accent_pt)).border_color(rgb(accent));
+            container = container
+                .border_l(px(def.decoration.left_accent_pt))
+                .border_color(rgb(accent));
         } else if let Some(border_rgb) = def.decoration.border_rgb {
-            container = container.border(px(def.decoration.border_pt)).border_color(rgb(border_rgb));
+            container = container
+                .border(px(def.decoration.border_pt))
+                .border_color(rgb(border_rgb));
         }
     }
 
@@ -240,7 +412,11 @@ fn render_block(
                 Some(p) => format!("{p}{body}"),
                 None => body,
             };
-            container.child(text)
+            container.child(if text.is_empty() {
+                "Type here...".to_string()
+            } else {
+                text
+            })
         }
         BlockKind::Code(code) => container
             .gap(px(4.))
@@ -268,11 +444,11 @@ fn map_weight(weight: FontWeight) -> GpuiFontWeight {
     }
 }
 
-/// Initializes Parallax widgets and installs the neutral light theme.
+/// Initializes Parallax widgets and applies the `LaptopLiquid27` desktop look.
 pub fn launch(cx: &mut App) {
     parallax::widgets::init(cx);
     match parallax::platform::behaviour::current_behaviour() {
-        Ok(behaviour) => Theme::neutral(Appearance::Light, &behaviour).set(cx),
+        Ok(behaviour) => Look::LaptopLiquid27.theme(Appearance::Light, &behaviour).set(cx),
         Err(error) => log::error!("cannot resolve platform behaviour: {error}"),
     }
     cx.activate(true);
@@ -280,13 +456,13 @@ pub fn launch(cx: &mut App) {
 
 /// Opens the primary `everyword` window wrapped in [`Root`] so overlays work out of the box.
 pub fn open_window(cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1100.), px(860.)), cx);
+    let bounds = Bounds::centered(None, size(px(1140.), px(880.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {
-        let shell = cx.new(EditorShell::new);
+        let shell = cx.new(|cx| EditorShell::new(window, cx));
         cx.new(|cx| Root::new(shell, window, cx))
     });
     if let Err(error) = opened {
