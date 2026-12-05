@@ -2,6 +2,7 @@
 //! styled blocks, and in-house rich blocks (including CodeBlock and ImageBlock).
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +84,38 @@ pub struct TextFormat {
     pub underline: bool,
     pub strikethrough: bool,
     pub inline_code: bool,
+}
+
+/// Inline formatting toggle target for `Document::toggle_inline_format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatFlag {
+    Bold,
+    Italic,
+    Underline,
+    Strikethrough,
+    InlineCode,
+}
+
+impl TextFormat {
+    pub fn has(self, flag: FormatFlag) -> bool {
+        match flag {
+            FormatFlag::Bold => self.bold,
+            FormatFlag::Italic => self.italic,
+            FormatFlag::Underline => self.underline,
+            FormatFlag::Strikethrough => self.strikethrough,
+            FormatFlag::InlineCode => self.inline_code,
+        }
+    }
+
+    pub fn set(&mut self, flag: FormatFlag, value: bool) {
+        match flag {
+            FormatFlag::Bold => self.bold = value,
+            FormatFlag::Italic => self.italic = value,
+            FormatFlag::Underline => self.underline = value,
+            FormatFlag::Strikethrough => self.strikethrough = value,
+            FormatFlag::InlineCode => self.inline_code = value,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,7 +450,9 @@ impl Document {
         let text = text.into();
         match &mut block.kind {
             BlockKind::Paragraph { runs } => {
-                *runs = vec![InlineRun::plain(text)];
+                // Preserve uniform inline format if the block already had a single run.
+                let format = runs.first().map(|r| r.format).unwrap_or_default();
+                *runs = vec![InlineRun { text, format }];
             }
             BlockKind::Code(code) => {
                 code.source = text;
@@ -428,6 +463,144 @@ impl Document {
             BlockKind::Divider => {}
         }
         Ok(())
+    }
+
+    /// Splits a paragraph block at `byte_offset` (clamped to UTF-8 char boundary).
+    ///
+    /// Splitting at the end of a block follows the style's `next_style` rule (e.g., `Question` ->
+    /// `Answer`); splitting mid-paragraph preserves the current style on both halves.
+    pub fn split_block_at(
+        &mut self,
+        block_id: BlockId,
+        byte_offset: usize,
+    ) -> Result<BlockId, CoreError> {
+        let index = self
+            .blocks
+            .iter()
+            .position(|b| b.id == block_id)
+            .ok_or(CoreError::BlockNotFound(block_id.0))?;
+        let current_style = self.blocks[index].style.clone();
+
+        let (left_runs, right_runs, split_at_end) = match &self.blocks[index].kind {
+            BlockKind::Paragraph { runs } => {
+                let total_len: usize = runs.iter().map(|r| r.text.len()).sum();
+                let clamped = byte_offset.min(total_len);
+                let (left, right) = split_runs_at(runs, clamped);
+                let trailing_empty = right.iter().all(|r| r.text.is_empty());
+                (left, right, trailing_empty)
+            }
+            _ => return self.insert_next_block_after(block_id),
+        };
+
+        let next_style = if split_at_end {
+            self.styles.next_style_for(&current_style)?
+        } else {
+            current_style
+        };
+
+        self.blocks[index].kind = BlockKind::Paragraph { runs: left_runs };
+        let new_id = self.alloc_block_id();
+        self.blocks.insert(
+            index + 1,
+            Block {
+                id: new_id,
+                style: next_style,
+                kind: BlockKind::Paragraph { runs: right_runs },
+            },
+        );
+        Ok(new_id)
+    }
+
+    /// Merges `block_id` into the end of the preceding paragraph block (called on Backspace at
+    /// column 0). Returns `Ok(Some((prev_id, join_byte_offset)))`, or `Ok(None)` if there is no
+    /// preceding paragraph block to merge into.
+    pub fn merge_with_previous(
+        &mut self,
+        block_id: BlockId,
+    ) -> Result<Option<(BlockId, usize)>, CoreError> {
+        let index = self
+            .blocks
+            .iter()
+            .position(|b| b.id == block_id)
+            .ok_or(CoreError::BlockNotFound(block_id.0))?;
+        if index == 0 {
+            return Ok(None);
+        }
+
+        let current_runs = match &self.blocks[index].kind {
+            BlockKind::Paragraph { runs } => runs.clone(),
+            BlockKind::Code(code) if code.source.is_empty() => Vec::new(),
+            _ => return Ok(None),
+        };
+
+        let prev_id = self.blocks[index - 1].id;
+        let join_offset = match &mut self.blocks[index - 1].kind {
+            BlockKind::Paragraph { runs } => {
+                let offset: usize = runs.iter().map(|r| r.text.len()).sum();
+                runs.extend(current_runs);
+                *runs = normalize_runs(runs.clone());
+                offset
+            }
+            _ => return Ok(None),
+        };
+
+        self.blocks.remove(index);
+        Ok(Some((prev_id, join_offset)))
+    }
+
+    /// Toggles `flag` across `range` (in UTF-8 byte offsets) inside a paragraph block.
+    /// If `range` is empty, toggles the flag across the entire block.
+    pub fn toggle_inline_format(
+        &mut self,
+        block_id: BlockId,
+        range: Range<usize>,
+        flag: FormatFlag,
+    ) -> Result<(), CoreError> {
+        let block = self
+            .blocks
+            .iter_mut()
+            .find(|b| b.id == block_id)
+            .ok_or(CoreError::BlockNotFound(block_id.0))?;
+        let BlockKind::Paragraph { runs } = &mut block.kind else {
+            return Ok(());
+        };
+
+        let total_len: usize = runs.iter().map(|r| r.text.len()).sum();
+        let (start, end) = if range.start >= range.end {
+            (0, total_len)
+        } else {
+            (range.start.min(total_len), range.end.min(total_len))
+        };
+
+        let (before, rest) = split_runs_at(runs, start);
+        let (mut middle, after) = split_runs_at(&rest, end - start);
+
+        let all_set = middle
+            .iter()
+            .filter(|r| !r.text.is_empty())
+            .all(|r| r.format.has(flag));
+        let target_value = !all_set;
+        for run in &mut middle {
+            run.format.set(flag, target_value);
+        }
+
+        let mut combined = before;
+        combined.extend(middle);
+        combined.extend(after);
+        *runs = normalize_runs(combined);
+        Ok(())
+    }
+
+    /// Returns `(word_count, char_count)` across all text and code blocks in the document.
+    pub fn word_and_char_count(&self) -> (usize, usize) {
+        let mut words = 0usize;
+        let mut chars = 0usize;
+        for block in &self.blocks {
+            let text = block.plain_text();
+            words += text.split_whitespace().count();
+            chars += text.chars().count();
+        }
+        (words, chars)
     }
 
     /// Computes formatted auto-numbering prefixes (e.g. `"Q1. "`, `"Q2. "`) for every block in order,
@@ -459,6 +632,59 @@ impl Document {
         self.next_block_id += 1;
         id
     }
+}
+
+fn split_runs_at(runs: &[InlineRun], offset: usize) -> (Vec<InlineRun>, Vec<InlineRun>) {
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let mut cursor = 0usize;
+
+    for run in runs {
+        let len = run.text.len();
+        if cursor + len <= offset {
+            left.push(run.clone());
+        } else if cursor >= offset {
+            right.push(run.clone());
+        } else {
+            let local = run.text.floor_char_boundary(offset - cursor);
+            let (l, r) = run.text.split_at(local);
+            if !l.is_empty() {
+                left.push(InlineRun {
+                    text: l.to_string(),
+                    format: run.format,
+                });
+            }
+            if !r.is_empty() {
+                right.push(InlineRun {
+                    text: r.to_string(),
+                    format: run.format,
+                });
+            }
+        }
+        cursor += len;
+    }
+
+    (normalize_runs(left), normalize_runs(right))
+}
+
+fn normalize_runs(runs: Vec<InlineRun>) -> Vec<InlineRun> {
+    let mut merged: Vec<InlineRun> = Vec::new();
+    for run in runs {
+        if run.text.is_empty() {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && last.format == run.format
+        {
+            last.text.push_str(&run.text);
+        } else {
+            merged.push(run);
+        }
+    }
+    if merged.is_empty() {
+        merged.push(InlineRun::plain(""));
+    }
+    merged
 }
 
 #[cfg(test)]
@@ -528,5 +754,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn split_and_merge_blocks_preserve_text_and_flow() -> Result<(), CoreError> {
+        let mut doc = Document::new("d3", "Edit", StyleSet::assignment_qa_preset());
+        let q1 = doc.push_paragraph("question", "Hello world")?;
+
+        // Mid-paragraph split keeps same style on both halves
+        let q2 = doc.split_block_at(q1, 6)?;
+        assert_eq!(doc.blocks[0].plain_text(), "Hello ");
+        assert_eq!(doc.blocks[1].plain_text(), "world");
+        assert_eq!(doc.blocks[1].style, StyleId::new("question"));
+
+        // End-of-paragraph split applies next_style flow (question -> answer)
+        let a1 = doc.split_block_at(q2, 5)?;
+        assert_eq!(doc.blocks[2].style, StyleId::new("answer"));
+        assert_eq!(doc.blocks[2].plain_text(), "");
+
+        // Merge q2 back into q1 restores "Hello world" with join offset 6
+        let merged = doc.merge_with_previous(q2)?;
+        assert_eq!(merged, Some((q1, 6)));
+        assert_eq!(doc.blocks[0].plain_text(), "Hello world");
+        assert_eq!(doc.blocks[1].id, a1);
+        Ok(())
+    }
+
+    #[test]
+    fn toggle_inline_format_splits_and_coalesces_runs() -> Result<(), CoreError> {
+        let mut doc = Document::new("d4", "Format", StyleSet::default_presets());
+        let b = doc.push_paragraph("body", "hello bold world")?;
+
+        doc.toggle_inline_format(b, 6..10, FormatFlag::Bold)?;
+        let BlockKind::Paragraph { runs } = &doc.blocks[0].kind else {
+            return Ok(());
+        };
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0].text, "hello ");
+        assert!(!runs[0].format.bold);
+        assert_eq!(runs[1].text, "bold");
+        assert!(runs[1].format.bold);
+        assert_eq!(runs[2].text, " world");
+        assert!(!runs[2].format.bold);
+
+        // Toggling same range again turns Bold off and coalesces back to 1 run
+        doc.toggle_inline_format(b, 6..10, FormatFlag::Bold)?;
+        let BlockKind::Paragraph { runs } = &doc.blocks[0].kind else {
+            return Ok(());
+        };
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "hello bold world");
+        assert!(!runs[0].format.bold);
+        Ok(())
     }
 }

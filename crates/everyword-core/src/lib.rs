@@ -2,13 +2,15 @@
 //! for `everyword`. No UI or filesystem I/O belongs in this crate.
 
 pub mod document;
+pub mod history;
 pub mod image;
 pub mod style;
 
 pub use document::{
-    Block, BlockId, BlockKind, CodeBlock, Document, HeaderFooter, ImageBlock, InlineRun, Margins,
-    PageSetup, TemplateKind, TextFormat, ThreeColumnBand,
+    Block, BlockId, BlockKind, CodeBlock, Document, FormatFlag, HeaderFooter, ImageBlock,
+    InlineRun, Margins, PageSetup, TemplateKind, TextFormat, ThreeColumnBand,
 };
+pub use history::EditHistory;
 pub use image::{FitOutcome, ImageDimensions, SpaceBudget, check_image_fit};
 pub use style::{
     AutoNumbering, BlockDecoration, FontWeight, NumberingFormat, StyleDef, StyleId, StyleSet,
