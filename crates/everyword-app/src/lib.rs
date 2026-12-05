@@ -107,6 +107,7 @@ pub struct EditorShell {
     sel_head: DocPos,
     marked_range: Option<Range<usize>>,
     is_dragging: bool,
+    caret_visible: bool,
     doc_focus: FocusHandle,
     fonts: FontFamilies,
     pub(crate) doc_layout: DocumentLayout,
@@ -164,6 +165,25 @@ impl EditorShell {
         let doc_focus = cx.focus_handle();
         window.focus(&doc_focus, cx);
 
+        // Blink the caret every 530ms while the document canvas has focus.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(530))
+                    .await;
+                let keep_going = this
+                    .update(cx, |shell, cx| {
+                        shell.caret_visible = !shell.caret_visible;
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
             document,
             history: EditHistory::new(100),
@@ -175,6 +195,7 @@ impl EditorShell {
             sel_head: initial_pos,
             marked_range: None,
             is_dragging: false,
+            caret_visible: true,
             doc_focus,
             fonts,
             doc_layout: DocumentLayout::default(),
@@ -260,6 +281,7 @@ impl EditorShell {
         self.sel_anchor = pos;
         self.sel_head = pos;
         self.marked_range = None;
+        self.caret_visible = true;
         self.sync_selected_style();
     }
 
@@ -297,9 +319,11 @@ impl EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        cx.stop_propagation();
         window.focus(&self.doc_focus, cx);
         let pos = self.doc_layout.pos_for_point(event.position);
         self.marked_range = None;
+        self.caret_visible = true;
 
         if event.click_count >= 3 {
             let len = self
@@ -371,6 +395,7 @@ impl EditorShell {
 
         match event.keystroke.key.as_str() {
             "left" => {
+                cx.stop_propagation();
                 if !shift && start < end {
                     self.set_caret(start);
                 } else if self.sel_head.offset > 0 {
@@ -401,6 +426,7 @@ impl EditorShell {
                 cx.notify();
             }
             "right" => {
+                cx.stop_propagation();
                 if !shift && start < end {
                     self.set_caret(end);
                 } else if self.sel_head.offset < cur_text.len() {
@@ -430,6 +456,7 @@ impl EditorShell {
                 cx.notify();
             }
             "home" => {
+                cx.stop_propagation();
                 let target = DocPos {
                     block_idx: cur_idx,
                     offset: 0,
@@ -442,6 +469,7 @@ impl EditorShell {
                 cx.notify();
             }
             "end" => {
+                cx.stop_propagation();
                 let target = DocPos {
                     block_idx: cur_idx,
                     offset: cur_text.len(),
@@ -454,6 +482,7 @@ impl EditorShell {
                 cx.notify();
             }
             "up" | "down" => {
+                cx.stop_propagation();
                 let delta = if event.keystroke.key == "up" { -1.0 } else { 1.0 };
                 let (origin, lh) = self.doc_layout.caret_geometry(self.sel_head);
                 let target_pt = Point::new(origin.x, origin.y + lh * delta + lh * 0.4);
@@ -467,6 +496,7 @@ impl EditorShell {
                 cx.notify();
             }
             "enter" => {
+                cx.stop_propagation();
                 self.history.record(self.document.clone());
                 let pos = if start < end {
                     self.document.delete_doc_range(start, end)
@@ -491,6 +521,7 @@ impl EditorShell {
                 }
             }
             "backspace" => {
+                cx.stop_propagation();
                 self.history.record(self.document.clone());
                 if start < end {
                     let caret = self.document.delete_doc_range(start, end);
@@ -518,6 +549,7 @@ impl EditorShell {
                 }
             }
             "delete" => {
+                cx.stop_propagation();
                 self.history.record(self.document.clone());
                 if start < end {
                     let caret = self.document.delete_doc_range(start, end);
@@ -545,6 +577,7 @@ impl EditorShell {
                 }
             }
             "tab" if is_code => {
+                cx.stop_propagation();
                 self.history.record(self.document.clone());
                 let pos = if start < end {
                     self.document.delete_doc_range(start, end)
@@ -566,10 +599,16 @@ impl EditorShell {
         }
     }
 
-    fn toggle_format_on_active(&mut self, flag: FormatFlag, cx: &mut Context<Self>) {
+    fn toggle_format_on_active(
+        &mut self,
+        flag: FormatFlag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (start, end) = self.ordered_selection();
         self.history.record(self.document.clone());
         self.document.toggle_format_doc_range(start, end, flag);
+        window.focus(&self.doc_focus, cx);
         self.mark_dirty(cx);
     }
 
@@ -673,7 +712,7 @@ impl EditorShell {
     pub(crate) fn select_and_apply_style(
         &mut self,
         id: StyleId,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.selected_style = id.clone();
@@ -685,6 +724,7 @@ impl EditorShell {
                 let block_id = self.document.blocks[idx].id;
                 let _ = self.document.set_block_style(block_id, id.clone());
             }
+            window.focus(&self.doc_focus, cx);
             self.mark_dirty(cx);
         } else {
             cx.notify();
@@ -1058,7 +1098,6 @@ impl Render for EditorShell {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .track_focus(&self.doc_focus)
             .when(!is_maximized, |el| {
                 el.rounded(px(12.)).border_1().border_color(border)
             })
@@ -1073,9 +1112,6 @@ impl Render for EditorShell {
                     this.is_dragging = false;
                 }),
             )
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.handle_key_down(event, window, cx);
-            }))
             // Document-wide keyboard shortcuts
             .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
             .on_action(cx.listener(|this, _: &Redo, _, cx| this.redo(cx)))
@@ -1093,20 +1129,20 @@ impl Render for EditorShell {
             .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy_selection(cx)))
             .on_action(cx.listener(|this, _: &CutSelection, _, cx| this.cut_selection(cx)))
             .on_action(cx.listener(|this, _: &PasteClipboard, _, cx| this.paste_clipboard(cx)))
-            .on_action(cx.listener(|this, _: &ToggleBold, _, cx| {
-                this.toggle_format_on_active(FormatFlag::Bold, cx)
+            .on_action(cx.listener(|this, _: &ToggleBold, window, cx| {
+                this.toggle_format_on_active(FormatFlag::Bold, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ToggleItalic, _, cx| {
-                this.toggle_format_on_active(FormatFlag::Italic, cx)
+            .on_action(cx.listener(|this, _: &ToggleItalic, window, cx| {
+                this.toggle_format_on_active(FormatFlag::Italic, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ToggleUnderline, _, cx| {
-                this.toggle_format_on_active(FormatFlag::Underline, cx)
+            .on_action(cx.listener(|this, _: &ToggleUnderline, window, cx| {
+                this.toggle_format_on_active(FormatFlag::Underline, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ToggleStrikethrough, _, cx| {
-                this.toggle_format_on_active(FormatFlag::Strikethrough, cx)
+            .on_action(cx.listener(|this, _: &ToggleStrikethrough, window, cx| {
+                this.toggle_format_on_active(FormatFlag::Strikethrough, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ToggleInlineCode, _, cx| {
-                this.toggle_format_on_active(FormatFlag::InlineCode, cx)
+            .on_action(cx.listener(|this, _: &ToggleInlineCode, window, cx| {
+                this.toggle_format_on_active(FormatFlag::InlineCode, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ApplyHeading1, window, cx| {
                 this.select_and_apply_style(StyleId::new("heading-1"), window, cx)
@@ -1316,8 +1352,8 @@ impl Render for EditorShell {
                                         .accessibility_label(format!("Toggle {flag:?}"))
                                         .child(label)
                                         .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, _, cx| {
-                                                this.toggle_format_on_active(flag, cx);
+                                            move |this, _: &ClickEvent, window, cx| {
+                                                this.toggle_format_on_active(flag, window, cx);
                                             },
                                         ))
                                 }),
@@ -1378,13 +1414,25 @@ impl Render for EditorShell {
                                                         border,
                                                         true,
                                                     ))
-                                                    // ONE continuous, borderless Word-processor canvas
+                                                    // ONE continuous, borderless Word-processor canvas (owns doc_focus inside ScrollView)
                                                     .child(
                                                         div()
                                                             .id("paper-body")
+                                                            .key_context("Editor")
+                                                            .track_focus(&self.doc_focus)
                                                             .flex_1()
                                                             .w_full()
                                                             .cursor_text()
+                                                            .on_key_down(cx.listener(
+                                                                |this,
+                                                                 event: &KeyDownEvent,
+                                                                 window,
+                                                                 cx| {
+                                                                    this.handle_key_down(
+                                                                        event, window, cx,
+                                                                    );
+                                                                },
+                                                            ))
                                                             .on_mouse_down(
                                                                 MouseButton::Left,
                                                                 cx.listener(
@@ -1403,7 +1451,8 @@ impl Render for EditorShell {
                                                                 focus_handle: self.doc_focus.clone(),
                                                                 document: self.document.clone(),
                                                                 fonts: self.fonts.clone(),
-                                                                is_focused: is_doc_focused,
+                                                                is_focused: is_doc_focused
+                                                                    && self.caret_visible,
                                                                 sel_start,
                                                                 sel_end,
                                                                 selection_color: primary
