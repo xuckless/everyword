@@ -591,6 +591,79 @@ impl Document {
         Ok(())
     }
 
+    /// Replaces `range` (UTF-8 byte offsets) inside a paragraph or code block with `replacement`,
+    /// preserving the inline formatting of the run at `range.start`. Returns the new caret offset.
+    pub fn replace_range(
+        &mut self,
+        block_id: BlockId,
+        range: Range<usize>,
+        replacement: &str,
+    ) -> Result<usize, CoreError> {
+        let block = self
+            .blocks
+            .iter_mut()
+            .find(|b| b.id == block_id)
+            .ok_or(CoreError::BlockNotFound(block_id.0))?;
+
+        match &mut block.kind {
+            BlockKind::Paragraph { runs } => {
+                let total: usize = runs.iter().map(|r| r.text.len()).sum();
+                let start = range.start.min(total);
+                let end = range.end.min(total).max(start);
+
+                let (before, rest) = split_runs_at(runs, start);
+                let (_removed, after) = split_runs_at(&rest, end - start);
+
+                let active_fmt = before
+                    .iter()
+                    .rev()
+                    .find(|r| !r.text.is_empty())
+                    .or_else(|| after.iter().find(|r| !r.text.is_empty()))
+                    .map(|r| r.format)
+                    .unwrap_or_default();
+
+                let mut combined = before;
+                if !replacement.is_empty() {
+                    combined.push(InlineRun {
+                        text: replacement.to_string(),
+                        format: active_fmt,
+                    });
+                }
+                combined.extend(after);
+                *runs = normalize_runs(combined);
+                Ok(start + replacement.len())
+            }
+            BlockKind::Code(code) => {
+                let start = code.source.floor_char_boundary(range.start.min(code.source.len()));
+                let end = code
+                    .source
+                    .floor_char_boundary(range.end.min(code.source.len()).max(start));
+                code.source.replace_range(start..end, replacement);
+                Ok(start + replacement.len())
+            }
+            BlockKind::Image(_) | BlockKind::Divider => Ok(0),
+        }
+    }
+
+    /// Returns the active [`TextFormat`] at `offset` inside a paragraph block.
+    pub fn format_at(&self, block_id: BlockId, offset: usize) -> TextFormat {
+        let Some(block) = self.blocks.iter().find(|b| b.id == block_id) else {
+            return TextFormat::default();
+        };
+        let BlockKind::Paragraph { runs } = &block.kind else {
+            return TextFormat::default();
+        };
+        let mut cursor = 0usize;
+        for run in runs {
+            let end = cursor + run.text.len();
+            if offset <= end {
+                return run.format;
+            }
+            cursor = end;
+        }
+        runs.last().map(|r| r.format).unwrap_or_default()
+    }
+
     /// Returns `(word_count, char_count)` across all text and code blocks in the document.
     pub fn word_and_char_count(&self) -> (usize, usize) {
         let mut words = 0usize;
@@ -805,6 +878,21 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].text, "hello bold world");
         assert!(!runs[0].format.bold);
+        Ok(())
+    }
+
+    #[test]
+    fn replace_range_preserves_inline_formatting_runs() -> Result<(), CoreError> {
+        let mut doc = Document::new("d5", "Replace", StyleSet::default_presets());
+        let b = doc.push_paragraph("body", "hello world")?;
+        doc.toggle_inline_format(b, 6..11, FormatFlag::Italic)?;
+
+        // Insert inside italic "world" -> stays italic
+        let caret = doc.replace_range(b, 11..11, "!")?;
+        assert_eq!(caret, 12);
+        assert_eq!(doc.blocks[0].plain_text(), "hello world!");
+        assert!(doc.format_at(b, 12).italic);
+        assert!(!doc.format_at(b, 2).italic);
         Ok(())
     }
 }

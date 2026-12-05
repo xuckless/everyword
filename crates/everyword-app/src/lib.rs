@@ -1,35 +1,40 @@
-//! `everyword` application shell built the Parallax 0.6 way.
+//! `everyword` application shell built the Parallax 0.6 way with a custom GPUI rich-text editor.
 //!
-//! Phase 1 Core Text Editing + Phase 2 Style Studio:
-//! - Wrapped multi-line paragraphs (`Chord::Plain` Enter splits/flows, Shift+Enter soft break)
-//! - Backspace at column 0 merges with previous paragraph at exact join caret offset
-//! - Up/Down arrow navigation across block boundaries
-//! - Inline formatting (Bold, Italic, Underline, Strikethrough, Inline Code) + Undo/Redo + Shortcuts
-//! - Unified frosted-glass top bar, formatting bar, scrollable canvas, and compact Pages Inspector.
+//! Features:
+//! - Custom `RichBlockElement` + `EntityInputHandler` with true mixed inline runs (**bold**,
+//!   *italic*, <u>underline</u>, <s>strikethrough</s>, `inline code`) inside the same paragraph
+//! - Click-to-place caret, drag-to-select, double-click word selection, full keyboard + IME
+//! - Wrapped multi-line paragraphs, Enter split/flow (`Question` -> `Answer`), Shift+Enter soft break,
+//!   Backspace merge at column 0, Up/Down/Left/Right cross-block navigation, Undo/Redo, Copy/Cut/Paste
+//! - Unified frosted-glass top bar, compact formatting bar, scrollable canvas, and Apple Pages Inspector.
 
+mod editor;
 mod inspector;
 mod theme;
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use everyword_core::{
-    Block, BlockId, BlockKind, Document, EditHistory, FontWeight, FormatFlag, StyleDef, StyleId,
-    TemplateKind, TextAlign, TextFormat,
+    Block, BlockId, BlockKind, Document, EditHistory, FormatFlag, StyleDef, StyleId, TemplateKind,
+    TextFormat,
 };
 use everyword_store::{SaveEvent, SaveState, Vault, transition_save_state};
-use parallax::ext::text_selection::Selection;
 use parallax::gpui::{
-    App, Bounds, ClickEvent, Context, Entity, FontWeight as GpuiFontWeight, Hsla, KeyBinding,
-    KeyDownEvent, MouseButton, MouseDownEvent, ScrollHandle, Subscription, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowOptions,
-    div, prelude::*, px, rgb, size, transparent_black,
+    App, Bounds, ClickEvent, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle,
+    Focusable, FontWeight as GpuiFontWeight, Hsla, KeyBinding, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString,
+    Subscription, TitlebarOptions, UTF16Selection, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowDecorations, WindowOptions, div, prelude::*, px, rgb,
+    size, transparent_black,
 };
-use parallax::widgets::text_field::{Chord, TextField, TextFieldEvent, TextFieldPart};
+use parallax::widgets::text_field::{TextField, TextFieldEvent, TextFieldPart};
 use parallax::widgets::{
     Appearance, Button, ButtonVariant, ControlSize, Root, ScrollView, Scrollbars, SegmentItem,
     SegmentedControl, Theme,
 };
 
+use crate::editor::{BlockLayout, RichBlockElement, word_range_at};
 use crate::theme::{everyword_theme, frosted_backdrop};
 
 parallax::gpui::actions!(
@@ -38,6 +43,10 @@ parallax::gpui::actions!(
         Undo,
         Redo,
         SaveDocument,
+        SelectAll,
+        CopySelection,
+        CutSelection,
+        PasteClipboard,
         ToggleBold,
         ToggleItalic,
         ToggleUnderline,
@@ -102,21 +111,38 @@ pub struct EditorShell {
     inspector_open: bool,
     pub(crate) selected_style: StyleId,
     selected_block: Option<BlockId>,
+    /// Selection anchor & head (UTF-8 byte offsets within `selected_block`).
+    sel_anchor: usize,
+    sel_head: usize,
+    marked_range: Option<Range<usize>>,
+    is_dragging: bool,
+    doc_focus: FocusHandle,
+    pub(crate) block_layouts: BTreeMap<BlockId, BlockLayout>,
     vault: Option<Vault>,
     pub(crate) saved_style_sets: Vec<String>,
     pub(crate) status_note: Option<String>,
     canvas_scroll: ScrollHandle,
     inspector_scroll: ScrollHandle,
-    block_fields: BTreeMap<BlockId, Entity<TextField>>,
     band_fields: [Entity<TextField>; 6],
-    _field_subs: Vec<Subscription>,
+    _band_subs: Vec<Subscription>,
     _appearance_sync: Option<Subscription>,
+}
+
+impl Focusable for EditorShell {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.doc_focus.clone()
+    }
 }
 
 impl EditorShell {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let document = Document::sample_assignment();
         let selected_block = document.blocks.get(1).map(|b| b.id);
+        let initial_len = document
+            .blocks
+            .get(1)
+            .map(|b| b.plain_text().len())
+            .unwrap_or(0);
         let vault = Vault::open(Vault::default_root()).ok();
         let saved_style_sets = vault
             .as_ref()
@@ -131,20 +157,10 @@ impl EditorShell {
                 })
             });
 
-        let mut field_subs = Vec::new();
-        let band_fields = Self::build_band_fields(&document, window, cx, &mut field_subs);
-        let mut block_fields = BTreeMap::new();
-        for block in &document.blocks {
-            let style = document.styles.get(&block.style);
-            let field = Self::build_block_field(block, style, window, cx, &mut field_subs);
-            block_fields.insert(block.id, field);
-        }
-
-        if let Some(id) = selected_block
-            && let Some(field) = block_fields.get(&id)
-        {
-            field.update(cx, |tf, cx| tf.focus(window, cx));
-        }
+        let mut band_subs = Vec::new();
+        let band_fields = Self::build_band_fields(&document, window, cx, &mut band_subs);
+        let doc_focus = cx.focus_handle();
+        window.focus(&doc_focus, cx);
 
         Self {
             document,
@@ -154,14 +170,19 @@ impl EditorShell {
             inspector_open: true,
             selected_style: StyleId::new("question"),
             selected_block,
+            sel_anchor: initial_len,
+            sel_head: initial_len,
+            marked_range: None,
+            is_dragging: false,
+            doc_focus,
+            block_layouts: BTreeMap::new(),
             vault,
             saved_style_sets,
             status_note: None,
             canvas_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
-            block_fields,
             band_fields,
-            _field_subs: field_subs,
+            _band_subs: band_subs,
             _appearance_sync: appearance_sync,
         }
     }
@@ -219,203 +240,262 @@ impl EditorShell {
         })
     }
 
-    fn build_block_field(
-        block: &Block,
-        style: Option<&StyleDef>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        subs: &mut Vec<Subscription>,
-    ) -> Entity<TextField> {
-        let block_id = block.id;
-        let is_code = matches!(block.kind, BlockKind::Code(_));
-        let initial = block.plain_text();
-        let placeholder = if is_code { "Write code..." } else { "Type here..." };
-        let ink_rgb = style.map(|s| s.text_rgb).unwrap_or(0x1f2937);
-        let font_size = style.map(|s| s.font_size_pt).unwrap_or(11.5);
-        let base_weight = style
-            .map(|s| map_weight(s.font_weight))
-            .unwrap_or(GpuiFontWeight::NORMAL);
-        let inline_fmt = block_primary_format(block);
-
-        let field = cx.new(|cx| {
-            let mut tf = TextField::new(format!("block-input-{}", block_id.0), cx)
-                .placeholder(placeholder)
-                .part(TextFieldPart::Field, move |s| {
-                    let mut s = s
-                        .bg(if inline_fmt.inline_code {
-                            rgb(0xf3f4f6).into()
-                        } else {
-                            transparent_black()
-                        })
-                        .border_0()
-                        .px(px(0.))
-                        .py(px(2.));
-                    if inline_fmt.inline_code {
-                        s = s.px(px(4.)).rounded(px(4.));
-                    }
-                    s
-                })
-                .part(TextFieldPart::Input, move |s| {
-                    let mut s = s
-                        .text_color(rgb(ink_rgb))
-                        .text_size(px(font_size))
-                        .font_weight(if inline_fmt.bold {
-                            GpuiFontWeight::BOLD
-                        } else {
-                            base_weight
-                        });
-                    if inline_fmt.italic {
-                        s = s.italic();
-                    }
-                    if inline_fmt.underline {
-                        s = s.underline();
-                    }
-                    if inline_fmt.strikethrough {
-                        s = s.line_through();
-                    }
-                    s
-                })
-                .part(TextFieldPart::Placeholder, |s| s.text_color(rgb(0x9ca3af)))
-                .part(TextFieldPart::Caret, |s| s.bg(rgb(0x2563eb)));
-
-            // Paragraphs wrap naturally across lines; Enter splits/flows, Shift+Enter inserts newline.
-            // Code blocks keep Enter as newline.
-            tf = if is_code {
-                tf.multi_line(2, Some(28), None)
-            } else {
-                tf.multi_line(1, None, Some(Chord::Plain))
-            };
-            tf.set_text(&initial, window, cx);
-            tf
-        });
-
-        let sub =
-            cx.subscribe_in(&field, window, move |this, field, event: &TextFieldEvent, window, cx| {
-                match event {
-                    TextFieldEvent::Focus => {
-                        this.selected_block = Some(block_id);
-                        if let Some(b) = this.document.blocks.iter().find(|b| b.id == block_id) {
-                            this.selected_style = b.style.clone();
-                        }
-                        cx.notify();
-                    }
-                    TextFieldEvent::Change => {
-                        let text = field.read(cx).text().to_string();
-                        let _ = this.document.set_block_text(block_id, text);
-                        this.mark_dirty(cx);
-                    }
-                    TextFieldEvent::Submit => {
-                        let offset = field.read(cx).selection().extent;
-                        this.split_block_and_focus(block_id, offset, window, cx);
-                    }
-                    _ => {}
-                }
-            });
-        subs.push(sub);
-        field
+    fn selected_range(&self) -> Range<usize> {
+        self.sel_anchor.min(self.sel_head)..self.sel_anchor.max(self.sel_head)
     }
 
-    fn rebuild_all_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.rebuild_all_fields_with_caret(None, window, cx);
+    fn active_block_text(&self) -> String {
+        self.selected_block
+            .and_then(|id| self.document.blocks.iter().find(|b| b.id == id))
+            .map(Block::plain_text)
+            .unwrap_or_default()
     }
 
-    fn rebuild_all_fields_with_caret(
-        &mut self,
-        caret: Option<(BlockId, usize)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self._field_subs.clear();
-        self.block_fields.clear();
-        self.band_fields =
-            Self::build_band_fields(&self.document, window, cx, &mut self._field_subs);
-        for block in &self.document.blocks {
-            let style = self.document.styles.get(&block.style);
-            let field = Self::build_block_field(block, style, window, cx, &mut self._field_subs);
-            self.block_fields.insert(block.id, field);
-        }
-
-        let target = caret
-            .map(|(id, off)| (id, Some(off)))
-            .or_else(|| self.selected_block.map(|id| (id, None)));
-        if let Some((id, offset)) = target
-            && let Some(field) = self.block_fields.get(&id)
-        {
-            field.update(cx, |tf, cx| {
-                tf.focus(window, cx);
-                if let Some(off) = offset {
-                    tf.set_selection(Selection::collapsed(off), window, cx);
-                }
-            });
-        }
+    fn clamp_caret(&mut self) {
+        let len = self.active_block_text().len();
+        self.sel_anchor = self.sel_anchor.min(len);
+        self.sel_head = self.sel_head.min(len);
     }
 
-    fn split_block_and_focus(
+    fn set_caret(&mut self, offset: usize) {
+        self.sel_anchor = offset;
+        self.sel_head = offset;
+        self.marked_range = None;
+    }
+
+    fn handle_block_mouse_down(
         &mut self,
         block_id: BlockId,
-        byte_offset: usize,
+        event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.history.record(self.document.clone());
-        if let Ok(new_id) = self.document.split_block_at(block_id, byte_offset) {
-            self.selected_block = Some(new_id);
-            if let Some(b) = self.document.blocks.iter().find(|b| b.id == new_id) {
-                self.selected_style = b.style.clone();
-            }
-            self.rebuild_all_fields_with_caret(Some((new_id, 0)), window, cx);
-            self.mark_dirty(cx);
+        window.focus(&self.doc_focus, cx);
+        let Some(block) = self.document.blocks.iter().find(|b| b.id == block_id) else {
+            return;
+        };
+        let text = block.plain_text();
+        let style = block.style.clone();
+        let offset = self
+            .block_layouts
+            .get(&block_id)
+            .map(|l| l.index_for_position(event.position))
+            .unwrap_or(text.len());
+
+        self.selected_block = Some(block_id);
+        self.selected_style = style;
+        self.marked_range = None;
+
+        if event.click_count >= 3 {
+            self.sel_anchor = 0;
+            self.sel_head = text.len();
+            self.is_dragging = false;
+        } else if event.click_count == 2 {
+            let range = word_range_at(&text, offset);
+            self.sel_anchor = range.start;
+            self.sel_head = range.end;
+            self.is_dragging = false;
+        } else if event.modifiers.shift {
+            self.sel_head = offset;
+            self.is_dragging = true;
+        } else {
+            self.sel_anchor = offset;
+            self.sel_head = offset;
+            self.is_dragging = true;
+        }
+        cx.notify();
+    }
+
+    fn handle_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.is_dragging {
+            return;
+        }
+        let Some(block_id) = self.selected_block else {
+            return;
+        };
+        if let Some(layout) = self.block_layouts.get(&block_id) {
+            self.sel_head = layout.index_for_position(event.position);
+            cx.notify();
         }
     }
 
-    fn handle_block_boundary_key(
-        &mut self,
-        block_id: BlockId,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.control || event.keystroke.modifiers.platform {
             return;
         }
-        let Some(field) = self.block_fields.get(&block_id) else {
+        let Some(block_id) = self.selected_block else {
             return;
         };
-        let (sel, len) = {
-            let tf = field.read(cx);
-            (tf.selection(), tf.text().len())
-        };
+        let text = self.active_block_text();
+        let shift = event.keystroke.modifiers.shift;
+        let is_code = self
+            .document
+            .blocks
+            .iter()
+            .find(|b| b.id == block_id)
+            .is_some_and(|b| matches!(b.kind, BlockKind::Code(_)));
 
         match event.keystroke.key.as_str() {
-            "backspace" if sel.base == 0 && sel.extent == 0 => {
+            "left" => {
+                let range = self.selected_range();
+                if !shift && range.start < range.end {
+                    self.set_caret(range.start);
+                } else if self.sel_head > 0 {
+                    let prev = prev_char_boundary(&text, self.sel_head);
+                    if shift {
+                        self.sel_head = prev;
+                    } else {
+                        self.set_caret(prev);
+                    }
+                } else if !shift {
+                    self.move_to_adjacent_block(block_id, -1);
+                }
+                cx.notify();
+            }
+            "right" => {
+                let range = self.selected_range();
+                if !shift && range.start < range.end {
+                    self.set_caret(range.end);
+                } else if self.sel_head < text.len() {
+                    let next = next_char_boundary(&text, self.sel_head);
+                    if shift {
+                        self.sel_head = next;
+                    } else {
+                        self.set_caret(next);
+                    }
+                } else if !shift {
+                    self.move_to_adjacent_block(block_id, 1);
+                }
+                cx.notify();
+            }
+            "home" => {
+                if shift {
+                    self.sel_head = 0;
+                } else {
+                    self.set_caret(0);
+                }
+                cx.notify();
+            }
+            "end" => {
+                if shift {
+                    self.sel_head = text.len();
+                } else {
+                    self.set_caret(text.len());
+                }
+                cx.notify();
+            }
+            "up" => {
+                self.move_vertical(block_id, -1, shift);
+                cx.notify();
+            }
+            "down" => {
+                self.move_vertical(block_id, 1, shift);
+                cx.notify();
+            }
+            "enter" => {
                 self.history.record(self.document.clone());
-                if let Ok(Some((prev_id, join_offset))) = self.document.merge_with_previous(block_id)
+                let range = self.selected_range();
+                if shift || is_code {
+                    if let Ok(caret) = self.document.replace_range(block_id, range, "\n") {
+                        self.set_caret(caret);
+                        self.mark_dirty(cx);
+                    }
+                } else {
+                    if range.start < range.end {
+                        let _ = self.document.replace_range(block_id, range.clone(), "");
+                    }
+                    if let Ok(new_id) = self.document.split_block_at(block_id, range.start) {
+                        self.selected_block = Some(new_id);
+                        if let Some(b) = self.document.blocks.iter().find(|b| b.id == new_id) {
+                            self.selected_style = b.style.clone();
+                        }
+                        self.set_caret(0);
+                        self.mark_dirty(cx);
+                    }
+                }
+            }
+            "backspace" => {
+                let range = self.selected_range();
+                self.history.record(self.document.clone());
+                if range.start < range.end {
+                    if let Ok(caret) = self.document.replace_range(block_id, range, "") {
+                        self.set_caret(caret);
+                        self.mark_dirty(cx);
+                    }
+                } else if range.start > 0 {
+                    let prev = prev_char_boundary(&text, range.start);
+                    if let Ok(caret) = self.document.replace_range(block_id, prev..range.start, "") {
+                        self.set_caret(caret);
+                        self.mark_dirty(cx);
+                    }
+                } else if let Ok(Some((prev_id, join_offset))) =
+                    self.document.merge_with_previous(block_id)
                 {
                     self.selected_block = Some(prev_id);
                     if let Some(b) = self.document.blocks.iter().find(|b| b.id == prev_id) {
                         self.selected_style = b.style.clone();
                     }
-                    self.rebuild_all_fields_with_caret(Some((prev_id, join_offset)), window, cx);
+                    self.set_caret(join_offset);
                     self.mark_dirty(cx);
                 }
             }
-            "up" if sel.base == 0 && sel.extent == 0 => {
-                self.focus_adjacent_block(block_id, -1, window, cx);
+            "delete" => {
+                let range = self.selected_range();
+                self.history.record(self.document.clone());
+                if range.start < range.end {
+                    if let Ok(caret) = self.document.replace_range(block_id, range, "") {
+                        self.set_caret(caret);
+                        self.mark_dirty(cx);
+                    }
+                } else if range.end < text.len() {
+                    let next = next_char_boundary(&text, range.end);
+                    if let Ok(caret) = self.document.replace_range(block_id, range.end..next, "") {
+                        self.set_caret(caret);
+                        self.mark_dirty(cx);
+                    }
+                }
             }
-            "down" if sel.base == len && sel.extent == len => {
-                self.focus_adjacent_block(block_id, 1, window, cx);
+            "tab" if is_code => {
+                self.history.record(self.document.clone());
+                let range = self.selected_range();
+                if let Ok(caret) = self.document.replace_range(block_id, range, "    ") {
+                    self.set_caret(caret);
+                    self.mark_dirty(cx);
+                }
             }
             _ => {}
         }
     }
 
-    fn focus_adjacent_block(
-        &mut self,
-        block_id: BlockId,
-        delta: isize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn move_vertical(&mut self, block_id: BlockId, delta: isize, shift: bool) {
+        let Some(layout) = self.block_layouts.get(&block_id).cloned() else {
+            self.move_to_adjacent_block(block_id, delta);
+            return;
+        };
+        let cur_pos = layout.caret_position(self.sel_head);
+        let target_y = if delta < 0 {
+            cur_pos.y - layout.line_height
+        } else {
+            cur_pos.y + layout.line_height
+        };
+        let top = layout.bounds.origin.y;
+        let bottom = top + layout.bounds.size.height;
+
+        if target_y < top || target_y >= bottom {
+            if !shift {
+                self.move_to_adjacent_block(block_id, delta);
+            }
+            return;
+        }
+        let next_idx = layout.index_for_position(Point::new(cur_pos.x, target_y));
+        if shift {
+            self.sel_head = next_idx;
+        } else {
+            self.set_caret(next_idx);
+        }
+    }
+
+    fn move_to_adjacent_block(&mut self, block_id: BlockId, delta: isize) {
         let Some(idx) = self.document.blocks.iter().position(|b| b.id == block_id) else {
             return;
         };
@@ -425,65 +505,85 @@ impl EditorShell {
         let Some(target) = self.document.blocks.get(next_idx) else {
             return;
         };
-        let target_id = target.id;
-        let target_style = target.style.clone();
-        if let Some(field) = self.block_fields.get(&target_id) {
-            let caret = if delta < 0 {
-                field.read(cx).text().len()
-            } else {
-                0
-            };
-            field.update(cx, |tf, cx| {
-                tf.focus(window, cx);
-                tf.set_selection(Selection::collapsed(caret), window, cx);
-            });
-            self.selected_block = Some(target_id);
-            self.selected_style = target_style;
-            cx.notify();
-        }
+        self.selected_block = Some(target.id);
+        self.selected_style = target.style.clone();
+        let caret = if delta < 0 {
+            target.plain_text().len()
+        } else {
+            0
+        };
+        self.set_caret(caret);
     }
 
-    fn toggle_format_on_active(
-        &mut self,
-        flag: FormatFlag,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn toggle_format_on_active(&mut self, flag: FormatFlag, cx: &mut Context<Self>) {
         let Some(block_id) = self.selected_block else {
             return;
         };
-        let range = self
-            .block_fields
-            .get(&block_id)
-            .map(|f| {
-                let s = f.read(cx).selection();
-                s.base.min(s.extent)..s.base.max(s.extent)
-            })
-            .unwrap_or(0..0);
-        let caret = range.end;
+        let range = self.selected_range();
         self.history.record(self.document.clone());
         if self
             .document
             .toggle_inline_format(block_id, range, flag)
             .is_ok()
         {
-            self.rebuild_all_fields_with_caret(Some((block_id, caret)), window, cx);
             self.mark_dirty(cx);
         }
     }
 
-    fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn copy_selection(&self, cx: &mut Context<Self>) {
+        let range = self.selected_range();
+        if range.start >= range.end {
+            return;
+        }
+        let text = self.active_block_text();
+        if let Some(slice) = text.get(range) {
+            cx.write_to_clipboard(ClipboardItem::new_string(slice.to_string()));
+        }
+    }
+
+    fn cut_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(block_id) = self.selected_block else {
+            return;
+        };
+        let range = self.selected_range();
+        if range.start >= range.end {
+            return;
+        }
+        self.copy_selection(cx);
+        self.history.record(self.document.clone());
+        if let Ok(caret) = self.document.replace_range(block_id, range, "") {
+            self.set_caret(caret);
+            self.mark_dirty(cx);
+        }
+    }
+
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(block_id) = self.selected_block else {
+            return;
+        };
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        self.history.record(self.document.clone());
+        let range = self.selected_range();
+        if let Ok(caret) = self.document.replace_range(block_id, range, &text) {
+            self.set_caret(caret);
+            self.mark_dirty(cx);
+        }
+    }
+
+    fn undo(&mut self, cx: &mut Context<Self>) {
         if let Some(prev) = self.history.undo(self.document.clone()) {
             self.document = prev;
-            self.rebuild_all_fields(window, cx);
+            self.clamp_caret();
             self.mark_dirty(cx);
         }
     }
 
-    fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn redo(&mut self, cx: &mut Context<Self>) {
         if let Some(next) = self.history.redo(self.document.clone()) {
             self.document = next;
-            self.rebuild_all_fields(window, cx);
+            self.clamp_caret();
             self.mark_dirty(cx);
         }
     }
@@ -496,15 +596,12 @@ impl EditorShell {
     ) {
         self.history.record(self.document.clone());
         if let Ok(new_id) = self.document.insert_next_block_after(after_id)
-            && let Some(new_block) = self.document.blocks.iter().find(|b| b.id == new_id).cloned()
+            && let Some(new_block) = self.document.blocks.iter().find(|b| b.id == new_id)
         {
-            let style = self.document.styles.get(&new_block.style);
-            let field =
-                Self::build_block_field(&new_block, style, window, cx, &mut self._field_subs);
-            field.update(cx, |tf, cx| tf.focus(window, cx));
-            self.block_fields.insert(new_id, field);
             self.selected_block = Some(new_id);
-            self.selected_style = new_block.style;
+            self.selected_style = new_block.style.clone();
+            self.set_caret(0);
+            window.focus(&self.doc_focus, cx);
             self.mark_dirty(cx);
         }
     }
@@ -514,15 +611,11 @@ impl EditorShell {
         if let Ok(new_id) = self
             .document
             .push_code_block("rust", "// new code block", true)
-            && let Some(new_block) = self.document.blocks.iter().find(|b| b.id == new_id).cloned()
         {
-            let style = self.document.styles.get(&new_block.style);
-            let field =
-                Self::build_block_field(&new_block, style, window, cx, &mut self._field_subs);
-            field.update(cx, |tf, cx| tf.focus(window, cx));
-            self.block_fields.insert(new_id, field);
             self.selected_block = Some(new_id);
             self.selected_style = StyleId::new("code");
+            self.set_caret(17);
+            window.focus(&self.doc_focus, cx);
             self.mark_dirty(cx);
         }
     }
@@ -535,14 +628,13 @@ impl EditorShell {
     pub(crate) fn select_and_apply_style(
         &mut self,
         id: StyleId,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.selected_style = id.clone();
         if let Some(block_id) = self.selected_block {
             self.history.record(self.document.clone());
             let _ = self.document.set_block_style(block_id, id);
-            self.rebuild_all_fields(window, cx);
             self.mark_dirty(cx);
         } else {
             cx.notify();
@@ -552,14 +644,13 @@ impl EditorShell {
     pub(crate) fn mutate_style(
         &mut self,
         id: &StyleId,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut StyleDef),
     ) {
         self.history.record(self.document.clone());
         if let Some(def) = self.document.styles.get_mut(id) {
             f(def);
-            self.rebuild_all_fields(window, cx);
             self.mark_dirty(cx);
         }
     }
@@ -642,7 +733,7 @@ impl EditorShell {
     pub(crate) fn load_style_set_from_vault(
         &mut self,
         slug: &str,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(vault) = &self.vault else {
@@ -652,7 +743,6 @@ impl EditorShell {
             self.history.record(self.document.clone());
             self.document.styles = set;
             self.status_note = Some(format!("Applied vault set '{slug}'"));
-            self.rebuild_all_fields(window, cx);
             self.mark_dirty(cx);
         }
     }
@@ -672,8 +762,12 @@ impl EditorShell {
             .first()
             .map(|b| b.style.clone())
             .unwrap_or_else(|| StyleId::new("body"));
+        self.set_caret(0);
+        self._band_subs.clear();
+        self.band_fields =
+            Self::build_band_fields(&self.document, window, cx, &mut self._band_subs);
         self.status_note = Some(format!("Loaded {} template", template.label()));
-        self.rebuild_all_fields(window, cx);
+        window.focus(&self.doc_focus, cx);
         self.mark_dirty(cx);
     }
 
@@ -716,10 +810,140 @@ impl EditorShell {
     }
 
     fn active_format(&self) -> TextFormat {
-        self.selected_block
-            .and_then(|id| self.document.blocks.iter().find(|b| b.id == id))
-            .map(block_primary_format)
-            .unwrap_or_default()
+        let Some(block_id) = self.selected_block else {
+            return TextFormat::default();
+        };
+        self.document.format_at(block_id, self.sel_head)
+    }
+}
+
+impl EntityInputHandler for EditorShell {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let text = self.active_block_text();
+        let range = utf16_range_to_utf8(&text, range_utf16);
+        *adjusted_range = Some(utf8_range_to_utf16(&text, range.clone()));
+        text.get(range).map(str::to_string)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let text = self.active_block_text();
+        let range = self.selected_range();
+        Some(UTF16Selection {
+            range: utf8_range_to_utf16(&text, range),
+            reversed: self.sel_head < self.sel_anchor,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let text = self.active_block_text();
+        self.marked_range
+            .clone()
+            .map(|r| utf8_range_to_utf16(&text, r))
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.marked_range = None;
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(block_id) = self.selected_block else {
+            return;
+        };
+        let text = self.active_block_text();
+        let range = range_utf16
+            .map(|r| utf16_range_to_utf8(&text, r))
+            .or_else(|| self.marked_range.clone())
+            .unwrap_or_else(|| self.selected_range());
+        self.marked_range = None;
+        if let Ok(caret) = self.document.replace_range(block_id, range, new_text) {
+            self.set_caret(caret);
+            self.mark_dirty(cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(block_id) = self.selected_block else {
+            return;
+        };
+        let text = self.active_block_text();
+        let range = range_utf16
+            .map(|r| utf16_range_to_utf8(&text, r))
+            .or_else(|| self.marked_range.clone())
+            .unwrap_or_else(|| self.selected_range());
+        let start = range.start;
+        if let Ok(end) = self.document.replace_range(block_id, range, new_text) {
+            self.marked_range = if new_text.is_empty() {
+                None
+            } else {
+                Some(start..end)
+            };
+            if let Some(sel_u16) = new_selected_range_utf16 {
+                let updated = self.active_block_text();
+                let rel = utf16_range_to_utf8(new_text, sel_u16);
+                let a = (start + rel.start).min(updated.len());
+                let b = (start + rel.end).min(updated.len());
+                self.sel_anchor = a;
+                self.sel_head = b;
+            } else {
+                self.set_caret(end);
+            }
+            self.mark_dirty(cx);
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let block_id = self.selected_block?;
+        let layout = self.block_layouts.get(&block_id)?;
+        let text = self.active_block_text();
+        let range = utf16_range_to_utf8(&text, range_utf16);
+        Some(layout.caret_bounds(range.start))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let block_id = self.selected_block?;
+        let layout = self.block_layouts.get(&block_id)?;
+        let text = self.active_block_text();
+        let utf8_idx = layout.index_for_position(point);
+        Some(utf8_offset_to_utf16(&text, utf8_idx))
     }
 }
 
@@ -742,6 +966,7 @@ impl Render for EditorShell {
             SaveState::Dirty { .. } | SaveState::Failed { .. }
         );
         let is_maximized = window.is_maximized();
+        let is_doc_focused = self.doc_focus.is_focused(window);
         let active_fmt = self.active_format();
         let (words, chars) = self.document.word_and_char_count();
         let active_style_name = self
@@ -753,35 +978,84 @@ impl Render for EditorShell {
 
         let prefixes = self.document.resolved_prefixes();
         let view = cx.entity().clone();
+        let fallback_style = self
+            .document
+            .styles
+            .get(&StyleId::new("body"))
+            .cloned()
+            .unwrap_or_else(|| {
+                everyword_core::StyleSet::default_presets()
+                    .iter()
+                    .next()
+                    .cloned()
+                    .unwrap_or(StyleDef {
+                        id: StyleId::new("body"),
+                        name: "Body".to_string(),
+                        built_in: true,
+                        font_family: "System".to_string(),
+                        font_size_pt: 11.5,
+                        font_weight: everyword_core::FontWeight::Regular,
+                        line_height: 1.5,
+                        space_before_pt: 0.0,
+                        space_after_pt: 8.0,
+                        text_rgb: 0x1f2937,
+                        align: everyword_core::TextAlign::Left,
+                        next_style: None,
+                        numbering: None,
+                        decoration: Default::default(),
+                    })
+            });
 
         div()
             .size_full()
             .flex()
             .flex_col()
             .overflow_hidden()
+            .track_focus(&self.doc_focus)
             .when(!is_maximized, |el| {
                 el.rounded(px(12.)).border_1().border_color(border)
             })
             .backdrop(bg_glass)
             .text_color(fg)
-            // Wire document-wide keyboard shortcuts (Pages / Google Docs standard)
-            .on_action(cx.listener(|this, _: &Undo, window, cx| this.undo(window, cx)))
-            .on_action(cx.listener(|this, _: &Redo, window, cx| this.redo(window, cx)))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.handle_mouse_move(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, _| {
+                    this.is_dragging = false;
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_key_down(event, window, cx);
+            }))
+            // Document-wide keyboard shortcuts
+            .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
+            .on_action(cx.listener(|this, _: &Redo, _, cx| this.redo(cx)))
             .on_action(cx.listener(|this, _: &SaveDocument, _, cx| this.flush_save(cx)))
-            .on_action(cx.listener(|this, _: &ToggleBold, window, cx| {
-                this.toggle_format_on_active(FormatFlag::Bold, window, cx)
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                let len = this.active_block_text().len();
+                this.sel_anchor = 0;
+                this.sel_head = len;
+                cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleItalic, window, cx| {
-                this.toggle_format_on_active(FormatFlag::Italic, window, cx)
+            .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy_selection(cx)))
+            .on_action(cx.listener(|this, _: &CutSelection, _, cx| this.cut_selection(cx)))
+            .on_action(cx.listener(|this, _: &PasteClipboard, _, cx| this.paste_clipboard(cx)))
+            .on_action(cx.listener(|this, _: &ToggleBold, _, cx| {
+                this.toggle_format_on_active(FormatFlag::Bold, cx)
             }))
-            .on_action(cx.listener(|this, _: &ToggleUnderline, window, cx| {
-                this.toggle_format_on_active(FormatFlag::Underline, window, cx)
+            .on_action(cx.listener(|this, _: &ToggleItalic, _, cx| {
+                this.toggle_format_on_active(FormatFlag::Italic, cx)
             }))
-            .on_action(cx.listener(|this, _: &ToggleStrikethrough, window, cx| {
-                this.toggle_format_on_active(FormatFlag::Strikethrough, window, cx)
+            .on_action(cx.listener(|this, _: &ToggleUnderline, _, cx| {
+                this.toggle_format_on_active(FormatFlag::Underline, cx)
             }))
-            .on_action(cx.listener(|this, _: &ToggleInlineCode, window, cx| {
-                this.toggle_format_on_active(FormatFlag::InlineCode, window, cx)
+            .on_action(cx.listener(|this, _: &ToggleStrikethrough, _, cx| {
+                this.toggle_format_on_active(FormatFlag::Strikethrough, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleInlineCode, _, cx| {
+                this.toggle_format_on_active(FormatFlag::InlineCode, cx)
             }))
             .on_action(cx.listener(|this, _: &ApplyHeading1, window, cx| {
                 this.select_and_apply_style(StyleId::new("heading-1"), window, cx)
@@ -959,8 +1233,8 @@ impl Render for EditorShell {
                                     .variant(ButtonVariant::Ghost)
                                     .accessibility_label("Undo")
                                     .child("↶")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.undo(window, cx);
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.undo(cx);
                                     })),
                             )
                             .child(
@@ -969,8 +1243,8 @@ impl Render for EditorShell {
                                     .variant(ButtonVariant::Ghost)
                                     .accessibility_label("Redo")
                                     .child("↷")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.redo(window, cx);
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.redo(cx);
                                     })),
                             )
                             .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(border))
@@ -1006,8 +1280,8 @@ impl Render for EditorShell {
                                         .accessibility_label(format!("Toggle {flag:?}"))
                                         .child(label)
                                         .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, window, cx| {
-                                                this.toggle_format_on_active(flag, window, cx);
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.toggle_format_on_active(flag, cx);
                                             },
                                         ))
                                 }),
@@ -1083,29 +1357,40 @@ impl Render for EditorShell {
                                                                         let style = self
                                                                             .document
                                                                             .styles
-                                                                            .get(&block.style);
-                                                                        let is_selected = self
+                                                                            .get(&block.style)
+                                                                            .cloned()
+                                                                            .unwrap_or_else(|| {
+                                                                                fallback_style.clone()
+                                                                            });
+                                                                        let is_active = self
                                                                             .selected_block
                                                                             == Some(block_id);
-                                                                        let field = self
-                                                                            .block_fields
-                                                                            .get(&block_id)
-                                                                            .cloned();
-                                                                        render_block(
+                                                                        let sel = self.selected_range();
+                                                                        render_rich_block_container(
                                                                             block,
-                                                                            style,
-                                                                            prefix.as_deref(),
-                                                                            field,
-                                                                            is_selected,
+                                                                            &style,
+                                                                            prefix,
+                                                                            is_active,
+                                                                            is_doc_focused,
+                                                                            sel,
                                                                             primary,
+                                                                            view.clone(),
+                                                                            self.doc_focus.clone(),
                                                                         )
-                                                                        .capture_key_down(
+                                                                        .id(SharedString::from(
+                                                                            format!(
+                                                                                "doc-block-{}",
+                                                                                block_id.0
+                                                                            ),
+                                                                        ))
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
                                                                             cx.listener(
                                                                                 move |this,
-                                                                                      event: &KeyDownEvent,
+                                                                                      event: &MouseDownEvent,
                                                                                       window,
                                                                                       cx| {
-                                                                                    this.handle_block_boundary_key(
+                                                                                    this.handle_block_mouse_down(
                                                                                         block_id,
                                                                                         event,
                                                                                         window,
@@ -1199,13 +1484,6 @@ impl Render for EditorShell {
     }
 }
 
-fn block_primary_format(block: &Block) -> TextFormat {
-    match &block.kind {
-        BlockKind::Paragraph { runs } => runs.first().map(|r| r.format).unwrap_or_default(),
-        _ => TextFormat::default(),
-    }
-}
-
 fn render_three_column_band(
     fields: &[Entity<TextField>],
     border: Hsla,
@@ -1230,72 +1508,73 @@ fn render_three_column_band(
     }
 }
 
-fn render_block(
+#[allow(clippy::too_many_arguments)]
+fn render_rich_block_container(
     block: &Block,
-    style: Option<&StyleDef>,
-    prefix: Option<&str>,
-    field: Option<Entity<TextField>>,
-    is_selected: bool,
+    style: &StyleDef,
+    prefix: Option<String>,
+    is_active: bool,
+    is_focused: bool,
+    selection: Range<usize>,
     primary: Hsla,
+    shell: Entity<EditorShell>,
+    focus_handle: FocusHandle,
 ) -> parallax::gpui::Div {
-    let mut container = div().w_full().flex().flex_col().rounded(px(4.));
+    let mut container = div().w_full().flex().flex_col().rounded(px(4.)).cursor_text();
 
-    if let Some(def) = style {
+    if let Some(bg) = style.decoration.background_rgb {
+        container = container.bg(rgb(bg));
+    }
+    if style.decoration.padding_pt > 0.0 {
+        container = container.p(px(style.decoration.padding_pt));
+    }
+    if let Some(accent) = style.decoration.left_accent_rgb {
         container = container
-            .text_size(px(def.font_size_pt))
-            .text_color(rgb(def.text_rgb))
-            .font_weight(map_weight(def.font_weight));
-
-        container = match def.align {
-            TextAlign::Left | TextAlign::Justify => container.items_start(),
-            TextAlign::Center => container.items_center(),
-            TextAlign::Right => container.items_end(),
-        };
-
-        if let Some(bg) = def.decoration.background_rgb {
-            container = container.bg(rgb(bg));
-        }
-        if def.decoration.padding_pt > 0.0 {
-            container = container.p(px(def.decoration.padding_pt));
-        }
-        if let Some(accent) = def.decoration.left_accent_rgb {
-            container = container
-                .border_l(px(def.decoration.left_accent_pt))
-                .border_color(rgb(accent));
-        } else if let Some(border_rgb) = def.decoration.border_rgb {
-            container = container
-                .border(px(def.decoration.border_pt))
-                .border_color(rgb(border_rgb));
-        }
+            .border_l(px(style.decoration.left_accent_pt))
+            .border_color(rgb(accent));
+    } else if let Some(border_rgb) = style.decoration.border_rgb {
+        container = container
+            .border(px(style.decoration.border_pt))
+            .border_color(rgb(border_rgb));
     }
 
-    if is_selected {
-        container = container.border_1().border_color(primary.opacity(0.45));
+    if is_active {
+        container = container.border_1().border_color(primary.opacity(0.35));
     }
 
     match &block.kind {
-        BlockKind::Paragraph { .. } => {
-            let mut row = div().w_full().flex().flex_row().items_start().gap(px(4.));
-            if let Some(p) = prefix {
-                row = row.child(div().flex_shrink_0().pt(px(2.)).child(p.to_string()));
-            }
-            if let Some(tf) = field {
-                row = row.child(div().flex_1().min_w(px(0.)).child(tf));
-            }
-            container.child(row)
-        }
-        BlockKind::Code(code) => {
-            let mut col = container.gap(px(4.)).child(
+        BlockKind::Paragraph { .. } => container.child(RichBlockElement {
+            shell,
+            focus_handle,
+            block: block.clone(),
+            style: style.clone(),
+            prefix,
+            is_active,
+            is_focused,
+            selection,
+            selection_color: primary.opacity(0.24),
+            caret_color: primary,
+        }),
+        BlockKind::Code(code) => container
+            .gap(px(4.))
+            .child(
                 div()
                     .text_xs()
                     .text_color(rgb(0x6b7280))
                     .child(code.language.clone()),
-            );
-            if let Some(tf) = field {
-                col = col.child(div().w_full().child(tf));
-            }
-            col
-        }
+            )
+            .child(RichBlockElement {
+                shell,
+                focus_handle,
+                block: block.clone(),
+                style: style.clone(),
+                prefix: None,
+                is_active,
+                is_focused,
+                selection,
+                selection_color: primary.opacity(0.24),
+                caret_color: primary,
+            }),
         BlockKind::Image(img) => container.child(format!(
             "[Image: {} ({:.0}x{:.0} pt)]",
             img.alt_text, img.display_width_pt, img.display_height_pt
@@ -1304,33 +1583,93 @@ fn render_block(
     }
 }
 
-fn map_weight(weight: FontWeight) -> GpuiFontWeight {
-    match weight {
-        FontWeight::Regular => GpuiFontWeight::NORMAL,
-        FontWeight::Medium => GpuiFontWeight::MEDIUM,
-        FontWeight::SemiBold => GpuiFontWeight::SEMIBOLD,
-        FontWeight::Bold => GpuiFontWeight::BOLD,
-    }
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let clamped = s.floor_char_boundary(idx.min(s.len()));
+    s[..clamped]
+        .char_indices()
+        .next_back()
+        .map(|(i, _)| i)
+        .unwrap_or(0)
 }
 
-/// Initializes Parallax widgets, global editor keybindings, and `everyword`'s unified theme.
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let clamped = s.floor_char_boundary(idx.min(s.len()));
+    s[clamped..]
+        .chars()
+        .next()
+        .map(|c| clamped + c.len_utf8())
+        .unwrap_or(s.len())
+}
+
+fn utf8_offset_to_utf16(s: &str, utf8: usize) -> usize {
+    let clamped = s.floor_char_boundary(utf8.min(s.len()));
+    s[..clamped].encode_utf16().count()
+}
+
+fn utf8_range_to_utf16(s: &str, range: Range<usize>) -> Range<usize> {
+    utf8_offset_to_utf16(s, range.start)..utf8_offset_to_utf16(s, range.end)
+}
+
+fn utf16_offset_to_utf8(s: &str, utf16: usize) -> usize {
+    let mut u16_count = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if u16_count >= utf16 {
+            return byte_idx;
+        }
+        u16_count += ch.len_utf16();
+    }
+    s.len()
+}
+
+fn utf16_range_to_utf8(s: &str, range: Range<usize>) -> Range<usize> {
+    utf16_offset_to_utf8(s, range.start)..utf16_offset_to_utf8(s, range.end)
+}
+
+/// Initializes Parallax widgets, cross-platform keybindings, and `everyword`'s unified theme.
 pub fn launch(cx: &mut App) {
     parallax::widgets::init(cx);
+
+    #[cfg(target_os = "macos")]
     cx.bind_keys([
-        KeyBinding::new("secondary-z", Undo, None),
-        KeyBinding::new("secondary-shift-z", Redo, None),
-        KeyBinding::new("secondary-y", Redo, None),
-        KeyBinding::new("secondary-s", SaveDocument, None),
-        KeyBinding::new("secondary-b", ToggleBold, None),
-        KeyBinding::new("secondary-i", ToggleItalic, None),
-        KeyBinding::new("secondary-u", ToggleUnderline, None),
-        KeyBinding::new("secondary-shift-x", ToggleStrikethrough, None),
-        KeyBinding::new("secondary-e", ToggleInlineCode, None),
-        KeyBinding::new("secondary-alt-1", ApplyHeading1, None),
-        KeyBinding::new("secondary-alt-2", ApplyHeading2, None),
-        KeyBinding::new("secondary-alt-3", ApplyHeading3, None),
-        KeyBinding::new("secondary-alt-0", ApplyBody, None),
+        KeyBinding::new("cmd-z", Undo, None),
+        KeyBinding::new("cmd-shift-z", Redo, None),
+        KeyBinding::new("cmd-y", Redo, None),
+        KeyBinding::new("cmd-s", SaveDocument, None),
+        KeyBinding::new("cmd-a", SelectAll, None),
+        KeyBinding::new("cmd-c", CopySelection, None),
+        KeyBinding::new("cmd-x", CutSelection, None),
+        KeyBinding::new("cmd-v", PasteClipboard, None),
+        KeyBinding::new("cmd-b", ToggleBold, None),
+        KeyBinding::new("cmd-i", ToggleItalic, None),
+        KeyBinding::new("cmd-u", ToggleUnderline, None),
+        KeyBinding::new("cmd-shift-x", ToggleStrikethrough, None),
+        KeyBinding::new("cmd-e", ToggleInlineCode, None),
+        KeyBinding::new("cmd-alt-1", ApplyHeading1, None),
+        KeyBinding::new("cmd-alt-2", ApplyHeading2, None),
+        KeyBinding::new("cmd-alt-3", ApplyHeading3, None),
+        KeyBinding::new("cmd-alt-0", ApplyBody, None),
     ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-z", Undo, None),
+        KeyBinding::new("ctrl-shift-z", Redo, None),
+        KeyBinding::new("ctrl-y", Redo, None),
+        KeyBinding::new("ctrl-s", SaveDocument, None),
+        KeyBinding::new("ctrl-a", SelectAll, None),
+        KeyBinding::new("ctrl-c", CopySelection, None),
+        KeyBinding::new("ctrl-x", CutSelection, None),
+        KeyBinding::new("ctrl-v", PasteClipboard, None),
+        KeyBinding::new("ctrl-b", ToggleBold, None),
+        KeyBinding::new("ctrl-i", ToggleItalic, None),
+        KeyBinding::new("ctrl-u", ToggleUnderline, None),
+        KeyBinding::new("ctrl-shift-x", ToggleStrikethrough, None),
+        KeyBinding::new("ctrl-e", ToggleInlineCode, None),
+        KeyBinding::new("ctrl-alt-1", ApplyHeading1, None),
+        KeyBinding::new("ctrl-alt-2", ApplyHeading2, None),
+        KeyBinding::new("ctrl-alt-3", ApplyHeading3, None),
+        KeyBinding::new("ctrl-alt-0", ApplyBody, None),
+    ]);
+
     match parallax::platform::behaviour::current_behaviour() {
         Ok(behaviour) => everyword_theme(Appearance::Light, &behaviour).set(cx),
         Err(error) => log::error!("cannot resolve platform behaviour: {error}"),

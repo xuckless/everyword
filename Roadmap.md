@@ -19,7 +19,8 @@ A strictly-typed, local-first document editor built with Rust and `xuckless/para
 - [x] Inline formatting toggles & shortcuts (`Ctrl/Cmd+B/I/U`, Strikethrough, Inline Code) + formatting toolbar strip and live word/character counter.
 - [x] Keyboard-driven style switching (`Ctrl/Cmd+Alt+1..3` for Headings, `Ctrl/Cmd+Alt+0` for Body) and automatic `Enter` flow transitions (`Question` → `Answer`).
 - [x] Live 3-column header & footer editing (Left, Center, Right).
-- [ ] Sub-span rich text rendering (mixed bold/italic/links inside a single paragraph) & multi-page pagination engine (page breaks, widow/orphan control).
+- [x] Sub-span rich text rendering (custom `RichBlockElement` + `EntityInputHandler`: mixed bold, italic, underline, strikethrough, and inline code inside a single wrapped paragraph).
+- [ ] Multi-page pagination engine (page breaks, widow/orphan control).
 
 ## Phase 2 — Custom Style Studio & Templates
 - [x] Full Apple Pages-style right Inspector for editing any preset or custom style live (typography, spacing, numbering, borders, accent bars, next-block flow).
