@@ -1,11 +1,11 @@
 //! Unified cross-platform `everyword` theme and frosted-glass backdrop materials.
 //!
-//! Avoids pure OLED black in both light and dark modes in favor of a soft light-gray workspace
-//! (light mode) and luminous slate-gray workspace (dark mode).
+//! Uses a soft light-gray workspace (light mode) and luminous slate-gray workspace (dark mode)
+//! — never pure OLED black — with dense desktop Apple Pages control metrics.
 
 use parallax::gpui::{BackdropMaterial, Hsla, px, rgb};
 use parallax::platform::behaviour::Behaviour;
-use parallax::widgets::{Appearance, Theme};
+use parallax::widgets::{Appearance, ControlSize, Theme};
 
 /// Unified `everyword` theme across all platforms, derived from Parallax's neutral baseline.
 pub fn everyword_theme(appearance: Appearance, behaviour: &Behaviour) -> Theme {
@@ -25,7 +25,7 @@ pub fn everyword_theme(appearance: Appearance, behaviour: &Behaviour) -> Theme {
         Appearance::Dark => (
             0x2c2f36, // luminous charcoal gray (never pure OLED black)
             0x343842, // elevated slate workspace
-            0x3c414d, // frosted glass panel tint
+            0x3a3f4b, // frosted glass panel tint
             0x4b5160, // subtle border
             0xf3f4f6, // crisp light ink
             0x9ca3af, // secondary ink
@@ -40,7 +40,15 @@ pub fn everyword_theme(appearance: Appearance, behaviour: &Behaviour) -> Theme {
     theme.colors.foreground = rgb(fg).into();
     theme.colors.muted_foreground = rgb(muted_fg).into();
     theme.colors.primary = rgb(primary).into();
-    theme.size.min_touch_target = px(34.);
+
+    // Dense desktop Apple Pages proportions (compact controls, no oversized mobile touch padding).
+    theme.size.min_touch_target = px(24.);
+    let mut small = theme.size.control(ControlSize::Small);
+    small.height = px(26.);
+    small.padding_x = px(8.);
+    small.gap = px(4.);
+    theme.size.controls[ControlSize::Small as usize] = small;
+    theme.text.label.size = px(12.);
     theme
 }
 

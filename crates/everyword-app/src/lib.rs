@@ -114,7 +114,8 @@ impl EditorShell {
         let band_fields = Self::build_band_fields(&document, window, cx, &mut field_subs);
         let mut block_fields = BTreeMap::new();
         for block in &document.blocks {
-            let field = Self::build_block_field(block, window, cx, &mut field_subs);
+            let style = document.styles.get(&block.style);
+            let field = Self::build_block_field(block, style, window, cx, &mut field_subs);
             block_fields.insert(block.id, field);
         }
 
@@ -169,7 +170,12 @@ impl EditorShell {
                             .px(px(2.))
                             .py(px(1.))
                             .h(px(22.))
-                    });
+                    })
+                    .part(TextFieldPart::Input, |s| {
+                        s.text_color(rgb(0x4b5563)).text_xs()
+                    })
+                    .part(TextFieldPart::Placeholder, |s| s.text_color(rgb(0x9ca3af)))
+                    .part(TextFieldPart::Caret, |s| s.bg(rgb(0x2563eb)));
                 tf.set_text(initial, window, cx);
                 tf
             });
@@ -194,6 +200,7 @@ impl EditorShell {
 
     fn build_block_field(
         block: &Block,
+        style: Option<&StyleDef>,
         window: &mut Window,
         cx: &mut Context<Self>,
         subs: &mut Vec<Subscription>,
@@ -202,6 +209,9 @@ impl EditorShell {
         let is_code = matches!(block.kind, BlockKind::Code(_));
         let initial = block.plain_text();
         let placeholder = if is_code { "Write code..." } else { "Type here..." };
+        let ink_rgb = style.map(|s| s.text_rgb).unwrap_or(0x1f2937);
+        let font_size = style.map(|s| s.font_size_pt).unwrap_or(11.5);
+        let weight = style.map(|s| map_weight(s.font_weight)).unwrap_or(GpuiFontWeight::NORMAL);
 
         let field = cx.new(|cx| {
             let mut tf = TextField::new(format!("block-input-{}", block_id.0), cx)
@@ -211,7 +221,14 @@ impl EditorShell {
                         .border_0()
                         .px(px(0.))
                         .py(px(2.))
-                });
+                })
+                .part(TextFieldPart::Input, move |s| {
+                    s.text_color(rgb(ink_rgb))
+                        .text_size(px(font_size))
+                        .font_weight(weight)
+                })
+                .part(TextFieldPart::Placeholder, |s| s.text_color(rgb(0x9ca3af)))
+                .part(TextFieldPart::Caret, |s| s.bg(rgb(0x2563eb)));
             if is_code {
                 tf = tf.multi_line(2, Some(24), None);
             }
@@ -249,7 +266,8 @@ impl EditorShell {
         self.band_fields =
             Self::build_band_fields(&self.document, window, cx, &mut self._field_subs);
         for block in &self.document.blocks {
-            let field = Self::build_block_field(block, window, cx, &mut self._field_subs);
+            let style = self.document.styles.get(&block.style);
+            let field = Self::build_block_field(block, style, window, cx, &mut self._field_subs);
             self.block_fields.insert(block.id, field);
         }
         if let Some(id) = self.selected_block
@@ -268,7 +286,9 @@ impl EditorShell {
         if let Ok(new_id) = self.document.insert_next_block_after(after_id)
             && let Some(new_block) = self.document.blocks.iter().find(|b| b.id == new_id).cloned()
         {
-            let field = Self::build_block_field(&new_block, window, cx, &mut self._field_subs);
+            let style = self.document.styles.get(&new_block.style);
+            let field =
+                Self::build_block_field(&new_block, style, window, cx, &mut self._field_subs);
             field.update(cx, |tf, cx| tf.focus(window, cx));
             self.block_fields.insert(new_id, field);
             self.selected_block = Some(new_id);
@@ -283,7 +303,9 @@ impl EditorShell {
             .push_code_block("rust", "// new code block", true)
             && let Some(new_block) = self.document.blocks.iter().find(|b| b.id == new_id).cloned()
         {
-            let field = Self::build_block_field(&new_block, window, cx, &mut self._field_subs);
+            let style = self.document.styles.get(&new_block.style);
+            let field =
+                Self::build_block_field(&new_block, style, window, cx, &mut self._field_subs);
             field.update(cx, |tf, cx| tf.focus(window, cx));
             self.block_fields.insert(new_id, field);
             self.selected_block = Some(new_id);
@@ -297,10 +319,16 @@ impl EditorShell {
         cx.notify();
     }
 
-    pub(crate) fn select_and_apply_style(&mut self, id: StyleId, cx: &mut Context<Self>) {
+    pub(crate) fn select_and_apply_style(
+        &mut self,
+        id: StyleId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.selected_style = id.clone();
         if let Some(block_id) = self.selected_block {
             let _ = self.document.set_block_style(block_id, id);
+            self.rebuild_all_fields(window, cx);
             self.mark_dirty(cx);
         } else {
             cx.notify();
@@ -310,16 +338,23 @@ impl EditorShell {
     pub(crate) fn mutate_style(
         &mut self,
         id: &StyleId,
+        window: &mut Window,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut StyleDef),
     ) {
         if let Some(def) = self.document.styles.get_mut(id) {
             f(def);
+            self.rebuild_all_fields(window, cx);
             self.mark_dirty(cx);
         }
     }
 
-    pub(crate) fn cycle_next_style(&mut self, id: &StyleId, cx: &mut Context<Self>) {
+    pub(crate) fn cycle_next_style(
+        &mut self,
+        id: &StyleId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ids: Vec<StyleId> = self.document.styles.iter().map(|s| s.id.clone()).collect();
         if ids.is_empty() {
             return;
@@ -336,7 +371,7 @@ impl EditorShell {
                 .position(|candidate| candidate == cur)
                 .and_then(|idx| ids.get(idx + 1).cloned()),
         };
-        self.mutate_style(id, cx, |def| def.next_style = next);
+        self.mutate_style(id, window, cx, |def| def.next_style = next);
     }
 
     pub(crate) fn create_custom_style_from_selection(&mut self, cx: &mut Context<Self>) {
@@ -389,13 +424,19 @@ impl EditorShell {
         cx.notify();
     }
 
-    pub(crate) fn load_style_set_from_vault(&mut self, slug: &str, cx: &mut Context<Self>) {
+    pub(crate) fn load_style_set_from_vault(
+        &mut self,
+        slug: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(vault) = &self.vault else {
             return;
         };
         if let Ok(set) = vault.load_style_set(slug) {
             self.document.styles = set;
             self.status_note = Some(format!("Applied vault set '{slug}'"));
+            self.rebuild_all_fields(window, cx);
             self.mark_dirty(cx);
         }
     }
@@ -784,7 +825,7 @@ impl Render for EditorShell {
                                                     match self.inspector_tab {
                                                         InspectorTab::Styles => {
                                                             inspector::render_styles_tab(
-                                                                self, muted_fg, primary, cx,
+                                                                self, muted_fg, primary, border, cx,
                                                             )
                                                         }
                                                         InspectorTab::Studio => {
@@ -794,7 +835,7 @@ impl Render for EditorShell {
                                                         }
                                                         InspectorTab::Templates => {
                                                             inspector::render_templates_tab(
-                                                                self, muted_fg, cx,
+                                                                self, muted_fg, border, cx,
                                                             )
                                                         }
                                                     },
