@@ -6,11 +6,13 @@
 use everyword_core::{Block, BlockKind, Document, FontWeight, StyleDef, StyleId, ThreeColumnBand};
 use everyword_store::{SaveEvent, SaveState, transition_save_state};
 use parallax::gpui::{
-    App, Bounds, ClickEvent, Context, FontWeight as GpuiFontWeight, SharedString, Subscription,
-    Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    App, Bounds, ClickEvent, Context, FontWeight as GpuiFontWeight, MouseButton, MouseDownEvent,
+    SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea,
+    WindowDecorations, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use parallax::widgets::{
-    Appearance, Button, ButtonVariant, Card, Root, SegmentItem, SegmentedControl, Theme,
+    Appearance, Button, ButtonVariant, Card, ControlSize, Root, SegmentItem, SegmentedControl,
+    Theme,
 };
 use parallax_presets::Look;
 
@@ -84,7 +86,7 @@ impl EditorShell {
 }
 
 impl Render for EditorShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Ok(theme) = Theme::try_global(cx) else {
             return div().child("Theme not initialized").into_any_element();
         };
@@ -95,6 +97,7 @@ impl Render for EditorShell {
         let muted_fg = theme.colors.muted_foreground;
         let border = theme.colors.border;
         let is_dirty = matches!(self.save_state, SaveState::Dirty { .. } | SaveState::Failed { .. });
+        let is_maximized = window.is_maximized();
 
         let prefixes = self.document.resolved_prefixes();
         let view = cx.entity().clone();
@@ -105,22 +108,34 @@ impl Render for EditorShell {
             .flex_col()
             .bg(bg)
             .text_color(fg)
-            // Top toolbar built with Parallax Buttons styled by Look::LaptopLiquid27
+            // Themed client-side top bar with draggable area + window controls
             .child(
                 div()
                     .h(px(52.))
-                    .px(px(16.))
+                    .px(px(14.))
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap(px(12.))
                     .bg(surface)
                     .border_b_1()
                     .border_color(border)
+                    // Draggable title & empty top-bar area (hold to drag, double-click to maximize)
                     .child(
                         div()
+                            .id("titlebar-drag-area")
+                            .flex_1()
+                            .h_full()
                             .flex()
                             .items_center()
                             .gap(px(12.))
+                            .window_control_area(WindowControlArea::Drag)
+                            .on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, window, _| {
+                                if event.click_count >= 2 {
+                                    window.zoom_window();
+                                } else {
+                                    window.start_window_move();
+                                }
+                            })
                             .child(
                                 div()
                                     .font_weight(GpuiFontWeight::SEMIBOLD)
@@ -133,13 +148,15 @@ impl Render for EditorShell {
                                     .child(format!("Style Set: {}", self.document.styles.name)),
                             ),
                     )
+                    // Document actions
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(6.))
                             .child(
                                 Button::new("add-next-block")
+                                    .size(ControlSize::Small)
                                     .variant(ButtonVariant::Secondary)
                                     .accessibility_label("Insert next block using flow rule")
                                     .child("+ Next Block")
@@ -152,6 +169,7 @@ impl Render for EditorShell {
                             )
                             .child(
                                 Button::new("add-code-block")
+                                    .size(ControlSize::Small)
                                     .variant(ButtonVariant::Ghost)
                                     .accessibility_label("Insert in-house code block")
                                     .child("+ Code")
@@ -166,6 +184,7 @@ impl Render for EditorShell {
                             )
                             .child(
                                 Button::new("save-doc")
+                                    .size(ControlSize::Small)
                                     .variant(if is_dirty {
                                         ButtonVariant::Primary
                                     } else {
@@ -192,6 +211,49 @@ impl Render for EditorShell {
                                         );
                                         cx.notify();
                                     })),
+                            ),
+                    )
+                    // Subtle separator between document actions and window controls
+                    .child(div().w(px(1.)).h(px(20.)).bg(border))
+                    // Minimize, Maximize/Restore, Close window controls
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                Button::new("win-minimize")
+                                    .size(ControlSize::Small)
+                                    .variant(ButtonVariant::Ghost)
+                                    .accessibility_label("Minimize window")
+                                    .child("−")
+                                    .on_click(|_: &ClickEvent, window, _| {
+                                        window.minimize_window();
+                                    }),
+                            )
+                            .child(
+                                Button::new("win-maximize")
+                                    .size(ControlSize::Small)
+                                    .variant(ButtonVariant::Ghost)
+                                    .accessibility_label(if is_maximized {
+                                        "Restore window"
+                                    } else {
+                                        "Maximize window"
+                                    })
+                                    .child(if is_maximized { "❐" } else { "□" })
+                                    .on_click(|_: &ClickEvent, window, _| {
+                                        window.zoom_window();
+                                    }),
+                            )
+                            .child(
+                                Button::new("win-close")
+                                    .size(ControlSize::Small)
+                                    .variant(ButtonVariant::Danger)
+                                    .accessibility_label("Close window")
+                                    .child("×")
+                                    .on_click(|_: &ClickEvent, window, _| {
+                                        window.remove_window();
+                                    }),
                             ),
                     ),
             )
@@ -459,6 +521,12 @@ pub fn open_window(cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1140.), px(880.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("everyword".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        window_decorations: Some(WindowDecorations::Client),
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {
