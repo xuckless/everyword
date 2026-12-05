@@ -1,0 +1,5 @@
+//! Local-first vault, auto-save state machine, and persistent style library for `everyword`.
+
+pub mod vault;
+
+pub use vault::{SaveEvent, SaveState, Vault, VaultError, transition_save_state};

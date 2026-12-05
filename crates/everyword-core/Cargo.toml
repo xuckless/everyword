@@ -1,0 +1,13 @@
+[package]
+name = "everyword-core"
+description = "Pure strictly-typed document model, custom style engine, and image-fit validation for everyword."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

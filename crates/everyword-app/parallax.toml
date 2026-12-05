@@ -1,0 +1,6 @@
+[app]
+name = "everyword"
+id = "io.github.xuckless.everyword"
+
+[web]
+title = "everyword"

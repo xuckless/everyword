@@ -1,0 +1,96 @@
+# AGENTS.md — everyword
+
+`everyword` is a strictly-typed, local-first document editor built in Rust with [`xuckless/parallax`](https://github.com/xuckless/parallax) (GPUI). It aims to rival **Apple Pages** and **Google Docs** in craft and clarity while being more structured, customizable, and predictable.
+
+---
+
+## 1. Product Pillars (Non-Negotiable)
+
+1. **Apple Pages-inspired chrome & page ergonomics**
+   - Clean, focused toolbar + collapsible right-side Inspector (Document / Style / Block).
+   - Paginated Word Processing view with **3-column headers and footers** (Left, Center, Right) on top and bottom of every page.
+2. **Strictly typed document & style system**
+   - No untyped rich-text soup. Every block has an explicit `BlockKind` and `StyleId`.
+   - Preset styles (`Title`, `Heading 1`, `Heading 2`, `Heading 3`, `Body`, `Quote`, `Code`) plus full user-editable and user-created styles.
+   - Custom styles are data-driven and support:
+     - **Next-block flow rules** (e.g., pressing Enter after `Question` automatically starts an `Answer` block).
+     - **Auto-numbering & prefixes** (e.g., `Q1.`, `Q2.`, `Step 1:`).
+     - **Block decorations** (borders, callout backgrounds, left accent bars, padding).
+     - **Reusable Style Sets & Templates** persisted across documents in the local vault.
+3. **In-house rich blocks (no premature plugin framework)**
+   - Features like **Code Blocks** (language tag, monospace styling, syntax highlighting) are built directly in-house as first-class `BlockKind` variants.
+   - Do **not** build a generic dynamic plugin loader until core editing is mature.
+4. **Auto-save & persistent memory (local-first vault)**
+   - Every edit is persisted automatically; no "Save" panic.
+   - Persistent undo/redo history and snapshots survive app restarts.
+   - Global user style library and templates live alongside documents in the local vault, with single-file export.
+5. **Predictable image placement (no "two continents colliding")**
+   - Images never silently explode page layout or teleport text across pages.
+   - Every image placement runs an explicit fit check against the available page/column space (`FitResult::Fits` vs `FitResult::TooLarge`).
+   - If an image does not fit, the editor **loudly reports** insufficient space and/or routes the user through an explicit **Image Staging / Sizing panel** to resize/crop before placing it into the document.
+
+---
+
+## 2. Engineering Rules
+
+### Caveman Code (`.agents/skills/caveman-code/SKILL.md`)
+Follow `.agents/skills/caveman-code/SKILL.md` on every change:
+1. **Declarative first.** Describe styles, flow transitions, auto-numbering formats, shortcuts, and layout tokens as data (tables, structs, maps) read by small pure engines.
+2. **Explicit state.** Every lifecycle (save status, image staging, selection mode, inspector tab) is a single `enum` with named transitions — never scattered booleans.
+3. **Simplest implementation** that preserves (1) and (2). No speculative abstractions, no single-use helpers, no duplication, no throwaway tests.
+4. **Pure core, thin shell.** Document edits, style resolution, auto-numbering, and image-fit math live in `everyword-core` as pure functions with zero UI or filesystem I/O.
+
+### Parallax 0.6 Rules
+- **Depend on `parallax` only** (`parallax = "0.6"`). Never depend directly on `gpui`, `parallax-gpui*`, `parallax-widgets`, `parallax-motion`, or `parallax-platform`. Import GPUI via `parallax::gpui` and common UI types via `parallax::prelude`.
+- **Run with the CLI:** `cargo parallax run` (config lives in `crates/everyword-app/parallax.toml`).
+- **Startup:** Call `parallax::widgets::init(cx)` once, then set a `Theme` via `parallax::platform::behaviour::current_behaviour()`.
+- **Theme as data:** Never hard-code raw UI chrome colors or widget sizes outside theme tokens. (Document content colors come from the document's `StyleDef` data.)
+- **Overlays:** Wrap the root window view in `Root` when using popovers, menus, dialogs, or sheets.
+- **Accessibility:** Give interactive controls `.accessibility_label(..)` and custom elements an id + `.role(..)`.
+- **Platform focus:** Desktop is primary; keep `everyword-core` platform-agnostic so Web remains viable via Parallax without extra complexity.
+
+### Rust & Error Handling
+- Edition 2024, Cargo resolver 3.
+- Workspace clippy lints deny `unwrap_used`, `panic`, `todo`, and `dbg_macro` (and warn on `expect_used`). Use typed `thiserror` error enums (`CoreError`, `VaultError`) in library crates.
+- Tests must be durable, behavioral, and table-driven where multiple cases share an assertion shape.
+
+### Git & Commits
+- Commit incrementally as each coherent unit of work passes `cargo clippy --workspace --all-targets` and `cargo test --workspace`.
+- Keep commits small, focused, and descriptive.
+
+---
+
+## 3. Workspace Layout
+
+```text
+everyword/
+├── AGENTS.md                   # This file
+├── Roadmap.md                  # Phased product & engineering roadmap
+├── Cargo.toml                  # Workspace manifest & shared lints/dependencies
+└── crates/
+    ├── everyword-core/         # Pure domain model: Document, 3-col HeaderFooter, Styles, Flow, CodeBlock, Image fit
+    ├── everyword-store/        # Local-first vault: auto-save state machine, snapshots, global style library, JSON/file I/O
+    └── everyword-app/          # Parallax 0.6 UI shell (toolbar, paginated canvas, inspector, image staging)
+```
+
+### Dependency Direction
+```text
+everyword-app ──▶ everyword-store ──▶ everyword-core
+              └──▶ parallax (0.6)
+```
+`everyword-core` must **never** depend on `parallax` or perform filesystem I/O.
+
+---
+
+## 4. Common Commands
+
+```bash
+# Run all unit tests (core + store)
+cargo test --workspace
+
+# Typecheck and lint everything
+cargo clippy --workspace --all-targets
+
+# Run the desktop app via Parallax CLI
+cargo parallax run --manifest-path crates/everyword-app/Cargo.toml
+```

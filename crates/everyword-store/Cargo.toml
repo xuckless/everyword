@@ -1,0 +1,15 @@
+[package]
+name = "everyword-store"
+description = "Local-first vault, auto-save state machine, snapshots, and global style library for everyword."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+everyword-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

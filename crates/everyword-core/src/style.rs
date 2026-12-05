@@ -1,0 +1,440 @@
+//! Declarative, strictly-typed style definitions and style sets.
+//!
+//! Preset and user-created styles share the exact same data shape: typography, spacing,
+//! block decorations, auto-numbering, and next-block flow rules (e.g., Enter after `Question`
+//! transitions to `Answer`).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::CoreError;
+
+/// Stable identifier for a style inside a [`StyleSet`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct StyleId(pub String);
+
+impl StyleId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FontWeight {
+    Regular,
+    Medium,
+    SemiBold,
+    Bold,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NumberingFormat {
+    Decimal,
+    UpperAlpha,
+    LowerAlpha,
+    UpperRoman,
+}
+
+/// Declarative auto-numbering rule attached to a style (e.g., `Q1.`, `Step 1:`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoNumbering {
+    /// Counter bucket name; styles sharing a counter increment the same sequence.
+    pub counter: String,
+    pub prefix: String,
+    pub suffix: String,
+    pub format: NumberingFormat,
+}
+
+impl AutoNumbering {
+    /// Formats a 1-based counter value according to this rule.
+    pub fn format_label(&self, index: u32) -> String {
+        let token = match self.format {
+            NumberingFormat::Decimal => index.to_string(),
+            NumberingFormat::UpperAlpha => alpha_token(index, b'A'),
+            NumberingFormat::LowerAlpha => alpha_token(index, b'a'),
+            NumberingFormat::UpperRoman => roman_token(index),
+        };
+        format!("{}{}{}", self.prefix, token, self.suffix)
+    }
+}
+
+fn alpha_token(index: u32, base: u8) -> String {
+    if index == 0 {
+        return "0".to_string();
+    }
+    let offset = ((index - 1) % 26) as u8;
+    ((base + offset) as char).to_string()
+}
+
+fn roman_token(mut value: u32) -> String {
+    // Ordered largest-to-smallest; every Roman numeral is built from this table.
+    const TABLE: &[(u32, &str)] = &[
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut out = String::new();
+    for &(n, sym) in TABLE {
+        while value >= n {
+            out.push_str(sym);
+            value -= n;
+        }
+    }
+    out
+}
+
+/// Optional visual container styling for a block (callout boxes, accent bars, borders).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockDecoration {
+    /// Optional 0xRRGGBB background fill.
+    pub background_rgb: Option<u32>,
+    /// Optional 0xRRGGBB left accent bar and width in points.
+    pub left_accent_rgb: Option<u32>,
+    pub left_accent_pt: f32,
+    /// Optional 0xRRGGBB full border and width in points.
+    pub border_rgb: Option<u32>,
+    pub border_pt: f32,
+    pub padding_pt: f32,
+}
+
+impl Default for BlockDecoration {
+    fn default() -> Self {
+        Self {
+            background_rgb: None,
+            left_accent_rgb: None,
+            left_accent_pt: 0.0,
+            border_rgb: None,
+            border_pt: 0.0,
+            padding_pt: 0.0,
+        }
+    }
+}
+
+/// Complete declarative specification of a paragraph or block style.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StyleDef {
+    pub id: StyleId,
+    pub name: String,
+    pub built_in: bool,
+    pub font_family: String,
+    pub font_size_pt: f32,
+    pub font_weight: FontWeight,
+    pub line_height: f32,
+    pub space_before_pt: f32,
+    pub space_after_pt: f32,
+    pub text_rgb: u32,
+    pub align: TextAlign,
+    /// Style automatically applied to the next block created when pressing Enter.
+    /// `None` keeps the same style.
+    pub next_style: Option<StyleId>,
+    pub numbering: Option<AutoNumbering>,
+    pub decoration: BlockDecoration,
+}
+
+/// Named collection of styles that can be shared across documents as a Style Set or Template.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StyleSet {
+    pub name: String,
+    styles: BTreeMap<StyleId, StyleDef>,
+}
+
+/// Compact row for declarative built-in style tables.
+struct PresetRow {
+    id: &'static str,
+    name: &'static str,
+    font_family: &'static str,
+    font_size_pt: f32,
+    font_weight: FontWeight,
+    line_height: f32,
+    space_before_pt: f32,
+    space_after_pt: f32,
+    text_rgb: u32,
+    next_style: Option<&'static str>,
+}
+
+// Every default preset style is one row here; add a row to add a preset.
+const DEFAULT_PRESETS: &[PresetRow] = &[
+    PresetRow {
+        id: "title",
+        name: "Title",
+        font_family: "System",
+        font_size_pt: 28.0,
+        font_weight: FontWeight::Bold,
+        line_height: 1.2,
+        space_before_pt: 0.0,
+        space_after_pt: 12.0,
+        text_rgb: 0x111827,
+        next_style: Some("body"),
+    },
+    PresetRow {
+        id: "heading-1",
+        name: "Heading 1",
+        font_family: "System",
+        font_size_pt: 22.0,
+        font_weight: FontWeight::Bold,
+        line_height: 1.25,
+        space_before_pt: 18.0,
+        space_after_pt: 8.0,
+        text_rgb: 0x111827,
+        next_style: Some("body"),
+    },
+    PresetRow {
+        id: "heading-2",
+        name: "Heading 2",
+        font_family: "System",
+        font_size_pt: 17.0,
+        font_weight: FontWeight::SemiBold,
+        line_height: 1.3,
+        space_before_pt: 14.0,
+        space_after_pt: 6.0,
+        text_rgb: 0x1f2937,
+        next_style: Some("body"),
+    },
+    PresetRow {
+        id: "heading-3",
+        name: "Heading 3",
+        font_family: "System",
+        font_size_pt: 14.0,
+        font_weight: FontWeight::SemiBold,
+        line_height: 1.35,
+        space_before_pt: 10.0,
+        space_after_pt: 4.0,
+        text_rgb: 0x374151,
+        next_style: Some("body"),
+    },
+    PresetRow {
+        id: "body",
+        name: "Body",
+        font_family: "System",
+        font_size_pt: 11.5,
+        font_weight: FontWeight::Regular,
+        line_height: 1.5,
+        space_before_pt: 0.0,
+        space_after_pt: 8.0,
+        text_rgb: 0x1f2937,
+        next_style: None,
+    },
+    PresetRow {
+        id: "quote",
+        name: "Quote",
+        font_family: "System",
+        font_size_pt: 11.5,
+        font_weight: FontWeight::Regular,
+        line_height: 1.5,
+        space_before_pt: 6.0,
+        space_after_pt: 10.0,
+        text_rgb: 0x4b5563,
+        next_style: Some("body"),
+    },
+    PresetRow {
+        id: "code",
+        name: "Code",
+        font_family: "Monospace",
+        font_size_pt: 10.5,
+        font_weight: FontWeight::Regular,
+        line_height: 1.45,
+        space_before_pt: 6.0,
+        space_after_pt: 10.0,
+        text_rgb: 0x111827,
+        next_style: Some("body"),
+    },
+];
+
+impl StyleSet {
+    /// Standard Apple Pages-inspired preset style set.
+    pub fn default_presets() -> Self {
+        let mut styles = BTreeMap::new();
+        for row in DEFAULT_PRESETS {
+            let mut decoration = BlockDecoration::default();
+            if row.id == "quote" {
+                decoration.left_accent_rgb = Some(0x9ca3af);
+                decoration.left_accent_pt = 3.0;
+                decoration.padding_pt = 8.0;
+            } else if row.id == "code" {
+                decoration.background_rgb = Some(0xf3f4f6);
+                decoration.border_rgb = Some(0xe5e7eb);
+                decoration.border_pt = 1.0;
+                decoration.padding_pt = 10.0;
+            }
+
+            let id = StyleId::new(row.id);
+            styles.insert(
+                id.clone(),
+                StyleDef {
+                    id,
+                    name: row.name.to_string(),
+                    built_in: true,
+                    font_family: row.font_family.to_string(),
+                    font_size_pt: row.font_size_pt,
+                    font_weight: row.font_weight,
+                    line_height: row.line_height,
+                    space_before_pt: row.space_before_pt,
+                    space_after_pt: row.space_after_pt,
+                    text_rgb: row.text_rgb,
+                    align: TextAlign::Left,
+                    next_style: row.next_style.map(StyleId::new),
+                    numbering: None,
+                    decoration,
+                },
+            );
+        }
+
+        Self {
+            name: "Default".to_string(),
+            styles,
+        }
+    }
+
+    /// Example custom Style Set for Q&A assignments: Enter after `Question` flows into `Answer`,
+    /// and `Question` auto-numbers as `Q1.`, `Q2.`, etc.
+    pub fn assignment_qa_preset() -> Self {
+        let mut set = Self::default_presets();
+        set.name = "Assignment Q&A".to_string();
+
+        set.upsert(StyleDef {
+            id: StyleId::new("question"),
+            name: "Question".to_string(),
+            built_in: false,
+            font_family: "System".to_string(),
+            font_size_pt: 12.0,
+            font_weight: FontWeight::Bold,
+            line_height: 1.4,
+            space_before_pt: 14.0,
+            space_after_pt: 4.0,
+            text_rgb: 0x1d4ed8,
+            align: TextAlign::Left,
+            next_style: Some(StyleId::new("answer")),
+            numbering: Some(AutoNumbering {
+                counter: "question".to_string(),
+                prefix: "Q".to_string(),
+                suffix: ". ".to_string(),
+                format: NumberingFormat::Decimal,
+            }),
+            decoration: BlockDecoration {
+                background_rgb: Some(0xeff6ff),
+                left_accent_rgb: Some(0x2563eb),
+                left_accent_pt: 3.0,
+                border_rgb: None,
+                border_pt: 0.0,
+                padding_pt: 8.0,
+            },
+        });
+
+        set.upsert(StyleDef {
+            id: StyleId::new("answer"),
+            name: "Answer".to_string(),
+            built_in: false,
+            font_family: "System".to_string(),
+            font_size_pt: 11.5,
+            font_weight: FontWeight::Regular,
+            line_height: 1.5,
+            space_before_pt: 2.0,
+            space_after_pt: 12.0,
+            text_rgb: 0x1f2937,
+            align: TextAlign::Left,
+            next_style: Some(StyleId::new("question")),
+            numbering: None,
+            decoration: BlockDecoration::default(),
+        });
+
+        set
+    }
+
+    pub fn upsert(&mut self, style: StyleDef) {
+        self.styles.insert(style.id.clone(), style);
+    }
+
+    pub fn get(&self, id: &StyleId) -> Option<&StyleDef> {
+        self.styles.get(id)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &StyleDef> {
+        self.styles.values()
+    }
+
+    /// Resolves which style a newly-inserted block after `current` should use.
+    pub fn next_style_for(&self, current: &StyleId) -> Result<StyleId, CoreError> {
+        let def = self
+            .styles
+            .get(current)
+            .ok_or_else(|| CoreError::UnknownStyle(current.0.clone()))?;
+        match &def.next_style {
+            Some(next) if self.styles.contains_key(next) => Ok(next.clone()),
+            _ => Ok(current.clone()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_style_flow_table() {
+        let set = StyleSet::assignment_qa_preset();
+        let cases = [
+            ("title flows to body", "title", Ok("body")),
+            ("heading-1 flows to body", "heading-1", Ok("body")),
+            ("body stays body", "body", Ok("body")),
+            ("question flows to answer", "question", Ok("answer")),
+            ("answer flows back to question", "answer", Ok("question")),
+            (
+                "unknown style errors",
+                "missing",
+                Err(CoreError::UnknownStyle("missing".to_string())),
+            ),
+        ];
+
+        for (name, current, expected) in cases {
+            let actual = set
+                .next_style_for(&StyleId::new(current))
+                .map(|id| id.0);
+            let expected = expected.map(str::to_string);
+            assert_eq!(actual, expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn auto_numbering_formats_table() {
+        let cases = [
+            ("decimal question", "Q", ". ", NumberingFormat::Decimal, 1, "Q1. "),
+            ("decimal tenth", "Q", ". ", NumberingFormat::Decimal, 10, "Q10. "),
+            ("upper alpha", "(", ")", NumberingFormat::UpperAlpha, 2, "(B)"),
+            ("lower alpha", "", ") ", NumberingFormat::LowerAlpha, 3, "c) "),
+            ("upper roman", "Section ", ": ", NumberingFormat::UpperRoman, 4, "Section IV: "),
+        ];
+
+        for (name, prefix, suffix, format, index, expected) in cases {
+            let rule = AutoNumbering {
+                counter: "c".to_string(),
+                prefix: prefix.to_string(),
+                suffix: suffix.to_string(),
+                format,
+            };
+            assert_eq!(rule.format_label(index), expected, "case: {name}");
+        }
+    }
+}

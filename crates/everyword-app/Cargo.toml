@@ -1,0 +1,22 @@
+[package]
+name = "everyword-app"
+description = "everyword desktop and web application built on xuckless/parallax."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+everyword-core.workspace = true
+everyword-store.workspace = true
+log = "0.4"
+parallax.workspace = true
+
+[target.'cfg(not(any(target_os = "android", target_family = "wasm")))'.dependencies]
+env_logger = "0.11"
