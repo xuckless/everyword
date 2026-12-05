@@ -40,11 +40,13 @@ Follow `.agents/skills/caveman-code/SKILL.md` on every change:
 3. **Simplest implementation** that preserves (1) and (2). No speculative abstractions, no single-use helpers, no duplication, no throwaway tests.
 4. **Pure core, thin shell.** Document edits, style resolution, auto-numbering, and image-fit math live in `everyword-core` as pure functions with zero UI or filesystem I/O.
 
-### Parallax 0.6 Rules
-- **Read the local Parallax docs first:** Full Parallax 0.6 guide lives in `docs/parallax/` (start at `docs/parallax/README.md` and `.agents/skills/parallax/SKILL.md`).
-- **Depend on `parallax` (and tier-2 plugins like `parallax-presets` / `parallax-native-ui`) only.** Never depend directly on `gpui`, `parallax-gpui*`, `parallax-widgets`, `parallax-motion`, or `parallax-platform`. Import GPUI via `parallax::gpui` and common UI types via `parallax::prelude`.
-- **Use Parallax widgets, not raw `div()` soup:** Prefer Parallax widgets (`Button`, `SegmentedControl`, `Card`, `TextField`, `Select`, `Popover`, `Dialog`, `Tabs`, and `Elastic*` widgets as newer Parallax releases land) over hand-rolled chrome.
-- **Looks & Theme as data:** Call `parallax::widgets::init(cx)` once at startup, then apply a `Look` from `parallax-presets` (e.g., `Look::LaptopLiquid27`) or `Theme::neutral(...)` via `parallax::platform::behaviour::current_behaviour()`. Never hard-code raw UI chrome colors or widget sizes outside theme tokens. (Document content colors come from the document's `StyleDef` data.)
+### Parallax 0.6 Rules & Design Strategy
+- **Read the local Parallax docs first:** Full Parallax 0.6 guide lives in `docs/parallax/` (start at `docs/parallax/README.md`, `docs/parallax/glass.md`, `docs/parallax/widgets-hackable.md`, and `.agents/skills/parallax/SKILL.md`).
+- **One unified look across all platforms:** `everyword` has one consistent brand look everywhere — do **not** adopt OS-specific looks (`Doors11`, `Donux`, `LaptopLiquid27`). The only exception is calling OS-native dialogs/pickers/functions (file open/save, image pickers, alerts, share) via `parallax-native-ui`.
+- **Generic widgets transformed by data:** Build from Parallax's generic widget library (`Theme::neutral` customized via data in `theme.parts`, `.metrics(..)`, `.tuning(..)`, migrating to `Elastic*` widgets as published Parallax releases ship them) rather than hand-rolled `div()` chrome or OS-look forks.
+- **Frosted glass everywhere:** Apply Parallax's frosted glass `BackdropMaterial` (`.backdrop(BackdropMaterial::frosted(..))` / `BackdropMaterial::glass()`) to every chrome container (top bar, inspector sidebar, floating panels) and `WindowBackgroundAppearance::Blurred` to the window background, with clean solid fallbacks via `theme.colors` when `MaterialTier::Solid` is active.
+- **Depend on `parallax` (and `parallax-native-ui` when needed) only.** Never depend directly on `gpui`, `parallax-gpui*`, `parallax-widgets`, `parallax-motion`, or `parallax-platform`. Import GPUI via `parallax::gpui` and common UI types via `parallax::prelude`.
+- **Startup:** Call `parallax::widgets::init(cx)` once, then install `everyword_theme(appearance, &behaviour).set(cx)` (syncing light/dark appearance via `Theme::sync_system_appearance`). Never hard-code raw UI chrome colors outside theme tokens. (Document content colors come from `StyleDef` data.)
 - **Overlays:** Wrap the root window view in `Root` when using popovers, menus, dialogs, or sheets.
 - **Accessibility:** Give interactive controls `.accessibility_label(..)` and custom elements an id + `.role(..)`.
 - **Run with the CLI:** `cargo run -p everyword-app` (or `(cd crates/everyword-app && cargo parallax run)` with `cargo-parallax ^0.6`; config lives in `crates/everyword-app/parallax.toml`).

@@ -1,20 +1,21 @@
 //! `everyword` application shell built the Parallax 0.6 way.
 //!
-//! Uses `parallax-presets` (`Look::LaptopLiquid27`), `Button`, `SegmentedControl`, and `Card`
-//! around an Apple Pages-inspired paginated canvas with 3-column headers/footers.
+//! Design strategy: one unified cross-platform look built from Parallax's generic widget library
+//! (`Theme::neutral` transformed as data) with frosted glass `BackdropMaterial` on every container
+//! and window background. OS-native UI is reserved strictly for OS dialogs/pickers/functions.
 
 use everyword_core::{Block, BlockKind, Document, FontWeight, StyleDef, StyleId, ThreeColumnBand};
 use everyword_store::{SaveEvent, SaveState, transition_save_state};
 use parallax::gpui::{
-    App, Bounds, ClickEvent, Context, FontWeight as GpuiFontWeight, MouseButton, MouseDownEvent,
-    SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea,
-    WindowDecorations, WindowOptions, div, prelude::*, px, rgb, size,
+    App, BackdropMaterial, Bounds, ClickEvent, Context, FontWeight as GpuiFontWeight, MouseButton,
+    MouseDownEvent, SharedString, Subscription, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowOptions,
+    div, prelude::*, px, rgb, size,
 };
 use parallax::widgets::{
     Appearance, Button, ButtonVariant, Card, ControlSize, Root, SegmentItem, SegmentedControl,
     Theme,
 };
-use parallax_presets::Look;
 
 /// Explicit state enum for the right-side Apple Pages Inspector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +58,7 @@ impl EditorShell {
             .ok()
             .map(|row| {
                 Theme::sync_system_appearance(window, cx, move |appearance| {
-                    Look::LaptopLiquid27.theme(appearance, &row)
+                    everyword_theme(appearance, &row)
                 })
             });
 
@@ -96,6 +97,8 @@ impl Render for EditorShell {
         let fg = theme.colors.foreground;
         let muted_fg = theme.colors.muted_foreground;
         let border = theme.colors.border;
+        let bg_glass = frosted_backdrop(bg, 22., 0.16);
+        let container_glass = frosted_backdrop(surface, 18., 0.24);
         let is_dirty = matches!(self.save_state, SaveState::Dirty { .. } | SaveState::Failed { .. });
         let is_maximized = window.is_maximized();
 
@@ -106,9 +109,9 @@ impl Render for EditorShell {
             .size_full()
             .flex()
             .flex_col()
-            .bg(bg)
+            .backdrop(bg_glass)
             .text_color(fg)
-            // Themed client-side top bar with draggable area + window controls
+            // Themed client-side top bar with frosted glass, draggable area & window controls
             .child(
                 div()
                     .h(px(52.))
@@ -116,7 +119,7 @@ impl Render for EditorShell {
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .bg(surface)
+                    .backdrop(container_glass)
                     .border_b_1()
                     .border_color(border)
                     // Draggable title & empty top-bar area (hold to drag, double-click to maximize)
@@ -314,11 +317,11 @@ impl Render for EditorShell {
                                     )),
                             ),
                     )
-                    // Right-side Inspector built with SegmentedControl + Cards
+                    // Right-side Inspector container with frosted glass backdrop
                     .child(
                         div()
                             .w(px(280.))
-                            .bg(surface)
+                            .backdrop(container_glass)
                             .border_l_1()
                             .border_color(border)
                             .p(px(16.))
@@ -506,17 +509,42 @@ fn map_weight(weight: FontWeight) -> GpuiFontWeight {
     }
 }
 
-/// Initializes Parallax widgets and applies the `LaptopLiquid27` desktop look.
+/// Unified `everyword` theme across all platforms, derived from Parallax's neutral baseline.
+fn everyword_theme(
+    appearance: Appearance,
+    behaviour: &parallax::platform::behaviour::Behaviour,
+) -> Theme {
+    let mut theme = Theme::neutral(appearance, behaviour);
+    theme.colors.primary = rgb(0x2563eb).into();
+    theme.size.min_touch_target = px(36.);
+    theme
+}
+
+/// Frosted glass backdrop material with a clean theme-token solid fallback.
+fn frosted_backdrop(
+    tint: parallax::gpui::Hsla,
+    frost: f32,
+    milk: f32,
+) -> BackdropMaterial {
+    let mut material = BackdropMaterial::glass();
+    material.frost = frost;
+    material.milk = milk;
+    material.tint = tint;
+    material.fallback = tint;
+    material
+}
+
+/// Initializes Parallax widgets and applies `everyword`'s unified frosted-glass theme.
 pub fn launch(cx: &mut App) {
     parallax::widgets::init(cx);
     match parallax::platform::behaviour::current_behaviour() {
-        Ok(behaviour) => Look::LaptopLiquid27.theme(Appearance::Light, &behaviour).set(cx),
+        Ok(behaviour) => everyword_theme(Appearance::Light, &behaviour).set(cx),
         Err(error) => log::error!("cannot resolve platform behaviour: {error}"),
     }
     cx.activate(true);
 }
 
-/// Opens the primary `everyword` window wrapped in [`Root`] so overlays work out of the box.
+/// Opens the primary `everyword` window wrapped in [`Root`] with frosted blurred background.
 pub fn open_window(cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1140.), px(880.)), cx);
     let options = WindowOptions {
@@ -527,6 +555,7 @@ pub fn open_window(cx: &mut App) {
             traffic_light_position: None,
         }),
         window_decorations: Some(WindowDecorations::Client),
+        window_background: WindowBackgroundAppearance::Blurred,
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {

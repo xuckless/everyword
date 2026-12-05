@@ -17,7 +17,6 @@ everyword-core.workspace = true
 everyword-store.workspace = true
 log = "0.4"
 parallax.workspace = true
-parallax-presets.workspace = true
 
 [target.'cfg(not(any(target_os = "android", target_family = "wasm")))'.dependencies]
 env_logger = "0.11"
