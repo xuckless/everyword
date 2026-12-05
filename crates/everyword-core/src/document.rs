@@ -13,6 +13,13 @@ use crate::style::{StyleId, StyleSet};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BlockId(pub u64);
 
+/// Continuous caret/selection coordinate across the whole document.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DocPos {
+    pub block_idx: usize,
+    pub offset: usize,
+}
+
 /// Physical page dimensions and margins in typographic points (72 pt = 1 inch).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PageSetup {
@@ -676,6 +683,120 @@ impl Document {
         (words, chars)
     }
 
+    /// Extracts plain text across a continuous `[start..end]` document range (paragraphs joined by `\n`).
+    pub fn extract_doc_range(&self, a: DocPos, b: DocPos) -> String {
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        if self.blocks.is_empty() || start == end {
+            return String::new();
+        }
+        let max_idx = self.blocks.len() - 1;
+        let s_idx = start.block_idx.min(max_idx);
+        let e_idx = end.block_idx.min(max_idx);
+
+        if s_idx == e_idx {
+            let text = self.blocks[s_idx].plain_text();
+            let s = text.floor_char_boundary(start.offset.min(text.len()));
+            let e = text.floor_char_boundary(end.offset.min(text.len()).max(s));
+            return text[s..e].to_string();
+        }
+
+        let mut parts = Vec::with_capacity(e_idx - s_idx + 1);
+        for (idx, block) in self.blocks.iter().enumerate().take(e_idx + 1).skip(s_idx) {
+            let text = block.plain_text();
+            if idx == s_idx {
+                let s = text.floor_char_boundary(start.offset.min(text.len()));
+                parts.push(text[s..].to_string());
+            } else if idx == e_idx {
+                let e = text.floor_char_boundary(end.offset.min(text.len()));
+                parts.push(text[..e].to_string());
+            } else {
+                parts.push(text);
+            }
+        }
+        parts.join("\n")
+    }
+
+    /// Deletes a continuous `[a..b]` range that may span multiple paragraphs, merging the start
+    /// and end blocks cleanly. Returns the resulting collapsed caret position.
+    pub fn delete_doc_range(&mut self, a: DocPos, b: DocPos) -> DocPos {
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        if self.blocks.is_empty() || start == end {
+            return start;
+        }
+        let max_idx = self.blocks.len() - 1;
+        let s_idx = start.block_idx.min(max_idx);
+        let e_idx = end.block_idx.min(max_idx);
+
+        if s_idx == e_idx {
+            let id = self.blocks[s_idx].id;
+            let caret = self
+                .replace_range(id, start.offset..end.offset, "")
+                .unwrap_or(start.offset);
+            return DocPos {
+                block_idx: s_idx,
+                offset: caret,
+            };
+        }
+
+        // Keep prefix of start block and suffix of end block, drop everything between.
+        let s_id = self.blocks[s_idx].id;
+        let s_len = self.blocks[s_idx].plain_text().len();
+        let s_off = start.offset.min(s_len);
+        let _ = self.replace_range(s_id, s_off..s_len, "");
+
+        let e_id = self.blocks[e_idx].id;
+        let e_off = end.offset.min(self.blocks[e_idx].plain_text().len());
+        let _ = self.replace_range(e_id, 0..e_off, "");
+
+        // Remove strictly intermediate blocks first.
+        if e_idx > s_idx + 1 {
+            self.blocks.drain((s_idx + 1)..e_idx);
+        }
+        // Now the end block sits directly at `s_idx + 1`; merge it into `s_idx`.
+        let tail_id = self.blocks[s_idx + 1].id;
+        if let Ok(Some((_, join_off))) = self.merge_with_previous(tail_id) {
+            DocPos {
+                block_idx: s_idx,
+                offset: join_off,
+            }
+        } else {
+            DocPos {
+                block_idx: s_idx,
+                offset: s_off,
+            }
+        }
+    }
+
+    /// Toggles `flag` across a continuous `[a..b]` document range (single or multi-paragraph).
+    pub fn toggle_format_doc_range(&mut self, a: DocPos, b: DocPos, flag: FormatFlag) {
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        if self.blocks.is_empty() {
+            return;
+        }
+        let max_idx = self.blocks.len() - 1;
+        let s_idx = start.block_idx.min(max_idx);
+        let e_idx = end.block_idx.min(max_idx);
+
+        if s_idx == e_idx {
+            let id = self.blocks[s_idx].id;
+            let _ = self.toggle_inline_format(id, start.offset..end.offset, flag);
+            return;
+        }
+
+        for idx in s_idx..=e_idx {
+            let id = self.blocks[idx].id;
+            let len = self.blocks[idx].plain_text().len();
+            let range = if idx == s_idx {
+                start.offset.min(len)..len
+            } else if idx == e_idx {
+                0..end.offset.min(len)
+            } else {
+                0..len
+            };
+            let _ = self.toggle_inline_format(id, range, flag);
+        }
+    }
+
     /// Computes formatted auto-numbering prefixes (e.g. `"Q1. "`, `"Q2. "`) for every block in order,
     /// resetting counters whenever a block matches a rule's `reset_on` style.
     pub fn resolved_prefixes(&self) -> Vec<Option<String>> {
@@ -893,6 +1014,36 @@ mod tests {
         assert_eq!(doc.blocks[0].plain_text(), "hello world!");
         assert!(doc.format_at(b, 12).italic);
         assert!(!doc.format_at(b, 2).italic);
+        Ok(())
+    }
+
+    #[test]
+    fn cross_paragraph_extract_and_delete_merges_cleanly() -> Result<(), CoreError> {
+        let mut doc = Document::new("d6", "Multi", StyleSet::default_presets());
+        let _ = doc.push_paragraph("body", "Alpha beta")?;
+        let _ = doc.push_paragraph("body", "Middle line")?;
+        let _ = doc.push_paragraph("body", "Gamma delta")?;
+
+        let a = DocPos {
+            block_idx: 0,
+            offset: 6,
+        };
+        let b = DocPos {
+            block_idx: 2,
+            offset: 6,
+        };
+        assert_eq!(doc.extract_doc_range(a, b), "beta\nMiddle line\nGamma ");
+
+        let caret = doc.delete_doc_range(a, b);
+        assert_eq!(
+            caret,
+            DocPos {
+                block_idx: 0,
+                offset: 6
+            }
+        );
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].plain_text(), "Alpha delta");
         Ok(())
     }
 }

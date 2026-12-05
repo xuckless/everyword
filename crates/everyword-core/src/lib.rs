@@ -7,7 +7,7 @@ pub mod image;
 pub mod style;
 
 pub use document::{
-    Block, BlockId, BlockKind, CodeBlock, Document, FormatFlag, HeaderFooter, ImageBlock,
+    Block, BlockId, BlockKind, CodeBlock, DocPos, Document, FormatFlag, HeaderFooter, ImageBlock,
     InlineRun, Margins, PageSetup, TemplateKind, TextFormat, ThreeColumnBand,
 };
 pub use history::EditHistory;

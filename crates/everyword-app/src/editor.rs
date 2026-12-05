@@ -1,13 +1,17 @@
-//! Custom `everyword` rich-text block element (`RichBlockElement`).
+//! Continuous Word-Processor document canvas (`DocumentCanvas`).
 //!
-//! Built directly on GPUI's `Element`, `TextSystem::shape_text`, and `EntityInputHandler` so a
-//! single paragraph supports mixed **bold**, *italic*, <u>underline</u>, <s>strikethrough</s>,
-//! `inline code`, soft word-wrapping, pixel-accurate click/drag selection, and full IME input.
+//! Renders the entire document body as ONE seamless flowing page of typography (like Apple Pages
+//! and Google Docs) — no PowerPoint boxes or per-block selection frames. Supports:
+//! - Real resolved system fonts (`FontFamilies::resolve`) with zero missing-font fallbacks
+//! - Mixed inline runs (**bold**, *italic*, <u>underline</u>, <s>strikethrough</s>, `inline code`)
+//! - Continuous cross-paragraph click, drag-select, double-click word select, and IME input.
 
 use std::ops::Range;
 use std::sync::Arc;
 
-use everyword_core::{Block, BlockKind, FontWeight, StyleDef, TextAlign as CoreAlign};
+use everyword_core::{
+    Block, BlockKind, DocPos, Document, FontWeight, StyleDef, StyleId, TextAlign as CoreAlign,
+};
 use parallax::gpui::{
     App, Bounds, Element, ElementId, ElementInputHandler, Entity, FocusHandle, Font, FontStyle,
     FontWeight as GpuiFontWeight, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels,
@@ -17,114 +21,188 @@ use parallax::gpui::{
 
 use crate::EditorShell;
 
-/// Cached visual layout for one block, used for click/drag hit-testing and IME candidate bounds.
-#[derive(Clone)]
-pub struct BlockLayout {
+/// Resolved real system font families discovered from `cx.text_system().all_font_names()`.
+#[derive(Debug, Clone)]
+pub struct FontFamilies {
+    pub sans: SharedString,
+    pub mono: SharedString,
+}
+
+impl FontFamilies {
+    /// Picks the best installed sans-serif and monospace fonts on this host OS.
+    pub fn resolve(cx: &App) -> Self {
+        const SANS_CANDIDATES: &[&str] = &[
+            "Inter",
+            "SF Pro Text",
+            "Segoe UI",
+            "Noto Sans",
+            "Ubuntu",
+            "DejaVu Sans",
+            "Liberation Sans",
+        ];
+        const MONO_CANDIDATES: &[&str] = &[
+            "JetBrains Mono",
+            "SF Mono",
+            "Cascadia Code",
+            "Noto Sans Mono",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+        ];
+
+        let installed = cx.text_system().all_font_names();
+        let pick = |candidates: &[&str], fallback: &str| -> SharedString {
+            for &name in candidates {
+                if installed.iter().any(|f| f == name) {
+                    return SharedString::from(name);
+                }
+            }
+            installed
+                .first()
+                .cloned()
+                .map(SharedString::from)
+                .unwrap_or_else(|| SharedString::from(fallback))
+        };
+
+        Self {
+            sans: pick(SANS_CANDIDATES, "Noto Sans"),
+            mono: pick(MONO_CANDIDATES, "Noto Sans Mono"),
+        }
+    }
+}
+
+/// Cached continuous layout for every paragraph on the page.
+#[derive(Clone, Default)]
+pub struct DocumentLayout {
     pub bounds: Bounds<Pixels>,
+    pub blocks: Vec<BlockVisual>,
+}
+
+#[derive(Clone)]
+pub struct BlockVisual {
+    pub block_idx: usize,
+    pub outer_bounds: Bounds<Pixels>,
+    pub text_bounds: Bounds<Pixels>,
     pub line_height: Pixels,
-    /// Shaped wrapped lines split on hard `\n` breaks, with their starting byte offset in the
-    /// block's editable text (excluding prefix).
     pub lines: Vec<ShapedSegment>,
 }
 
 #[derive(Clone)]
 pub struct ShapedSegment {
-    /// Start byte offset inside the block's editable text (0-based).
     pub text_start: usize,
-    /// Byte length in the block's editable text.
     pub text_len: usize,
-    /// Extra byte offset at the start of `wrapped` occupied by the prefix (only non-zero on line 0).
     pub prefix_offset: usize,
     pub origin_y: Pixels,
     pub wrapped: Arc<WrappedLine>,
 }
 
-impl BlockLayout {
-    /// Converts a window-space pointer position into a clamped UTF-8 byte offset in the block's
-    /// editable text.
-    pub fn index_for_position(&self, pos: Point<Pixels>) -> usize {
-        if self.lines.is_empty() {
-            return 0;
+impl DocumentLayout {
+    /// Hit-tests ANY window-space point on the paper into a continuous [`DocPos`].
+    /// Clicking below the last paragraph places the caret at the very end of the document.
+    pub fn pos_for_point(&self, pos: Point<Pixels>) -> DocPos {
+        if self.blocks.is_empty() {
+            return DocPos::default();
         }
-        let local_x = (pos.x - self.bounds.origin.x).max(px(0.));
-        let local_y = pos.y - self.bounds.origin.y;
+        let block = self
+            .blocks
+            .iter()
+            .find(|b| pos.y < b.outer_bounds.origin.y + b.outer_bounds.size.height)
+            .unwrap_or_else(|| &self.blocks[self.blocks.len() - 1]);
 
-        // Pick the segment whose vertical span contains `local_y` (or clamp to first/last).
-        let seg = self
+        if block.lines.is_empty() {
+            return DocPos {
+                block_idx: block.block_idx,
+                offset: 0,
+            };
+        }
+
+        // Clicking below the last block's text snaps to the end of the document.
+        if block.block_idx == self.blocks.len() - 1
+            && pos.y > block.text_bounds.origin.y + block.text_bounds.size.height
+        {
+            let last = &block.lines[block.lines.len() - 1];
+            return DocPos {
+                block_idx: block.block_idx,
+                offset: last.text_start + last.text_len,
+            };
+        }
+
+        let local_x = (pos.x - block.text_bounds.origin.x).max(px(0.));
+        let local_y = pos.y - block.text_bounds.origin.y;
+        let seg = block
             .lines
             .iter()
-            .find(|s| {
-                let h = s.wrapped.size(self.line_height).height;
-                local_y < s.origin_y + h
-            })
-            .unwrap_or_else(|| &self.lines[self.lines.len() - 1]);
+            .find(|s| local_y < s.origin_y + s.wrapped.size(block.line_height).height)
+            .unwrap_or_else(|| &block.lines[block.lines.len() - 1]);
 
         let rel = point(local_x, (local_y - seg.origin_y).max(px(0.)));
-        let raw_idx = match seg.wrapped.closest_index_for_position(rel, self.line_height) {
+        let raw_idx = match seg.wrapped.closest_index_for_position(rel, block.line_height) {
             Ok(i) | Err(i) => i,
         };
-        let editable_idx = raw_idx.saturating_sub(seg.prefix_offset).min(seg.text_len);
-        seg.text_start + editable_idx
+        let editable = raw_idx.saturating_sub(seg.prefix_offset).min(seg.text_len);
+        DocPos {
+            block_idx: block.block_idx,
+            offset: seg.text_start + editable,
+        }
     }
 
-    /// Returns the window-space top-left position of the caret for `editable_offset`.
-    pub fn caret_position(&self, editable_offset: usize) -> Point<Pixels> {
-        let Some(seg) = self
+    /// Returns `(caret_top_left, line_height)` for a continuous [`DocPos`].
+    pub fn caret_geometry(&self, pos: DocPos) -> (Point<Pixels>, Pixels) {
+        let Some(block) = self.blocks.get(pos.block_idx) else {
+            return (self.bounds.origin, px(18.));
+        };
+        let Some(seg) = block
             .lines
             .iter()
-            .find(|s| editable_offset <= s.text_start + s.text_len)
-            .or_else(|| self.lines.last())
+            .find(|s| pos.offset <= s.text_start + s.text_len)
+            .or_else(|| block.lines.last())
         else {
-            return self.bounds.origin;
+            return (block.text_bounds.origin, block.line_height);
         };
-        let local_idx = (editable_offset.saturating_sub(seg.text_start)).min(seg.text_len)
-            + seg.prefix_offset;
+        let local_idx =
+            (pos.offset.saturating_sub(seg.text_start)).min(seg.text_len) + seg.prefix_offset;
         let rel = seg
             .wrapped
-            .position_for_index(local_idx, self.line_height)
+            .position_for_index(local_idx, block.line_height)
             .unwrap_or(point(px(0.), px(0.)));
-        point(
-            self.bounds.origin.x + rel.x,
-            self.bounds.origin.y + seg.origin_y + rel.y,
+        (
+            point(
+                block.text_bounds.origin.x + rel.x,
+                block.text_bounds.origin.y + seg.origin_y + rel.y,
+            ),
+            block.line_height,
         )
     }
 
-    /// Returns the caret bounds rectangle for `editable_offset` (used by OS IME candidate windows).
-    pub fn caret_bounds(&self, editable_offset: usize) -> Bounds<Pixels> {
-        Bounds::new(
-            self.caret_position(editable_offset),
-            size(px(2.), self.line_height),
-        )
+    pub fn caret_bounds(&self, pos: DocPos) -> Bounds<Pixels> {
+        let (origin, lh) = self.caret_geometry(pos);
+        Bounds::new(origin, size(px(2.), lh))
     }
 }
 
-/// Custom GPUI `Element` that lays out, hit-tests, and paints a rich-text `Block`.
-pub struct RichBlockElement {
+/// One continuous GPUI `Element` rendering the entire flowing document on paper.
+pub struct DocumentCanvas {
     pub shell: Entity<EditorShell>,
     pub focus_handle: FocusHandle,
-    pub block: Block,
-    pub style: StyleDef,
-    pub prefix: Option<String>,
-    pub is_active: bool,
+    pub document: Document,
+    pub fonts: FontFamilies,
     pub is_focused: bool,
-    pub selection: Range<usize>,
+    pub sel_start: DocPos,
+    pub sel_end: DocPos,
     pub selection_color: Hsla,
     pub caret_color: Hsla,
 }
 
-pub struct PrepaintState {
-    layout: BlockLayout,
+pub struct CanvasPrepaint {
+    layout: DocumentLayout,
+    styles: Vec<StyleDef>,
 }
 
-impl Element for RichBlockElement {
+impl Element for DocumentCanvas {
     type RequestLayoutState = ();
-    type PrepaintState = PrepaintState;
+    type PrepaintState = CanvasPrepaint;
 
     fn id(&self) -> Option<ElementId> {
-        Some(ElementId::Name(SharedString::from(format!(
-            "rich-block-{}",
-            self.block.id.0
-        ))))
+        Some(ElementId::Name(SharedString::from("everyword-doc-canvas")))
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
@@ -138,11 +216,8 @@ impl Element for RichBlockElement {
         window: &mut Window,
         _cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let font_size = px(self.style.font_size_pt);
-        let line_height = px((self.style.font_size_pt * self.style.line_height).max(16.0));
-        let block = self.block.clone();
-        let style_def = self.style.clone();
-        let prefix = self.prefix.clone();
+        let doc = self.document.clone();
+        let fonts = self.fonts.clone();
 
         let mut layout_style = Style::default();
         layout_style.size.width = parallax::gpui::relative(1.).into();
@@ -150,31 +225,29 @@ impl Element for RichBlockElement {
         let layout_id = window.request_measured_layout(
             layout_style,
             move |known_dimensions, available_space, window, _cx| {
-                let wrap_width = known_dimensions
+                let width = known_dimensions
                     .width
                     .or(match available_space.width {
                         parallax::gpui::AvailableSpace::Definite(w) => Some(w),
                         _ => None,
                     })
-                    .unwrap_or(px(480.))
-                    .max(px(60.));
-                let shaped = shape_block_segments(
-                    &block,
-                    &style_def,
-                    prefix.as_deref(),
-                    font_size,
-                    line_height,
-                    wrap_width,
+                    .unwrap_or(px(500.))
+                    .max(px(120.));
+                let (layout, _) = build_document_layout(
+                    &doc,
+                    &fonts,
+                    Bounds::new(point(px(0.), px(0.)), size(width, px(640.))),
                     window,
                 );
-                let total_h = shaped
+                let content_h = layout
+                    .blocks
                     .last()
-                    .map(|s| s.origin_y + s.wrapped.size(line_height).height)
-                    .unwrap_or(line_height)
-                    .max(line_height);
+                    .map(|b| b.outer_bounds.origin.y + b.outer_bounds.size.height)
+                    .unwrap_or(px(400.))
+                    .max(px(620.));
                 Size {
-                    width: wrap_width,
-                    height: total_h,
+                    width,
+                    height: content_h,
                 }
             },
         );
@@ -190,31 +263,12 @@ impl Element for RichBlockElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let font_size = px(self.style.font_size_pt);
-        let line_height = px((self.style.font_size_pt * self.style.line_height).max(16.0));
-        let wrap_width = bounds.size.width.max(px(60.));
-        let lines = shape_block_segments(
-            &self.block,
-            &self.style,
-            self.prefix.as_deref(),
-            font_size,
-            line_height,
-            wrap_width,
-            window,
-        );
-        let layout = BlockLayout {
-            bounds,
-            line_height,
-            lines,
-        };
-
-        let block_id = self.block.id;
+        let (layout, styles) = build_document_layout(&self.document, &self.fonts, bounds, window);
         let cached = layout.clone();
         self.shell.update(cx, |shell, _| {
-            shell.block_layouts.insert(block_id, cached);
+            shell.doc_layout = cached;
         });
-
-        PrepaintState { layout }
+        CanvasPrepaint { layout, styles }
     }
 
     fn paint(
@@ -227,107 +281,240 @@ impl Element for RichBlockElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if self.is_active {
-            window.handle_input(
-                &self.focus_handle,
-                ElementInputHandler::new(bounds, self.shell.clone()),
-                cx,
-            );
+        window.handle_input(
+            &self.focus_handle,
+            ElementInputHandler::new(bounds, self.shell.clone()),
+            cx,
+        );
+
+        let has_selection = self.sel_start < self.sel_end;
+
+        for (visual, style) in prepaint.layout.blocks.iter().zip(&prepaint.styles) {
+            let block = &self.document.blocks[visual.block_idx];
+
+            // 1. Optional style decoration (only when the style explicitly defines tint/accent/border)
+            if let Some(bg) = style.decoration.background_rgb {
+                window.paint_quad(fill(visual.outer_bounds, rgb(bg)));
+            }
+            if let Some(accent) = style.decoration.left_accent_rgb
+                && style.decoration.left_accent_pt > 0.0
+            {
+                let bar = Bounds::new(
+                    visual.outer_bounds.origin,
+                    size(px(style.decoration.left_accent_pt), visual.outer_bounds.size.height),
+                );
+                window.paint_quad(fill(bar, rgb(accent)));
+            }
+
+            // 2. Continuous cross-paragraph selection highlight
+            if has_selection
+                && visual.block_idx >= self.sel_start.block_idx
+                && visual.block_idx <= self.sel_end.block_idx
+            {
+                let total_len = block.plain_text().len();
+                let s = if visual.block_idx == self.sel_start.block_idx {
+                    self.sel_start.offset
+                } else {
+                    0
+                };
+                let e = if visual.block_idx == self.sel_end.block_idx {
+                    self.sel_end.offset
+                } else {
+                    total_len
+                };
+                if s < e || visual.block_idx < self.sel_end.block_idx {
+                    paint_block_selection(visual, s..e.max(s), self.selection_color, window);
+                }
+            }
+
+            // 3. Paint inline backgrounds (e.g. inline code) + styled text runs
+            let align = map_align(style.align);
+            for seg in &visual.lines {
+                let origin = point(
+                    visual.text_bounds.origin.x,
+                    visual.text_bounds.origin.y + seg.origin_y,
+                );
+                let _ = seg.wrapped.paint_background(
+                    origin,
+                    visual.line_height,
+                    align,
+                    Some(visual.text_bounds),
+                    window,
+                    cx,
+                );
+                let _ = seg.wrapped.paint(
+                    origin,
+                    visual.line_height,
+                    align,
+                    Some(visual.text_bounds),
+                    window,
+                    cx,
+                );
+            }
         }
 
-        let align = map_align(self.style.align);
-        let lh = prepaint.layout.line_height;
-
-        // 1. Paint selection highlight quads if this block has a non-empty selection
-        if self.is_active && self.selection.start < self.selection.end {
-            paint_selection(
-                &prepaint.layout,
-                &self.selection,
-                self.selection_color,
-                window,
-            );
-        }
-
-        // 2. Paint inline backgrounds (e.g., inline code pills) & styled text runs
-        for seg in &prepaint.layout.lines {
-            let origin = point(bounds.origin.x, bounds.origin.y + seg.origin_y);
-            let _ = seg.wrapped.paint_background(origin, lh, align, Some(bounds), window, cx);
-            let _ = seg.wrapped.paint(origin, lh, align, Some(bounds), window, cx);
-        }
-
-        // 3. Paint crisp 2px caret when focused & selection is collapsed
-        if self.is_active && self.is_focused && self.selection.start == self.selection.end {
-            let caret_pos = prepaint.layout.caret_position(self.selection.end);
-            let caret_bounds = Bounds::new(caret_pos, size(px(2.), lh));
+        // 4. Paint crisp 2px vertical caret when focused & selection is collapsed
+        if self.is_focused && self.sel_start == self.sel_end {
+            let caret_bounds = prepaint.layout.caret_bounds(self.sel_end);
             window.paint_quad(fill(caret_bounds, self.caret_color));
         }
     }
 }
 
-fn paint_selection(
-    layout: &BlockLayout,
-    selection: &Range<usize>,
+fn build_document_layout(
+    doc: &Document,
+    fonts: &FontFamilies,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) -> (DocumentLayout, Vec<StyleDef>) {
+    let prefixes = doc.resolved_prefixes();
+    let fallback_style = doc
+        .styles
+        .get(&StyleId::new("body"))
+        .cloned()
+        .unwrap_or_else(|| StyleDef {
+            id: StyleId::new("body"),
+            name: "Body".to_string(),
+            built_in: true,
+            font_family: "System".to_string(),
+            font_size_pt: 11.5,
+            font_weight: FontWeight::Regular,
+            line_height: 1.5,
+            space_before_pt: 0.0,
+            space_after_pt: 8.0,
+            text_rgb: 0x1f2937,
+            align: CoreAlign::Left,
+            next_style: None,
+            numbering: None,
+            decoration: Default::default(),
+        });
+
+    let mut visuals = Vec::with_capacity(doc.blocks.len());
+    let mut styles = Vec::with_capacity(doc.blocks.len());
+    let mut cursor_y = bounds.origin.y;
+
+    for (block_idx, (block, prefix)) in doc.blocks.iter().zip(prefixes).enumerate() {
+        let style = doc
+            .styles
+            .get(&block.style)
+            .cloned()
+            .unwrap_or_else(|| fallback_style.clone());
+
+        if block_idx > 0 {
+            cursor_y += px(style.space_before_pt);
+        }
+
+        let pad = px(style.decoration.padding_pt);
+        let accent_inset = if style.decoration.left_accent_rgb.is_some() {
+            px(style.decoration.left_accent_pt + 6.0)
+        } else {
+            px(0.)
+        };
+        let font_size = px(style.font_size_pt * 1.15);
+        let line_height = px((style.font_size_pt * 1.15 * style.line_height).max(18.0));
+        let text_x = bounds.origin.x + pad + accent_inset;
+        let text_w = (bounds.size.width - pad * 2.0 - accent_inset).max(px(60.));
+        let text_y = cursor_y + pad;
+
+        let lines = shape_block_segments(
+            block,
+            &style,
+            prefix.as_deref(),
+            fonts,
+            font_size,
+            line_height,
+            text_w,
+            window,
+        );
+
+        let text_h = lines
+            .last()
+            .map(|s| s.origin_y + s.wrapped.size(line_height).height)
+            .unwrap_or(line_height)
+            .max(line_height);
+
+        let outer_h = text_h + pad * 2.0;
+        let outer_bounds = Bounds::new(point(bounds.origin.x, cursor_y), size(bounds.size.width, outer_h));
+        let text_bounds = Bounds::new(point(text_x, text_y), size(text_w, text_h));
+
+        visuals.push(BlockVisual {
+            block_idx,
+            outer_bounds,
+            text_bounds,
+            line_height,
+            lines,
+        });
+        styles.push(style.clone());
+        cursor_y += outer_h + px(style.space_after_pt);
+    }
+
+    (
+        DocumentLayout {
+            bounds,
+            blocks: visuals,
+        },
+        styles,
+    )
+}
+
+fn paint_block_selection(
+    visual: &BlockVisual,
+    selection: Range<usize>,
     color: Hsla,
     window: &mut Window,
 ) {
-    let lh = layout.line_height;
-    for seg in &layout.lines {
+    let lh = visual.line_height;
+    let base_x = visual.text_bounds.origin.x;
+    let base_y = visual.text_bounds.origin.y;
+    let max_w = visual.text_bounds.size.width;
+
+    for seg in &visual.lines {
         let seg_start = seg.text_start;
         let seg_end = seg.text_start + seg.text_len;
-        if selection.end <= seg_start || selection.start > seg_end {
+        if selection.end < seg_start || selection.start > seg_end {
             continue;
         }
-        let local_start = selection.start.saturating_sub(seg_start).min(seg.text_len) + seg.prefix_offset;
-        let local_end = selection.end.saturating_sub(seg_start).min(seg.text_len) + seg.prefix_offset;
+        let local_s =
+            selection.start.saturating_sub(seg_start).min(seg.text_len) + seg.prefix_offset;
+        let local_e =
+            selection.end.saturating_sub(seg_start).min(seg.text_len) + seg.prefix_offset;
 
-        let p_start = seg
+        let p_s = seg
             .wrapped
-            .position_for_index(local_start, lh)
+            .position_for_index(local_s, lh)
             .unwrap_or(point(px(0.), px(0.)));
-        let p_end = seg
+        let p_e = seg
             .wrapped
-            .position_for_index(local_end, lh)
+            .position_for_index(local_e, lh)
             .unwrap_or(point(seg.wrapped.width(), px(0.)));
 
-        let base_x = layout.bounds.origin.x;
-        let base_y = layout.bounds.origin.y + seg.origin_y;
-
-        if p_start.y == p_end.y {
-            let width = (p_end.x - p_start.x).max(px(4.));
-            window.paint_quad(fill(
-                Bounds::new(point(base_x + p_start.x, base_y + p_start.y), size(width, lh)),
-                color,
-            ));
+        let seg_y = base_y + seg.origin_y;
+        if p_s.y == p_e.y {
+            let w = (p_e.x - p_s.x).max(px(4.));
+            window.paint_quad(fill(Bounds::new(point(base_x + p_s.x, seg_y + p_s.y), size(w, lh)), color));
         } else {
-            // First visual line: p_start.x -> right edge
-            let first_w = (layout.bounds.size.width - p_start.x).max(px(4.));
+            let first_w = (max_w - p_s.x).max(px(4.));
             window.paint_quad(fill(
-                Bounds::new(point(base_x + p_start.x, base_y + p_start.y), size(first_w, lh)),
+                Bounds::new(point(base_x + p_s.x, seg_y + p_s.y), size(first_w, lh)),
                 color,
             ));
-            // Middle visual lines (full width)
-            let mut y = p_start.y + lh;
-            while y < p_end.y {
-                window.paint_quad(fill(
-                    Bounds::new(point(base_x, base_y + y), size(layout.bounds.size.width, lh)),
-                    color,
-                ));
+            let mut y = p_s.y + lh;
+            while y < p_e.y {
+                window.paint_quad(fill(Bounds::new(point(base_x, seg_y + y), size(max_w, lh)), color));
                 y += lh;
             }
-            // Final visual line: 0 -> p_end.x
-            let last_w = p_end.x.max(px(4.));
-            window.paint_quad(fill(
-                Bounds::new(point(base_x, base_y + p_end.y), size(last_w, lh)),
-                color,
-            ));
+            let last_w = p_e.x.max(px(4.));
+            window.paint_quad(fill(Bounds::new(point(base_x, seg_y + p_e.y), size(last_w, lh)), color));
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shape_block_segments(
     block: &Block,
     style: &StyleDef,
     prefix: Option<&str>,
+    fonts: &FontFamilies,
     font_size: Pixels,
     line_height: Pixels,
     wrap_width: Pixels,
@@ -337,9 +524,9 @@ fn shape_block_segments(
     let base_weight = map_weight(style.font_weight);
     let base_family = if style.font_family == "Monospace" || matches!(block.kind, BlockKind::Code(_))
     {
-        SharedString::from("Monospace")
+        fonts.mono.clone()
     } else {
-        window.text_style().font().family
+        fonts.sans.clone()
     };
 
     let full_text = block.plain_text();
@@ -390,6 +577,7 @@ fn shape_block_segments(
                         doc_runs,
                         text_cursor..text_cursor + line_len,
                         &base_family,
+                        &fonts.mono,
                         base_weight,
                         base_color,
                         &mut runs,
@@ -412,7 +600,6 @@ fn shape_block_segments(
                 }
             }
         } else if display.is_empty() {
-            // Empty block: render faint placeholder space so caret & height work cleanly.
             display.push(' ');
             runs.push(TextRun {
                 len: 1,
@@ -455,16 +642,18 @@ fn shape_block_segments(
             origin_y += line_height;
         }
 
-        text_cursor += line_len + 1; // +1 skips the '\n' delimiter
+        text_cursor += line_len + 1;
     }
 
     segments
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_styled_runs_for_slice(
     doc_runs: &[everyword_core::InlineRun],
     slice: Range<usize>,
     base_family: &SharedString,
+    mono_family: &SharedString,
     base_weight: GpuiFontWeight,
     base_color: Hsla,
     out: &mut Vec<TextRun>,
@@ -477,7 +666,7 @@ fn append_styled_runs_for_slice(
         if overlap_start < overlap_end {
             let fmt = run.format;
             let family = if fmt.inline_code {
-                SharedString::from("monospace")
+                mono_family.clone()
             } else {
                 base_family.clone()
             };
@@ -531,7 +720,7 @@ fn map_align(align: CoreAlign) -> TextAlign {
     }
 }
 
-/// Helper for finding the word boundaries around `offset` on double-click.
+/// Finds word boundaries around `offset` for double-click word selection.
 pub fn word_range_at(text: &str, offset: usize) -> Range<usize> {
     let clamped = text.floor_char_boundary(offset.min(text.len()));
     let start = text[..clamped]
