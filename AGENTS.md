@@ -41,12 +41,13 @@ Follow `.agents/skills/caveman-code/SKILL.md` on every change:
 4. **Pure core, thin shell.** Document edits, style resolution, auto-numbering, and image-fit math live in `everyword-core` as pure functions with zero UI or filesystem I/O.
 
 ### Parallax 0.6 Rules
-- **Depend on `parallax` only** (`parallax = "0.6"`). Never depend directly on `gpui`, `parallax-gpui*`, `parallax-widgets`, `parallax-motion`, or `parallax-platform`. Import GPUI via `parallax::gpui` and common UI types via `parallax::prelude`.
-- **Run with the CLI:** `cargo parallax run` (config lives in `crates/everyword-app/parallax.toml`).
-- **Startup:** Call `parallax::widgets::init(cx)` once, then set a `Theme` via `parallax::platform::behaviour::current_behaviour()`.
-- **Theme as data:** Never hard-code raw UI chrome colors or widget sizes outside theme tokens. (Document content colors come from the document's `StyleDef` data.)
+- **Read the local Parallax docs first:** Full Parallax 0.6 guide lives in `docs/parallax/` (start at `docs/parallax/README.md` and `.agents/skills/parallax/SKILL.md`).
+- **Depend on `parallax` (and tier-2 plugins like `parallax-presets` / `parallax-native-ui`) only.** Never depend directly on `gpui`, `parallax-gpui*`, `parallax-widgets`, `parallax-motion`, or `parallax-platform`. Import GPUI via `parallax::gpui` and common UI types via `parallax::prelude`.
+- **Use Parallax widgets, not raw `div()` soup:** Prefer Parallax widgets (`Button`, `SegmentedControl`, `Card`, `TextField`, `Select`, `Popover`, `Dialog`, `Tabs`, and `Elastic*` widgets as newer Parallax releases land) over hand-rolled chrome.
+- **Looks & Theme as data:** Call `parallax::widgets::init(cx)` once at startup, then apply a `Look` from `parallax-presets` (e.g., `Look::LaptopLiquid27`) or `Theme::neutral(...)` via `parallax::platform::behaviour::current_behaviour()`. Never hard-code raw UI chrome colors or widget sizes outside theme tokens. (Document content colors come from the document's `StyleDef` data.)
 - **Overlays:** Wrap the root window view in `Root` when using popovers, menus, dialogs, or sheets.
 - **Accessibility:** Give interactive controls `.accessibility_label(..)` and custom elements an id + `.role(..)`.
+- **Run with the CLI:** `cargo run -p everyword-app` (or `(cd crates/everyword-app && cargo parallax run)` with `cargo-parallax ^0.6`; config lives in `crates/everyword-app/parallax.toml`).
 - **Platform focus:** Desktop is primary; keep `everyword-core` platform-agnostic so Web remains viable via Parallax without extra complexity.
 
 ### Rust & Error Handling
