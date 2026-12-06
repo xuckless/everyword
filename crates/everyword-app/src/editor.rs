@@ -12,14 +12,14 @@ use everyword_core::{
     InlineRun, StyleDef, StyleId, TextAlign as CoreAlign, highlight_code_line,
 };
 use parallax::gpui::{
-    App, BorderStyle, Bounds, BoxShadow, Corners, Edges, Element, ElementId, ElementInputHandler,
+    App, BorderStyle, Bounds, CornerShape, Corners, Edges, Element, ElementId, ElementInputHandler,
     Entity, FocusHandle, Font, FontStyle, FontWeight as GpuiFontWeight, GlobalElementId, Hsla,
     InspectorElementId, LayoutId, PathBuilder, Pixels, Point, SharedString, ShapedLine, Size,
     StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, quad,
     rgb, size, transparent_black,
 };
 
-use crate::theme::ChromeColors;
+use crate::theme::{ChromeColors, Grid, paper_sheet_shadows};
 use crate::{BandSlot, EditTarget, EditorShell};
 
 /// Installed system fonts resolved once at startup for zero-fallback shaping and Font `Select`.
@@ -80,9 +80,8 @@ impl FontCatalog {
         let mono = pick(MONO_CANDIDATES, "Noto Sans Mono");
 
         let mut choices = vec![
-            ("Serif".to_string(), format!("{serif} (Serif)")),
-            ("Sans".to_string(), format!("{sans} (Sans)")),
-            ("Monospace".to_string(), format!("{mono} (Mono)")),
+            ("Serif".to_string(), "Serif".to_string()),
+            ("Sans".to_string(), "Sans".to_string()),
         ];
 
         for extra in [
@@ -96,7 +95,6 @@ impl FontCatalog {
             "DejaVu Serif",
             "DejaVu Sans",
             "Ubuntu",
-            "JetBrains Mono",
         ] {
             if installed.iter().any(|f| f == extra)
                 && !choices.iter().any(|(k, _)| k == extra)
@@ -154,6 +152,52 @@ pub struct TableCellVisual {
     pub shaped: Arc<ShapedLine>,
 }
 
+/// One word + trailing space slice positioned for true inter-word justification.
+#[derive(Clone)]
+pub struct JustifiedWord {
+    pub x_offset: Pixels,
+    pub shaped: Arc<ShapedLine>,
+}
+
+/// Exact inter-word justification layout for a soft-wrapped paragraph row (`CoreAlign::Justify`).
+#[derive(Clone)]
+pub struct JustifiedRow {
+    pub extra_per_space: Pixels,
+    pub space_offsets: Vec<usize>,
+    pub words: Vec<JustifiedWord>,
+}
+
+impl JustifiedRow {
+    pub fn x_for_local(&self, shaped: &ShapedLine, local: usize) -> Pixels {
+        let spaces_before = self.space_offsets.iter().filter(|&&sp| sp < local).count();
+        shaped.x_for_index(local) + self.extra_per_space * (spaces_before as f32)
+    }
+
+    pub fn closest_local_for_rel_x(
+        &self,
+        shaped: &ShapedLine,
+        rel_x: Pixels,
+        max_local: usize,
+    ) -> usize {
+        let mut best_idx = 0usize;
+        let mut best_err = f32::MAX;
+        let text = shaped.text.as_ref();
+        let limit = max_local.min(text.len());
+        for (idx, _) in text
+            .char_indices()
+            .take_while(|(i, _)| *i <= limit)
+            .chain(std::iter::once((limit, '\0')))
+        {
+            let err = (self.x_for_local(shaped, idx) - rel_x).abs().as_f32();
+            if err < best_err {
+                best_err = err;
+                best_idx = idx;
+            }
+        }
+        best_idx
+    }
+}
+
 /// Visual payload for a single row in the flat document line index.
 #[derive(Clone)]
 pub enum VisualRowKind {
@@ -165,6 +209,7 @@ pub enum VisualRowKind {
         text_len: usize,
         has_trailing_wrap_space: bool,
         shaped: Arc<ShapedLine>,
+        justified: Option<JustifiedRow>,
         marker: Option<(Point<Pixels>, Arc<ShapedLine>)>,
         code_gutter_num: Option<(Point<Pixels>, Arc<ShapedLine>)>,
     },
@@ -204,7 +249,6 @@ pub struct BlockSliceDecoration {
     pub background_rgb: Option<u32>,
     pub left_accent: Option<(u32, f32)>,
     pub border: Option<(u32, f32)>,
-    pub code_badge: Option<(Point<Pixels>, Arc<ShapedLine>)>,
 }
 
 /// Complete cached multi-page layout used for painting, hit-testing, and keyboard navigation.
@@ -327,17 +371,23 @@ impl DocumentLayout {
                 text_len,
                 has_trailing_wrap_space,
                 shaped,
+                justified,
                 ..
             } => {
-                let draw_x = aligned_x(text_origin.x, *text_width, shaped.width, *align);
-                let rel_x = (x - draw_x).max(px(0.));
-                let raw = shaped.closest_index_for_x(rel_x).min(*text_len);
                 let max_local = if row.is_soft_wrapped && *has_trailing_wrap_space {
                     text_len.saturating_sub(1)
                 } else {
                     *text_len
                 };
-                DocPos::at(row.block_idx, text_start + raw.min(max_local))
+                let local = if let Some(j) = justified {
+                    let rel_x = (x - text_origin.x).max(px(0.));
+                    j.closest_local_for_rel_x(shaped, rel_x, max_local)
+                } else {
+                    let draw_x = aligned_x(text_origin.x, *text_width, shaped.width, *align);
+                    let rel_x = (x - draw_x).max(px(0.));
+                    shaped.closest_index_for_x(rel_x).min(max_local)
+                };
+                DocPos::at(row.block_idx, text_start + local)
             }
             VisualRowKind::TableRow { cols, .. } => {
                 let Some(first) = cols.first() else {
@@ -409,16 +459,17 @@ impl DocumentLayout {
                 text_start,
                 text_len,
                 shaped,
+                justified,
                 ..
             } => {
                 let local = pos.offset.saturating_sub(*text_start).min(*text_len);
-                let draw_x = aligned_x(text_origin.x, *text_width, shaped.width, *align);
-                let dx = shaped.x_for_index(local);
-                (
-                    chosen_idx,
-                    point(draw_x + dx, text_origin.y),
-                    row.line_height,
-                )
+                let caret_x = if let Some(j) = justified {
+                    text_origin.x + j.x_for_local(shaped, local)
+                } else {
+                    let draw_x = aligned_x(text_origin.x, *text_width, shaped.width, *align);
+                    draw_x + shaped.x_for_index(local)
+                };
+                (chosen_idx, point(caret_x, text_origin.y), row.line_height)
             }
             VisualRowKind::TableRow { cols, .. } => {
                 if let Some(cell) = cols
@@ -537,6 +588,8 @@ pub struct DocumentCanvas {
     pub document: Document,
     pub fonts: FontCatalog,
     pub zoom_percent: u16,
+    pub right_inset: Pixels,
+    pub hidden_flight_block: Option<usize>,
     pub edit_target: EditTarget,
     pub band_caret: usize,
     pub hovered_band: Option<(usize, BandSlot)>,
@@ -576,6 +629,7 @@ impl Element for DocumentCanvas {
         let doc = self.document.clone();
         let fonts = self.fonts.clone();
         let scale = (f32::from(self.zoom_percent) / 100.0).clamp(0.5, 2.5);
+        let right_inset = self.right_inset;
 
         let mut layout_style = Style::default();
         layout_style.size.width = parallax::gpui::relative(1.).into();
@@ -596,13 +650,14 @@ impl Element for DocumentCanvas {
                     &doc,
                     &fonts,
                     scale,
+                    right_inset,
                     Bounds::new(point(px(0.), px(0.)), size(width, px(900.))),
                     window,
                 );
                 let total_h = layout
                     .pages
                     .last()
-                    .map(|p| p.sheet_bounds.origin.y + p.sheet_bounds.size.height + px(36.))
+                    .map(|p| p.sheet_bounds.origin.y + p.sheet_bounds.size.height + px(64.))
                     .unwrap_or(px(900.));
                 Size {
                     width,
@@ -623,7 +678,14 @@ impl Element for DocumentCanvas {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let scale = (f32::from(self.zoom_percent) / 100.0).clamp(0.5, 2.5);
-        let layout = build_document_layout(&self.document, &self.fonts, scale, bounds, window);
+        let layout = build_document_layout(
+            &self.document,
+            &self.fonts,
+            scale,
+            self.right_inset,
+            bounds,
+            window,
+        );
         let total_pages = layout.page_count();
         let band_lines = shape_all_band_lines(
             &self.document.header_footer,
@@ -661,38 +723,30 @@ impl Element for DocumentCanvas {
         let scale = prepaint.layout.scale;
         let band_lh = px((15.0 * scale).max(12.0));
         let paper_bg: Hsla = rgb(ChromeColors::PAPER_BG).into();
-        let paper_border: Hsla = rgb(ChromeColors::PAPER_BORDER).into();
-        let purple: Hsla = rgb(ChromeColors::PURPLE_ACTIVE).into();
+        let purple: Hsla = rgb(ChromeColors::PURPLE).into();
+        let shadows = paper_sheet_shadows();
 
-        // 1. Paint crisp physical paper sheets + 3-column headers & footers on EVERY page
+        // 1. Paint archival warm paper sheets with dual-layer contact + studio shadows
         for (page, (hdr_shaped, ftr_shaped)) in
             prepaint.layout.pages.iter().zip(&prepaint.band_lines)
         {
             window.paint_drop_shadows(
                 page.sheet_bounds,
-                Corners::all(px(2.)),
-                Default::default(),
-                &[BoxShadow {
-                    color: Hsla {
-                        h: 0.0,
-                        s: 0.0,
-                        l: 0.0,
-                        a: 0.42,
-                    },
-                    offset: point(px(0.), px(6.)),
-                    blur_radius: px(20.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }],
+                Corners::all(px(3.)),
+                CornerShape::Continuous,
+                &shadows,
             );
-            window.paint_quad(quad(
-                page.sheet_bounds,
-                Corners::all(px(2.)),
-                paper_bg,
-                Edges::all(px(1.)),
-                paper_border,
-                BorderStyle::Solid,
-            ));
+            window.paint_quad(
+                quad(
+                    page.sheet_bounds,
+                    Corners::all(px(3.)),
+                    paper_bg,
+                    Edges::all(px(0.)),
+                    transparent_black(),
+                    BorderStyle::Solid,
+                )
+                .corner_shape(CornerShape::Continuous),
+            );
 
             paint_band_cells(
                 &page.header_cells,
@@ -732,29 +786,35 @@ impl Element for DocumentCanvas {
             );
         }
 
-        // 2. Paint optional block decorations (code block surface, quote bar, callout tint)
+        // 2. Paint clean tagless block decorations (continuous corners, zero badge clutter)
         for deco in &prepaint.layout.decorations {
             if let Some(bg_hex) = deco.background_rgb {
-                window.paint_quad(quad(
-                    deco.bounds,
-                    Corners::all(px(4.)),
-                    rgb(bg_hex),
-                    Edges::all(px(0.)),
-                    transparent_black(),
-                    BorderStyle::Solid,
-                ));
+                window.paint_quad(
+                    quad(
+                        deco.bounds,
+                        Corners::all(px(6.)),
+                        rgb(bg_hex),
+                        Edges::all(px(0.)),
+                        transparent_black(),
+                        BorderStyle::Solid,
+                    )
+                    .corner_shape(CornerShape::Continuous),
+                );
             }
             if let Some((b_hex, b_pt)) = deco.border
                 && b_pt > 0.0
             {
-                window.paint_quad(quad(
-                    deco.bounds,
-                    Corners::all(px(4.)),
-                    transparent_black(),
-                    Edges::all(px(b_pt * scale)),
-                    rgb(b_hex),
-                    BorderStyle::Solid,
-                ));
+                window.paint_quad(
+                    quad(
+                        deco.bounds,
+                        Corners::all(px(6.)),
+                        transparent_black(),
+                        Edges::all(px(b_pt * scale)),
+                        rgb(b_hex),
+                        BorderStyle::Solid,
+                    )
+                    .corner_shape(CornerShape::Continuous),
+                );
             }
             if let Some((a_hex, a_pt)) = deco.left_accent
                 && a_pt > 0.0
@@ -763,21 +823,21 @@ impl Element for DocumentCanvas {
                     deco.bounds.origin,
                     size(px(a_pt * scale), deco.bounds.size.height),
                 );
-                window.paint_quad(fill(bar, rgb(a_hex)));
-            }
-            if let Some((badge_origin, badge_line)) = &deco.code_badge {
-                let _ = badge_line.paint(
-                    *badge_origin,
-                    px(14.0 * scale),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
+                window.paint_quad(
+                    quad(
+                        bar,
+                        Corners::all(px(1.5)),
+                        rgb(a_hex),
+                        Edges::all(px(0.)),
+                        transparent_black(),
+                        BorderStyle::Solid,
+                    )
+                    .corner_shape(CornerShape::Continuous),
                 );
             }
         }
 
-        // 3. Paint continuous selection highlights, text runs, list markers, tables, images, dividers
+        // 3. Paint continuous selection highlights, justified/aligned text runs, tables, images, dividers
         let has_selection = self.edit_target == EditTarget::Body && self.sel_start < self.sel_end;
         for row in &prepaint.layout.rows {
             if has_selection {
@@ -796,6 +856,7 @@ impl Element for DocumentCanvas {
                     text_width,
                     align,
                     shaped,
+                    justified,
                     marker,
                     code_gutter_num,
                     ..
@@ -820,24 +881,46 @@ impl Element for DocumentCanvas {
                             cx,
                         );
                     }
-                    let gpui_align = map_align(*align);
-                    let align_w = Some(*text_width);
-                    let _ = shaped.paint_background(
-                        *text_origin,
-                        row.line_height,
-                        gpui_align,
-                        align_w,
-                        window,
-                        cx,
-                    );
-                    let _ = shaped.paint(
-                        *text_origin,
-                        row.line_height,
-                        gpui_align,
-                        align_w,
-                        window,
-                        cx,
-                    );
+                    if let Some(j) = justified {
+                        for word in &j.words {
+                            let pt = point(text_origin.x + word.x_offset, text_origin.y);
+                            let _ = word.shaped.paint_background(
+                                pt,
+                                row.line_height,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                            let _ = word.shaped.paint(
+                                pt,
+                                row.line_height,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    } else {
+                        let gpui_align = map_align(*align);
+                        let align_w = Some(*text_width);
+                        let _ = shaped.paint_background(
+                            *text_origin,
+                            row.line_height,
+                            gpui_align,
+                            align_w,
+                            window,
+                            cx,
+                        );
+                        let _ = shaped.paint(
+                            *text_origin,
+                            row.line_height,
+                            gpui_align,
+                            align_w,
+                            window,
+                            cx,
+                        );
+                    }
                 }
                 VisualRowKind::TableRow { cols, is_header } => {
                     let grid_color: Hsla = rgb(ChromeColors::TABLE_GRID).into();
@@ -868,8 +951,9 @@ impl Element for DocumentCanvas {
                         } else {
                             TextAlign::Left
                         };
-                        let align_w = (*is_header)
-                            .then_some((cell.cell_bounds.size.width - px(12. * scale)).max(px(10.)));
+                        let align_w = (*is_header).then_some(
+                            (cell.cell_bounds.size.width - px(12. * scale)).max(px(10.)),
+                        );
                         let _ = cell.shaped.paint(
                             cell.text_origin,
                             cell.line_height,
@@ -885,7 +969,11 @@ impl Element for DocumentCanvas {
                     visual,
                     caption,
                 } => {
-                    paint_vector_figure(*image_bounds, *visual, scale, window);
+                    // Law #20: while a staged figure is mid-arc flight onto this block, hide the landing
+                    // placeholder so the single shared-ID figure shuttle lands without double-painting.
+                    if self.hidden_flight_block != Some(row.block_idx) {
+                        paint_vector_figure(*image_bounds, *visual, scale, window);
+                    }
                     if let Some((c_pt, c_line)) = caption {
                         let _ = c_line.paint(
                             *c_pt,
@@ -1082,14 +1170,16 @@ fn build_document_layout(
     doc: &Document,
     fonts: &FontCatalog,
     scale: f32,
+    right_inset: Pixels,
     bounds: Bounds<Pixels>,
     window: &mut Window,
 ) -> DocumentLayout {
-    let top_pad = px(28.0);
-    let page_gap = px(26.0);
+    let top_pad = px(Grid::CANVAS_TOP_PAD);
+    let page_gap = px(Grid::PAGE_GAP);
     let page_w = px(doc.page_setup.width_pt * scale);
     let page_h = px(doc.page_setup.height_pt * scale);
-    let page_x = bounds.origin.x + ((bounds.size.width - page_w).max(px(0.))) * 0.5;
+    let visible_stage_w = (bounds.size.width - right_inset).max(page_w + px(32.));
+    let page_x = bounds.origin.x + ((visible_stage_w - page_w).max(px(16.))) * 0.5;
 
     let m_top = px(doc.page_setup.margins.top_pt * scale);
     let m_bot = px(doc.page_setup.margins.bottom_pt * scale);
@@ -1413,10 +1503,6 @@ fn layout_paragraph_or_code(
 ) {
     let is_code = matches!(block.kind, BlockKind::Code(_));
     let show_line_nums = matches!(&block.kind, BlockKind::Code(c) if c.show_line_numbers);
-    let code_lang = match &block.kind {
-        BlockKind::Code(c) => Some(c.language.as_str()),
-        _ => None,
-    };
 
     let pad = px(style.decoration.padding_pt * scale);
     let accent_inset = if style.decoration.left_accent_rgb.is_some() {
@@ -1495,8 +1581,7 @@ fn layout_paragraph_or_code(
                       pages: &[PageVisual],
                       p_idx: usize,
                       top: Option<Pixels>,
-                      bot: Pixels,
-                      first_slice: bool| {
+                      bot: Pixels| {
         if !has_deco {
             return;
         }
@@ -1508,39 +1593,6 @@ fn layout_paragraph_or_code(
             point(body.origin.x, top_y - pad),
             size(body.size.width, (bot - top_y) + pad * 2.0),
         );
-        let code_badge = if first_slice
-            && let Some(lang) = code_lang
-            && !lang.is_empty()
-        {
-            let b_runs = vec![TextRun {
-                len: lang.len(),
-                font: Font {
-                    family: fonts.mono.clone(),
-                    weight: GpuiFontWeight::MEDIUM,
-                    style: FontStyle::Normal,
-                    ..Default::default()
-                },
-                color: rgb(0x64748b).into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }];
-            let shaped = Arc::new(window.text_system().shape_line(
-                SharedString::from(lang.to_string()),
-                px(9.5 * scale),
-                &b_runs,
-                None,
-            ));
-            Some((
-                point(
-                    deco_bounds.origin.x + deco_bounds.size.width - shaped.width - px(8.0 * scale),
-                    deco_bounds.origin.y + px(4.0 * scale),
-                ),
-                shaped,
-            ))
-        } else {
-            None
-        };
         decorations.push(BlockSliceDecoration {
             bounds: deco_bounds,
             background_rgb: style.decoration.background_rgb,
@@ -1552,11 +1604,9 @@ fn layout_paragraph_or_code(
                 .decoration
                 .border_rgb
                 .map(|c| (c, style.decoration.border_pt)),
-            code_badge,
         });
     };
 
-    let mut is_first_deco_slice = true;
     if has_deco {
         *cursor_y += pad;
     }
@@ -1668,15 +1718,7 @@ fn layout_paragraph_or_code(
                 pages[*cur_page].body_bounds.origin.y + pages[*cur_page].body_bounds.size.height;
             if *cursor_y + line_height > page_bot && *cursor_y > pages[*cur_page].body_bounds.origin.y
             {
-                flush_deco(
-                    decorations,
-                    pages,
-                    slice_page,
-                    slice_top,
-                    slice_bot,
-                    is_first_deco_slice,
-                );
-                is_first_deco_slice = false;
+                flush_deco(decorations, pages, slice_page, slice_top, slice_bot);
                 advance_page(pages, cur_page, cursor_y);
                 if has_deco {
                     *cursor_y += pad;
@@ -1698,6 +1740,14 @@ fn layout_paragraph_or_code(
             };
             let text_origin = point(base_x + prefix_shift, *cursor_y);
             let text_width = (base_text_w - prefix_shift).max(px(40.));
+
+            // Compute exact inter-word justification on soft-wrapped lines when `CoreAlign::Justify` is active.
+            let justified = if !is_code && align == CoreAlign::Justify && is_soft_wrapped {
+                let slice_str = raw_line.get(prev_split..split_end).unwrap_or("");
+                build_justified_row(&sub_shaped, slice_str, text_width)
+            } else {
+                None
+            };
 
             let marker = if raw_line_idx == 0 && sub_idx == 0 {
                 shaped_prefix.as_ref().map(|sp| {
@@ -1762,6 +1812,7 @@ fn layout_paragraph_or_code(
                     text_len: sub_len,
                     has_trailing_wrap_space,
                     shaped: sub_shaped,
+                    justified,
                     marker,
                     code_gutter_num,
                 },
@@ -1775,17 +1826,65 @@ fn layout_paragraph_or_code(
         text_cursor += line_len + 1;
     }
 
-    flush_deco(
-        decorations,
-        pages,
-        slice_page,
-        slice_top,
-        slice_bot,
-        is_first_deco_slice,
-    );
+    flush_deco(decorations, pages, slice_page, slice_top, slice_bot);
     if has_deco {
         *cursor_y += pad;
     }
+}
+
+/// Splits a soft-wrapped `ShapedLine` at interior ASCII word spaces and distributes slack `(text_width - natural_width)`
+/// across every inter-word gap so the rightmost word lands flush on `text_width` with zero glyph distortion.
+fn build_justified_row(
+    sub_shaped: &ShapedLine,
+    slice_str: &str,
+    text_width: Pixels,
+) -> Option<JustifiedRow> {
+    let trimmed = slice_str.trim_end_matches(' ');
+    let trimmed_len = trimmed.len();
+    if trimmed_len == 0 {
+        return None;
+    }
+    let space_offsets: Vec<usize> = trimmed
+        .bytes()
+        .enumerate()
+        .filter_map(|(i, b)| (i > 0 && b == b' ').then_some(i))
+        .collect();
+    if space_offsets.is_empty() {
+        return None;
+    }
+    let natural_w = sub_shaped.x_for_index(trimmed_len);
+    let slack = text_width - natural_w;
+    if slack <= px(0.5) || slack > text_width * 0.42 {
+        return None;
+    }
+    let extra_per_space = slack / (space_offsets.len() as f32);
+    let mut cur = sub_shaped.cursor();
+    let mut words = Vec::with_capacity(space_offsets.len() + 1);
+    let mut seg_start = 0usize;
+    for (k, &sp_idx) in space_offsets.iter().enumerate() {
+        let split_at = sp_idx + 1;
+        let piece = Arc::new(cur.take_until(split_at));
+        let x_offset = sub_shaped.x_for_index(seg_start) + extra_per_space * (k as f32);
+        words.push(JustifiedWord {
+            x_offset,
+            shaped: piece,
+        });
+        seg_start = split_at;
+    }
+    if seg_start < trimmed_len {
+        let piece = Arc::new(cur.take_until(trimmed_len));
+        let x_offset =
+            sub_shaped.x_for_index(seg_start) + extra_per_space * (space_offsets.len() as f32);
+        words.push(JustifiedWord {
+            x_offset,
+            shaped: piece,
+        });
+    }
+    Some(JustifiedRow {
+        extra_per_space,
+        space_offsets,
+        words,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1917,6 +2016,7 @@ fn paint_row_selection(
             text_start,
             text_len,
             shaped,
+            justified,
             ..
         } => {
             let row_s = *text_start;
@@ -1939,9 +2039,18 @@ fn paint_row_selection(
             }
             let local_s = s_off.saturating_sub(row_s).min(*text_len);
             let local_e = e_off.saturating_sub(row_s).min(*text_len);
-            let draw_x = aligned_x(text_origin.x, *text_width, shaped.width, *align);
-            let x1 = draw_x + shaped.x_for_index(local_s);
-            let x2 = draw_x + shaped.x_for_index(local_e);
+            let (x1, x2) = if let Some(j) = justified {
+                (
+                    text_origin.x + j.x_for_local(shaped, local_s),
+                    text_origin.x + j.x_for_local(shaped, local_e),
+                )
+            } else {
+                let draw_x = aligned_x(text_origin.x, *text_width, shaped.width, *align);
+                (
+                    draw_x + shaped.x_for_index(local_s),
+                    draw_x + shaped.x_for_index(local_e),
+                )
+            };
             let extra = if e_off > row_e && !row.is_soft_wrapped {
                 px(6.)
             } else {
@@ -2015,7 +2124,7 @@ fn paint_row_selection(
 
 /// Paints crisp in-house vector diagrams (`CircuitSchematic`, `ArchitectureDiagram`, `WaveformPlot`)
 /// for `BlockKind::Image` so placed figures look publication-grade on the page.
-fn paint_vector_figure(
+pub(crate) fn paint_vector_figure(
     bounds: Bounds<Pixels>,
     visual: ImageVisualKind,
     scale: f32,

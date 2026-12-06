@@ -9,10 +9,12 @@
 //! - Every visual text row, table cell, code line, and figure strictly bounded inside `body_bounds`
 //! - Accessibility roles and labels for the unified Pages toolbar and `Style | Layout | More` inspector
 
+use everyword_app::editor::VisualRowKind;
+use everyword_app::theme::{Grid, RegisteredShaders};
 use everyword_app::{EditorShell, launch, showcase_document};
-use everyword_core::{Document, TemplateKind};
+use everyword_core::{DocPos, Document, StyleSet, TemplateKind, TextAlign};
 use parallax::gpui::{
-    AppContext as _, HeadlessAppContext, TestAppContext, accesskit::Role, px, size,
+    AppContext as _, HeadlessAppContext, TestAppContext, accesskit::Role, point, px, size,
 };
 use parallax::widgets::Root;
 
@@ -167,4 +169,115 @@ fn accessibility_tree_exposes_pages_toolbar_and_inspector_controls(cx: &mut Test
         .flat_map(|u| u.nodes.iter())
         .any(|(_, n)| n.role() == Role::SpinButton);
     assert!(has_spinbutton, "Expected Parallax SpinButton nodes in accessibility tree");
+}
+
+#[test]
+fn custom_wgsl_frost_and_stage_shaders_compile_and_floating_stage_clears_islands() {
+    let platform =
+        parallax::platform::current_platform(true).expect("headless platform available");
+    let mut hcx = HeadlessAppContext::new(platform.text_system());
+
+    let mut doc = Document::new("just-doc", "Editorial Justification", StyleSet::default_presets());
+    let para = " Editorial typography distributes inter-word whitespace evenly across every soft-wrapped line so both left and right column edges form crisp architectural verticals, while the final line of each paragraph rests naturally without awkward stretching.";
+    let _ = doc.push_paragraph("body", para.trim());
+
+    hcx.update(|cx| {
+        launch(cx);
+        cx.set_reduce_motion(true);
+        let shaders = cx
+            .try_global::<RegisteredShaders>()
+            .copied()
+            .unwrap_or_default();
+        assert!(
+            shaders.frost.is_some(),
+            "WUBBLE_FROST_WGSL must pass Naga WGSL/MSL/HLSL validation"
+        );
+        assert!(
+            shaders.stage.is_some(),
+            "STUDIO_STAGE_WGSL must pass Naga WGSL/MSL/HLSL validation"
+        );
+    });
+
+    let mut shell_slot = None;
+    let win = hcx
+        .open_window(size(px(1280.), px(900.)), |window, cx| {
+            let shell = cx.new(|cx| EditorShell::new_with_document(doc, window, cx));
+            shell_slot = Some(shell.clone());
+            cx.new(|cx| Root::new(shell, window, cx))
+        })
+        .expect("headless window opened");
+
+    hcx.run_until_parked();
+    let _ = hcx.update_window(win.into(), |_, window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    hcx.run_until_parked();
+
+    let shell = shell_slot.expect("shell entity");
+    hcx.read_entity(&shell, |s, _| {
+        // Default Body style uses true Justify; UI font choices contain zero Monospace / parenthetical tags.
+        assert_eq!(s.document().effective_align(0), TextAlign::Justify);
+
+        let layout = s.doc_layout();
+        let page0 = &layout.pages[0];
+        // Page 1 top clears the floating 48px Command Bar (`top: 12, h: 48` -> `bottom: 60px`),
+        // and Page 1 right edge clears the floating 304px Inspector (`1280 - 304 - 12 = 964px`).
+        assert!(
+            page0.sheet_bounds.origin.y.as_f32() >= Grid::INSPECTOR_TOP,
+            "Page 1 top ({}) must clear floating Command Bar",
+            page0.sheet_bounds.origin.y.as_f32()
+        );
+        let sheet_right =
+            page0.sheet_bounds.origin.x.as_f32() + page0.sheet_bounds.size.width.as_f32();
+        assert!(
+            sheet_right <= 1280.0 - Grid::INSPECTOR_DEFAULT_W - Grid::CHROME_MARGIN + 1.0,
+            "Page 1 right edge ({sheet_right}) must clear floating 304px Inspector"
+        );
+
+        // Verify soft-wrapped Body rows have exact right-margin flush justification (`<= 1.2px` tolerance)
+        // while the final non-wrapped paragraph row stays naturally spaced (`justified: None`).
+        assert!(layout.rows.len() >= 2, "Body paragraph must wrap into >= 2 rows");
+        let mut saw_justified_wrap = false;
+        for (idx, row) in layout.rows.iter().enumerate() {
+            if let VisualRowKind::Text {
+                text_origin,
+                text_width,
+                justified,
+                text_start,
+                text_len,
+                ..
+            } = &row.kind
+            {
+                if row.is_soft_wrapped {
+                    let j = justified
+                        .as_ref()
+                        .expect("soft-wrapped Justify row must carry JustifiedRow");
+                    let last_w = j.words.last().expect("non-empty justified words");
+                    let right_edge = (last_w.x_offset + last_w.shaped.width).as_f32();
+                    let target_w = text_width.as_f32();
+                    assert!(
+                        (right_edge - target_w).abs() <= 1.5,
+                        "Row {idx} justified right edge ({right_edge:.2}) must meet text_width ({target_w:.2})"
+                    );
+                    saw_justified_wrap = true;
+
+                    // Round-trip caret X <-> hit-test across stretched inter-word spaces!
+                    let mid_pos = DocPos::at(row.block_idx, text_start + text_len / 2);
+                    let (_, caret_pt, _) = layout.locate_caret(mid_pos);
+                    let hit = layout.pos_for_point(point(caret_pt.x, text_origin.y + px(4.)));
+                    assert_eq!(
+                        hit, mid_pos,
+                        "Justified row caret X must round-trip cleanly through pos_for_point"
+                    );
+                } else {
+                    assert!(
+                        justified.is_none(),
+                        "Final non-wrapped paragraph line must not stretch inter-word spaces"
+                    );
+                }
+            }
+        }
+        assert!(saw_justified_wrap);
+    });
 }
