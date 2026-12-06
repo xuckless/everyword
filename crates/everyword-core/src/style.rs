@@ -1,8 +1,8 @@
 //! Declarative, strictly-typed style definitions and style sets.
 //!
 //! Preset and user-created styles share the exact same data shape: typography, spacing,
-//! block decorations, auto-numbering, and next-block flow rules (e.g., Enter after `Question`
-//! transitions to `Answer`).
+//! list/numbering rules, block decorations, and next-block flow rules (e.g., Enter after
+//! `Question` transitions to `Answer`).
 
 use std::collections::BTreeMap;
 
@@ -24,16 +24,18 @@ impl StyleId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FontWeight {
+    #[default]
     Regular,
     Medium,
     SemiBold,
     Bold,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextAlign {
+    #[default]
     Left,
     Center,
     Right,
@@ -46,6 +48,61 @@ pub enum NumberingFormat {
     UpperAlpha,
     LowerAlpha,
     UpperRoman,
+}
+
+/// Paragraph list / bullet presentation mode (shown in Inspector → Bullets & Lists).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ListKind {
+    #[default]
+    None,
+    Bullet,
+    Dash,
+    Decimal,
+    LowerAlpha,
+    /// Uses the style's [`AutoNumbering`] rule (`Q1.`, `Step 1:`, etc.).
+    CustomStyle,
+}
+
+impl ListKind {
+    pub const ALL: [(Self, &'static str); 6] = [
+        (Self::None, "None"),
+        (Self::Bullet, "Bullet"),
+        (Self::Dash, "Dashed"),
+        (Self::Decimal, "Numbered (1, 2, 3)"),
+        (Self::LowerAlpha, "Lettered (a, b, c)"),
+        (Self::CustomStyle, "Style Auto-Number"),
+    ];
+
+    pub fn format_marker(self, index: u32) -> Option<String> {
+        match self {
+            Self::None | Self::CustomStyle => None,
+            Self::Bullet => Some("•  ".to_string()),
+            Self::Dash => Some("–  ".to_string()),
+            Self::Decimal => Some(format!("{index}.  ")),
+            Self::LowerAlpha => Some(format!("{})  ", alpha_token(index, b'a'))),
+        }
+    }
+}
+
+/// Built-in inline character styles matching Apple Pages' Character Styles dropdown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CharacterStyle {
+    #[default]
+    None,
+    Emphasis,
+    Strong,
+    Code,
+    Accent,
+}
+
+impl CharacterStyle {
+    pub const ALL: [(Self, &'static str); 5] = [
+        (Self::None, "None"),
+        (Self::Emphasis, "Emphasis"),
+        (Self::Strong, "Strong"),
+        (Self::Code, "Code"),
+        (Self::Accent, "Accent"),
+    ];
 }
 
 /// Declarative auto-numbering rule attached to a style (e.g., `Q1.`, `Step 1:`).
@@ -74,7 +131,7 @@ impl AutoNumbering {
     }
 }
 
-fn alpha_token(index: u32, base: u8) -> String {
+pub(crate) fn alpha_token(index: u32, base: u8) -> String {
     if index == 0 {
         return "0".to_string();
     }
@@ -109,8 +166,8 @@ fn roman_token(mut value: u32) -> String {
     out
 }
 
-/// Optional visual container styling for a block (callout boxes, accent bars, borders).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Optional visual container styling for a block (callout tints, accent bars, borders).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BlockDecoration {
     /// Optional 0xRRGGBB background fill.
     pub background_rgb: Option<u32>,
@@ -123,19 +180,6 @@ pub struct BlockDecoration {
     pub padding_pt: f32,
 }
 
-impl Default for BlockDecoration {
-    fn default() -> Self {
-        Self {
-            background_rgb: None,
-            left_accent_rgb: None,
-            left_accent_pt: 0.0,
-            border_rgb: None,
-            border_pt: 0.0,
-            padding_pt: 0.0,
-        }
-    }
-}
-
 /// Complete declarative specification of a paragraph or block style.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StyleDef {
@@ -145,11 +189,19 @@ pub struct StyleDef {
     pub font_family: String,
     pub font_size_pt: f32,
     pub font_weight: FontWeight,
+    #[serde(default)]
+    pub italic: bool,
     pub line_height: f32,
     pub space_before_pt: f32,
     pub space_after_pt: f32,
     pub text_rgb: u32,
     pub align: TextAlign,
+    #[serde(default)]
+    pub indent_pt: f32,
+    #[serde(default)]
+    pub list_kind: ListKind,
+    #[serde(default)]
+    pub drop_cap: bool,
     /// Style automatically applied to the next block created when pressing Enter.
     /// `None` keeps the same style.
     pub next_style: Option<StyleId>,
@@ -171,9 +223,11 @@ struct PresetRow {
     font_family: &'static str,
     font_size_pt: f32,
     font_weight: FontWeight,
+    italic: bool,
     line_height: f32,
     space_before_pt: f32,
     space_after_pt: f32,
+    indent_pt: f32,
     text_rgb: u32,
     next_style: Option<&'static str>,
 }
@@ -183,73 +237,85 @@ const DEFAULT_PRESETS: &[PresetRow] = &[
     PresetRow {
         id: "title",
         name: "Title",
-        font_family: "System",
-        font_size_pt: 28.0,
+        font_family: "Serif",
+        font_size_pt: 26.0,
         font_weight: FontWeight::Bold,
+        italic: false,
         line_height: 1.2,
         space_before_pt: 0.0,
         space_after_pt: 12.0,
+        indent_pt: 0.0,
         text_rgb: 0x111827,
         next_style: Some("body"),
     },
     PresetRow {
         id: "heading-1",
         name: "Heading 1",
-        font_family: "System",
-        font_size_pt: 22.0,
+        font_family: "Serif",
+        font_size_pt: 20.0,
         font_weight: FontWeight::Bold,
+        italic: false,
         line_height: 1.25,
-        space_before_pt: 18.0,
-        space_after_pt: 8.0,
+        space_before_pt: 16.0,
+        space_after_pt: 6.0,
+        indent_pt: 0.0,
         text_rgb: 0x111827,
         next_style: Some("body"),
     },
     PresetRow {
         id: "heading-2",
         name: "Heading 2",
-        font_family: "System",
-        font_size_pt: 17.0,
-        font_weight: FontWeight::SemiBold,
+        font_family: "Serif",
+        font_size_pt: 15.5,
+        font_weight: FontWeight::Bold,
+        italic: false,
         line_height: 1.3,
-        space_before_pt: 14.0,
-        space_after_pt: 6.0,
-        text_rgb: 0x1f2937,
+        space_before_pt: 12.0,
+        space_after_pt: 4.0,
+        indent_pt: 0.0,
+        text_rgb: 0x111827,
         next_style: Some("body"),
     },
     PresetRow {
         id: "heading-3",
         name: "Heading 3",
-        font_family: "System",
-        font_size_pt: 14.0,
+        font_family: "Serif",
+        font_size_pt: 13.5,
         font_weight: FontWeight::SemiBold,
+        italic: false,
         line_height: 1.35,
-        space_before_pt: 10.0,
-        space_after_pt: 4.0,
-        text_rgb: 0x374151,
+        space_before_pt: 8.0,
+        space_after_pt: 3.0,
+        indent_pt: 0.0,
+        text_rgb: 0x1f2937,
         next_style: Some("body"),
     },
     PresetRow {
         id: "body",
         name: "Body",
-        font_family: "System",
-        font_size_pt: 11.5,
+        font_family: "Serif",
+        font_size_pt: 12.5,
         font_weight: FontWeight::Regular,
+        italic: false,
         line_height: 1.5,
         space_before_pt: 0.0,
         space_after_pt: 8.0,
-        text_rgb: 0x1f2937,
+        indent_pt: 0.0,
+        text_rgb: 0x111827,
         next_style: None,
     },
     PresetRow {
         id: "quote",
         name: "Quote",
-        font_family: "System",
-        font_size_pt: 11.5,
+        font_family: "Serif",
+        font_size_pt: 12.0,
         font_weight: FontWeight::Regular,
+        italic: true,
         line_height: 1.5,
-        space_before_pt: 6.0,
-        space_after_pt: 10.0,
-        text_rgb: 0x4b5563,
+        space_before_pt: 4.0,
+        space_after_pt: 8.0,
+        indent_pt: 18.0,
+        text_rgb: 0x374151,
         next_style: Some("body"),
     },
     PresetRow {
@@ -258,9 +324,11 @@ const DEFAULT_PRESETS: &[PresetRow] = &[
         font_family: "Monospace",
         font_size_pt: 10.5,
         font_weight: FontWeight::Regular,
+        italic: false,
         line_height: 1.45,
         space_before_pt: 6.0,
         space_after_pt: 10.0,
+        indent_pt: 0.0,
         text_rgb: 0x111827,
         next_style: Some("body"),
     },
@@ -273,14 +341,14 @@ impl StyleSet {
         for row in DEFAULT_PRESETS {
             let mut decoration = BlockDecoration::default();
             if row.id == "quote" {
-                decoration.left_accent_rgb = Some(0x9ca3af);
-                decoration.left_accent_pt = 3.0;
-                decoration.padding_pt = 8.0;
+                decoration.left_accent_rgb = Some(0xc4b5fd);
+                decoration.left_accent_pt = 2.5;
+                decoration.padding_pt = 4.0;
             } else if row.id == "code" {
-                decoration.background_rgb = Some(0xf3f4f6);
-                decoration.border_rgb = Some(0xe5e7eb);
+                decoration.background_rgb = Some(0xf8fafc);
+                decoration.border_rgb = Some(0xe2e8f0);
                 decoration.border_pt = 1.0;
-                decoration.padding_pt = 10.0;
+                decoration.padding_pt = 8.0;
             }
 
             let id = StyleId::new(row.id);
@@ -293,11 +361,15 @@ impl StyleSet {
                     font_family: row.font_family.to_string(),
                     font_size_pt: row.font_size_pt,
                     font_weight: row.font_weight,
+                    italic: row.italic,
                     line_height: row.line_height,
                     space_before_pt: row.space_before_pt,
                     space_after_pt: row.space_after_pt,
                     text_rgb: row.text_rgb,
                     align: TextAlign::Left,
+                    indent_pt: row.indent_pt,
+                    list_kind: ListKind::None,
+                    drop_cap: false,
                     next_style: row.next_style.map(StyleId::new),
                     numbering: None,
                     decoration,
@@ -311,8 +383,8 @@ impl StyleSet {
         }
     }
 
-    /// Example custom Style Set for Q&A assignments: Enter after `Question` flows into `Answer`,
-    /// and `Question` auto-numbers as `Q1.`, `Q2.`, etc.
+    /// Custom Style Set for Q&A assignments: Enter after `Question` flows into `Answer`,
+    /// and `Question` auto-numbers seamlessly as `Q1.`, `Q2.` without boxy PowerPoint frames.
     pub fn assignment_qa_preset() -> Self {
         let mut set = Self::default_presets();
         set.name = "Assignment Q&A".to_string();
@@ -321,14 +393,18 @@ impl StyleSet {
             id: StyleId::new("question"),
             name: "Question".to_string(),
             built_in: false,
-            font_family: "System".to_string(),
-            font_size_pt: 12.0,
+            font_family: "Serif".to_string(),
+            font_size_pt: 13.0,
             font_weight: FontWeight::Bold,
+            italic: false,
             line_height: 1.4,
-            space_before_pt: 14.0,
+            space_before_pt: 12.0,
             space_after_pt: 4.0,
-            text_rgb: 0x1d4ed8,
+            text_rgb: 0x111827,
             align: TextAlign::Left,
+            indent_pt: 0.0,
+            list_kind: ListKind::CustomStyle,
+            drop_cap: false,
             next_style: Some(StyleId::new("answer")),
             numbering: Some(AutoNumbering {
                 counter: "question".to_string(),
@@ -337,28 +413,25 @@ impl StyleSet {
                 format: NumberingFormat::Decimal,
                 reset_on: Some(StyleId::new("heading-1")),
             }),
-            decoration: BlockDecoration {
-                background_rgb: Some(0xeff6ff),
-                left_accent_rgb: Some(0x2563eb),
-                left_accent_pt: 3.0,
-                border_rgb: None,
-                border_pt: 0.0,
-                padding_pt: 8.0,
-            },
+            decoration: BlockDecoration::default(),
         });
 
         set.upsert(StyleDef {
             id: StyleId::new("answer"),
             name: "Answer".to_string(),
             built_in: false,
-            font_family: "System".to_string(),
-            font_size_pt: 11.5,
+            font_family: "Serif".to_string(),
+            font_size_pt: 12.5,
             font_weight: FontWeight::Regular,
-            line_height: 1.5,
+            italic: false,
+            line_height: 1.55,
             space_before_pt: 2.0,
-            space_after_pt: 12.0,
-            text_rgb: 0x1f2937,
+            space_after_pt: 10.0,
+            text_rgb: 0x111827,
             align: TextAlign::Left,
+            indent_pt: 0.0,
+            list_kind: ListKind::None,
+            drop_cap: false,
             next_style: Some(StyleId::new("question")),
             numbering: None,
             decoration: BlockDecoration::default(),
@@ -377,14 +450,18 @@ impl StyleSet {
             id: StyleId::new("step"),
             name: "Step".to_string(),
             built_in: false,
-            font_family: "System".to_string(),
+            font_family: "Sans".to_string(),
             font_size_pt: 12.0,
             font_weight: FontWeight::SemiBold,
+            italic: false,
             line_height: 1.45,
-            space_before_pt: 10.0,
+            space_before_pt: 8.0,
             space_after_pt: 4.0,
-            text_rgb: 0x0f766e,
+            text_rgb: 0x111827,
             align: TextAlign::Left,
+            indent_pt: 0.0,
+            list_kind: ListKind::CustomStyle,
+            drop_cap: false,
             next_style: Some(StyleId::new("body")),
             numbering: Some(AutoNumbering {
                 counter: "step".to_string(),
@@ -400,23 +477,27 @@ impl StyleSet {
             id: StyleId::new("callout"),
             name: "Callout".to_string(),
             built_in: false,
-            font_family: "System".to_string(),
+            font_family: "Sans".to_string(),
             font_size_pt: 11.5,
             font_weight: FontWeight::Medium,
+            italic: false,
             line_height: 1.5,
-            space_before_pt: 8.0,
-            space_after_pt: 10.0,
-            text_rgb: 0x92400e,
+            space_before_pt: 6.0,
+            space_after_pt: 8.0,
+            text_rgb: 0x4c1d95,
             align: TextAlign::Left,
+            indent_pt: 0.0,
+            list_kind: ListKind::None,
+            drop_cap: false,
             next_style: Some(StyleId::new("body")),
             numbering: None,
             decoration: BlockDecoration {
-                background_rgb: Some(0xfffbeb),
-                left_accent_rgb: Some(0xd97706),
+                background_rgb: Some(0xf5f3ff),
+                left_accent_rgb: Some(0x7c3aed),
                 left_accent_pt: 3.0,
-                border_rgb: Some(0xfde68a),
-                border_pt: 1.0,
-                padding_pt: 10.0,
+                border_rgb: None,
+                border_pt: 0.0,
+                padding_pt: 8.0,
             },
         });
 
@@ -432,14 +513,18 @@ impl StyleSet {
             id: StyleId::new("action-item"),
             name: "Action Item".to_string(),
             built_in: false,
-            font_family: "System".to_string(),
-            font_size_pt: 11.5,
+            font_family: "Sans".to_string(),
+            font_size_pt: 12.0,
             font_weight: FontWeight::Medium,
+            italic: false,
             line_height: 1.45,
-            space_before_pt: 6.0,
+            space_before_pt: 4.0,
             space_after_pt: 4.0,
-            text_rgb: 0x1e3a8a,
+            text_rgb: 0x111827,
             align: TextAlign::Left,
+            indent_pt: 0.0,
+            list_kind: ListKind::CustomStyle,
+            drop_cap: false,
             next_style: Some(StyleId::new("action-item")),
             numbering: Some(AutoNumbering {
                 counter: "action".to_string(),
@@ -448,14 +533,7 @@ impl StyleSet {
                 format: NumberingFormat::Decimal,
                 reset_on: Some(StyleId::new("heading-1")),
             }),
-            decoration: BlockDecoration {
-                background_rgb: Some(0xf0f9ff),
-                left_accent_rgb: Some(0x0284c7),
-                left_accent_pt: 3.0,
-                border_rgb: None,
-                border_pt: 0.0,
-                padding_pt: 8.0,
-            },
+            decoration: BlockDecoration::default(),
         });
 
         set
@@ -521,6 +599,31 @@ impl StyleSet {
         self.styles.values()
     }
 
+    /// Ordered display sequence placing canonical document hierarchy first, followed by custom styles.
+    pub fn ordered_styles(&self) -> Vec<&StyleDef> {
+        const ORDER: &[&str] = &[
+            "title",
+            "heading-1",
+            "heading-2",
+            "heading-3",
+            "body",
+            "quote",
+            "code",
+        ];
+        let mut out = Vec::with_capacity(self.styles.len());
+        for &key in ORDER {
+            if let Some(def) = self.styles.get(&StyleId::new(key)) {
+                out.push(def);
+            }
+        }
+        for def in self.styles.values() {
+            if !ORDER.contains(&def.id.as_str()) {
+                out.push(def);
+            }
+        }
+        out
+    }
+
     /// Resolves which style a newly-inserted block after `current` should use.
     pub fn next_style_for(&self, current: &StyleId) -> Result<StyleId, CoreError> {
         let def = self
@@ -584,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_numbering_formats_table() {
+    fn auto_numbering_and_list_markers_table() {
         let cases = [
             ("decimal question", "Q", ". ", NumberingFormat::Decimal, 1, "Q1. "),
             ("decimal tenth", "Q", ". ", NumberingFormat::Decimal, 10, "Q10. "),
@@ -602,6 +705,21 @@ mod tests {
                 reset_on: None,
             };
             assert_eq!(rule.format_label(index), expected, "case: {name}");
+        }
+
+        let list_cases = [
+            ("none marker", ListKind::None, 1, None),
+            ("bullet marker", ListKind::Bullet, 1, Some("•  ")),
+            ("dash marker", ListKind::Dash, 2, Some("–  ")),
+            ("decimal marker", ListKind::Decimal, 3, Some("3.  ")),
+            ("lettered marker", ListKind::LowerAlpha, 2, Some("b)  ")),
+        ];
+        for (name, kind, idx, expected) in list_cases {
+            assert_eq!(
+                kind.format_marker(idx).as_deref(),
+                expected,
+                "case: {name}"
+            );
         }
     }
 

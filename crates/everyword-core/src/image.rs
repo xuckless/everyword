@@ -1,12 +1,14 @@
-//! Explicit, predictable image placement math.
+//! Explicit, predictable image placement math and staging state machine.
 //!
 //! Images never silently wreck page layout ("two continents colliding"). Every placement checks
 //! the target dimensions against the remaining [`SpaceBudget`] and returns a typed [`FitOutcome`]
-//! so the UI can either place cleanly, loudly warn, or route the user to the Image Staging panel.
+//! so the UI can either place cleanly, loudly warn, or route the user through the explicit
+//! [`ImageStagingState`] workflow.
 
 use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
+use crate::style::TextAlign;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageDimensions {
@@ -28,13 +30,56 @@ impl ImageDimensions {
         })
     }
 
+    pub fn aspect_ratio(self) -> f32 {
+        self.width_px as f32 / (self.height_px.max(1) as f32)
+    }
+
     /// Aspect-ratio-preserving dimensions scaled to fit within `(max_width_pt, max_height_pt)`.
     pub fn scaled_to_fit(self, max_width_pt: f32, max_height_pt: f32) -> (f32, f32) {
         let w = self.width_px as f32;
         let h = self.height_px as f32;
         let scale = (max_width_pt / w).min(max_height_pt / h).clamp(0.0, 1.0);
-        (w * scale, h * scale)
+        ((w * scale).round(), (h * scale).round())
     }
+}
+
+/// Built-in high-resolution procedural vector graphics kinds for in-house figures & diagrams,
+/// alongside user-supplied file paths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImageVisualKind {
+    #[default]
+    CircuitSchematic,
+    ArchitectureDiagram,
+    WaveformPlot,
+}
+
+impl ImageVisualKind {
+    pub const ALL: [(Self, &'static str, ImageDimensions); 3] = [
+        (
+            Self::CircuitSchematic,
+            "Logic Schematic (800×460)",
+            ImageDimensions {
+                width_px: 800,
+                height_px: 460,
+            },
+        ),
+        (
+            Self::ArchitectureDiagram,
+            "System Diagram (520×240)",
+            ImageDimensions {
+                width_px: 520,
+                height_px: 240,
+            },
+        ),
+        (
+            Self::WaveformPlot,
+            "Timing Plot (420×160)",
+            ImageDimensions {
+                width_px: 420,
+                height_px: 160,
+            },
+        ),
+    ];
 }
 
 /// Available layout space at the target insertion point on the page.
@@ -48,8 +93,7 @@ pub struct SpaceBudget {
 pub enum FitOutcome {
     /// Image fits cleanly in the remaining space without displacing surrounding layout.
     Fits { width_pt: f32, height_pt: f32 },
-    /// Image exceeds the remaining space; UI must warn loudly or open the Image Staging panel
-    /// with the suggested aspect-ratio-preserving fit dimensions.
+    /// Image exceeds the remaining space; UI must warn loudly and offer aspect-ratio-preserving fit.
     NotEnoughSpace {
         overflow_width_pt: f32,
         overflow_height_pt: f32,
@@ -83,6 +127,225 @@ pub fn check_image_fit(
         overflow_height_pt: overflow_h,
         suggested_width_pt,
         suggested_height_pt,
+    }
+}
+
+/// Explicit state machine for staging & sizing an image before committing it to the document.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImageStagingState {
+    Closed,
+    Staging {
+        visual: ImageVisualKind,
+        caption: String,
+        intrinsic: ImageDimensions,
+        width_pt: f32,
+        height_pt: f32,
+        lock_aspect: bool,
+        align: TextAlign,
+        budget: SpaceBudget,
+        fit: FitOutcome,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImageStagingEvent {
+    Open {
+        visual: ImageVisualKind,
+        caption: String,
+        budget: SpaceBudget,
+    },
+    SetWidth(f32),
+    SetHeight(f32),
+    SetLockAspect(bool),
+    SetAlign(TextAlign),
+    ShrinkToFit,
+    Cancel,
+    Commit,
+}
+
+/// Pure transition table for [`ImageStagingState`]. Every transition is handled here; add a variant
+/// or arm rather than scattering flags across UI views.
+pub fn transition_image_staging(
+    state: ImageStagingState,
+    event: ImageStagingEvent,
+) -> ImageStagingState {
+    match (state, event) {
+        (_, ImageStagingEvent::Open { visual, caption, budget }) => {
+            let intrinsic = ImageVisualKind::ALL
+                .iter()
+                .find(|(k, _, _)| *k == visual)
+                .map(|(_, _, dims)| *dims)
+                .unwrap_or(ImageDimensions {
+                    width_px: 420,
+                    height_px: 200,
+                });
+            let width_pt = intrinsic.width_px as f32;
+            let height_pt = intrinsic.height_px as f32;
+            let fit = check_image_fit(intrinsic, width_pt, height_pt, budget);
+            ImageStagingState::Staging {
+                visual,
+                caption,
+                intrinsic,
+                width_pt,
+                height_pt,
+                lock_aspect: true,
+                align: TextAlign::Left,
+                budget,
+                fit,
+            }
+        }
+        (ImageStagingState::Closed, _) => ImageStagingState::Closed,
+        (_, ImageStagingEvent::Cancel) => ImageStagingState::Closed,
+        (
+            ImageStagingState::Staging {
+                fit: FitOutcome::Fits { .. },
+                ..
+            },
+            ImageStagingEvent::Commit,
+        ) => ImageStagingState::Closed,
+        // Refuses silent overflow: committing an oversized image keeps Staging open so the warning stays visible.
+        (
+            s @ ImageStagingState::Staging {
+                fit: FitOutcome::NotEnoughSpace { .. },
+                ..
+            },
+            ImageStagingEvent::Commit,
+        ) => s,
+        (
+            ImageStagingState::Staging {
+                visual,
+                caption,
+                intrinsic,
+                mut height_pt,
+                lock_aspect,
+                align,
+                budget,
+                ..
+            },
+            ImageStagingEvent::SetWidth(raw_w),
+        ) => {
+            let width_pt = raw_w.clamp(40.0, 1200.0);
+            if lock_aspect {
+                height_pt = (width_pt / intrinsic.aspect_ratio()).max(24.0).round();
+            }
+            let fit = check_image_fit(intrinsic, width_pt, height_pt, budget);
+            ImageStagingState::Staging {
+                visual,
+                caption,
+                intrinsic,
+                width_pt,
+                height_pt,
+                lock_aspect,
+                align,
+                budget,
+                fit,
+            }
+        }
+        (
+            ImageStagingState::Staging {
+                visual,
+                caption,
+                intrinsic,
+                mut width_pt,
+                lock_aspect,
+                align,
+                budget,
+                ..
+            },
+            ImageStagingEvent::SetHeight(raw_h),
+        ) => {
+            let height_pt = raw_h.clamp(24.0, 1200.0);
+            if lock_aspect {
+                width_pt = (height_pt * intrinsic.aspect_ratio()).max(40.0).round();
+            }
+            let fit = check_image_fit(intrinsic, width_pt, height_pt, budget);
+            ImageStagingState::Staging {
+                visual,
+                caption,
+                intrinsic,
+                width_pt,
+                height_pt,
+                lock_aspect,
+                align,
+                budget,
+                fit,
+            }
+        }
+        (
+            ImageStagingState::Staging {
+                visual,
+                caption,
+                intrinsic,
+                width_pt,
+                height_pt,
+                align,
+                budget,
+                fit,
+                ..
+            },
+            ImageStagingEvent::SetLockAspect(lock_aspect),
+        ) => ImageStagingState::Staging {
+            visual,
+            caption,
+            intrinsic,
+            width_pt,
+            height_pt,
+            lock_aspect,
+            align,
+            budget,
+            fit,
+        },
+        (
+            ImageStagingState::Staging {
+                visual,
+                caption,
+                intrinsic,
+                width_pt,
+                height_pt,
+                lock_aspect,
+                budget,
+                fit,
+                ..
+            },
+            ImageStagingEvent::SetAlign(align),
+        ) => ImageStagingState::Staging {
+            visual,
+            caption,
+            intrinsic,
+            width_pt,
+            height_pt,
+            lock_aspect,
+            align,
+            budget,
+            fit,
+        },
+        (
+            ImageStagingState::Staging {
+                visual,
+                caption,
+                intrinsic,
+                lock_aspect,
+                align,
+                budget,
+                ..
+            },
+            ImageStagingEvent::ShrinkToFit,
+        ) => {
+            let (width_pt, height_pt) =
+                intrinsic.scaled_to_fit(budget.available_width_pt, budget.remaining_height_pt);
+            let fit = check_image_fit(intrinsic, width_pt, height_pt, budget);
+            ImageStagingState::Staging {
+                visual,
+                caption,
+                intrinsic,
+                width_pt,
+                height_pt,
+                lock_aspect,
+                align,
+                budget,
+                fit,
+            }
+        }
     }
 }
 
@@ -147,6 +410,52 @@ mod tests {
         for (name, w, h, expected) in cases {
             assert_eq!(check_image_fit(dims, w, h, budget), expected, "case: {name}");
         }
+    }
+
+    #[test]
+    fn image_staging_state_machine_transitions() {
+        let budget = SpaceBudget {
+            available_width_pt: 468.0,
+            remaining_height_pt: 320.0,
+        };
+
+        // 1. Closed ignores resize/commit
+        assert_eq!(
+            transition_image_staging(ImageStagingState::Closed, ImageStagingEvent::ShrinkToFit),
+            ImageStagingState::Closed
+        );
+
+        // 2. Opening 800x460 schematic detects overflow and blocks silent commit
+        let opened = transition_image_staging(
+            ImageStagingState::Closed,
+            ImageStagingEvent::Open {
+                visual: ImageVisualKind::CircuitSchematic,
+                caption: "4-stage MUX register".to_string(),
+                budget,
+            },
+        );
+        assert!(matches!(
+            opened,
+            ImageStagingState::Staging {
+                fit: FitOutcome::NotEnoughSpace { .. },
+                ..
+            }
+        ));
+        let blocked_commit =
+            transition_image_staging(opened.clone(), ImageStagingEvent::Commit);
+        assert_eq!(blocked_commit, opened);
+
+        // 3. ShrinkToFit resolves fit -> Commit closes cleanly
+        let fitted = transition_image_staging(opened, ImageStagingEvent::ShrinkToFit);
+        assert!(matches!(
+            fitted,
+            ImageStagingState::Staging {
+                fit: FitOutcome::Fits { .. },
+                ..
+            }
+        ));
+        let committed = transition_image_staging(fitted, ImageStagingEvent::Commit);
+        assert_eq!(committed, ImageStagingState::Closed);
     }
 
     #[test]

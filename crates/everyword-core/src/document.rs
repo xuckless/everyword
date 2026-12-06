@@ -1,5 +1,5 @@
 //! Strictly-typed document model with Apple Pages-style 3-column headers/footers,
-//! styled blocks, and in-house rich blocks (including CodeBlock and ImageBlock).
+//! continuous character-formatted runs, lists, tables, code blocks, and predictable images.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -7,17 +7,37 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
-use crate::image::ImageDimensions;
-use crate::style::{StyleId, StyleSet};
+use crate::image::{ImageDimensions, ImageVisualKind};
+use crate::style::{CharacterStyle, ListKind, StyleId, StyleSet, TextAlign};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BlockId(pub u64);
 
-/// Continuous caret/selection coordinate across the whole document.
+/// Continuous caret/selection coordinate across the whole document (paragraphs, code, and table cells).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DocPos {
     pub block_idx: usize,
+    /// Row-major cell index (`row * cols + col`) when inside a `TableBlock`; `0` otherwise.
+    pub cell_idx: usize,
     pub offset: usize,
+}
+
+impl DocPos {
+    pub const fn at(block_idx: usize, offset: usize) -> Self {
+        Self {
+            block_idx,
+            cell_idx: 0,
+            offset,
+        }
+    }
+
+    pub const fn cell(block_idx: usize, cell_idx: usize, offset: usize) -> Self {
+        Self {
+            block_idx,
+            cell_idx,
+            offset,
+        }
+    }
 }
 
 /// Physical page dimensions and margins in typographic points (72 pt = 1 inch).
@@ -37,36 +57,36 @@ pub struct Margins {
 }
 
 impl PageSetup {
-    /// Standard US Letter (8.5 x 11 in) with 1-inch margins.
+    /// Standard US Letter (8.5 x 11 in) with comfortable Pages margins.
     pub const US_LETTER: Self = Self {
         width_pt: 612.0,
         height_pt: 792.0,
         margins: Margins {
-            top_pt: 72.0,
-            right_pt: 72.0,
-            bottom_pt: 72.0,
-            left_pt: 72.0,
+            top_pt: 56.0,
+            right_pt: 60.0,
+            bottom_pt: 56.0,
+            left_pt: 60.0,
         },
     };
 
-    /// Standard A4 (210 x 297 mm) with 1-inch margins.
+    /// Standard A4 (210 x 297 mm).
     pub const A4: Self = Self {
         width_pt: 595.28,
         height_pt: 841.89,
         margins: Margins {
-            top_pt: 72.0,
-            right_pt: 72.0,
-            bottom_pt: 72.0,
-            left_pt: 72.0,
+            top_pt: 56.0,
+            right_pt: 56.0,
+            bottom_pt: 56.0,
+            left_pt: 56.0,
         },
     };
 
     pub fn content_width_pt(&self) -> f32 {
-        (self.width_pt - self.margins.left_pt - self.margins.right_pt).max(0.0)
+        (self.width_pt - self.margins.left_pt - self.margins.right_pt).max(80.0)
     }
 
     pub fn content_height_pt(&self) -> f32 {
-        (self.height_pt - self.margins.top_pt - self.margins.bottom_pt).max(0.0)
+        (self.height_pt - self.margins.top_pt - self.margins.bottom_pt).max(120.0)
     }
 }
 
@@ -78,22 +98,48 @@ pub struct ThreeColumnBand {
     pub right: String,
 }
 
+impl ThreeColumnBand {
+    /// Substitutes `{page}` / `{total}` (and updates `"Page 1"` on subsequent pages) for 1-based `page_num`.
+    pub fn resolved_cells(&self, page_num: usize, total_pages: usize) -> [String; 3] {
+        let fmt = |raw: &str| -> String {
+            let replaced = raw
+                .replace("{page}", &page_num.to_string())
+                .replace("{total}", &total_pages.to_string());
+            if page_num > 1 && replaced.contains("Page 1") {
+                replaced.replace("Page 1", &format!("Page {page_num}"))
+            } else {
+                replaced
+            }
+        };
+        [fmt(&self.left), fmt(&self.center), fmt(&self.right)]
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeaderFooter {
     pub header: ThreeColumnBand,
     pub footer: ThreeColumnBand,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Rich character-level formatting and optional span overrides.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TextFormat {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
     pub strikethrough: bool,
     pub inline_code: bool,
+    #[serde(default)]
+    pub font_family: Option<String>,
+    #[serde(default)]
+    pub font_size_pt: Option<f32>,
+    #[serde(default)]
+    pub text_rgb: Option<u32>,
+    #[serde(default)]
+    pub char_style: CharacterStyle,
 }
 
-/// Inline formatting toggle target for `Document::toggle_inline_format`.
+/// Inline formatting toggle target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormatFlag {
     Bold,
@@ -104,13 +150,13 @@ pub enum FormatFlag {
 }
 
 impl TextFormat {
-    pub fn has(self, flag: FormatFlag) -> bool {
+    pub fn has(&self, flag: FormatFlag) -> bool {
         match flag {
-            FormatFlag::Bold => self.bold,
-            FormatFlag::Italic => self.italic,
+            FormatFlag::Bold => self.bold || self.char_style == CharacterStyle::Strong,
+            FormatFlag::Italic => self.italic || self.char_style == CharacterStyle::Emphasis,
             FormatFlag::Underline => self.underline,
             FormatFlag::Strikethrough => self.strikethrough,
-            FormatFlag::InlineCode => self.inline_code,
+            FormatFlag::InlineCode => self.inline_code || self.char_style == CharacterStyle::Code,
         }
     }
 
@@ -123,9 +169,14 @@ impl TextFormat {
             FormatFlag::InlineCode => self.inline_code = value,
         }
     }
+
+    pub fn toggle(&mut self, flag: FormatFlag) {
+        let next = !self.has(flag);
+        self.set(flag, next);
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InlineRun {
     pub text: String,
     pub format: TextFormat,
@@ -148,6 +199,89 @@ pub struct CodeBlock {
     pub show_line_numbers: bool,
 }
 
+/// In-house structured Table Block with editable cells.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableBlock {
+    pub rows: usize,
+    pub cols: usize,
+    pub cells: Vec<Vec<String>>,
+    pub header_row: bool,
+}
+
+impl TableBlock {
+    pub fn new(rows: usize, cols: usize, header_row: bool) -> Self {
+        let r = rows.max(1);
+        let c = cols.max(1);
+        let mut cells = vec![vec![String::new(); c]; r];
+        if header_row {
+            for (idx, cell) in cells[0].iter_mut().enumerate() {
+                *cell = format!("Column {}", idx + 1);
+            }
+        }
+        Self {
+            rows: r,
+            cols: c,
+            cells,
+            header_row,
+        }
+    }
+
+    pub fn cell_count(&self) -> usize {
+        self.rows * self.cols
+    }
+
+    pub fn coords(&self, cell_idx: usize) -> (usize, usize) {
+        let cols = self.cols.max(1);
+        let clamped = cell_idx.min(self.cell_count().saturating_sub(1));
+        (clamped / cols, clamped % cols)
+    }
+
+    pub fn cell_text(&self, cell_idx: usize) -> &str {
+        let (r, c) = self.coords(cell_idx);
+        self.cells
+            .get(r)
+            .and_then(|row| row.get(c))
+            .map_or("", String::as_str)
+    }
+
+    pub fn cell_text_mut(&mut self, cell_idx: usize) -> Option<&mut String> {
+        let (r, c) = self.coords(cell_idx);
+        self.cells.get_mut(r).and_then(|row| row.get_mut(c))
+    }
+
+    pub fn add_row(&mut self) {
+        self.rows += 1;
+        self.cells.push(vec![String::new(); self.cols]);
+    }
+
+    pub fn remove_row(&mut self) {
+        if self.rows > 1 {
+            self.rows -= 1;
+            self.cells.pop();
+        }
+    }
+
+    pub fn add_col(&mut self) {
+        self.cols += 1;
+        for (r, row) in self.cells.iter_mut().enumerate() {
+            row.push(if r == 0 && self.header_row {
+                format!("Column {}", self.cols)
+            } else {
+                String::new()
+            });
+        }
+    }
+
+    pub fn remove_col(&mut self) {
+        if self.cols > 1 {
+            self.cols -= 1;
+            for row in &mut self.cells {
+                row.pop();
+            }
+        }
+    }
+}
+
 /// Explicitly sized image block placed only after passing fit validation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageBlock {
@@ -156,12 +290,27 @@ pub struct ImageBlock {
     pub intrinsic: ImageDimensions,
     pub display_width_pt: f32,
     pub display_height_pt: f32,
+    #[serde(default)]
+    pub visual: ImageVisualKind,
+    #[serde(default)]
+    pub align: TextAlign,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum BlockKind {
-    Paragraph { runs: Vec<InlineRun> },
+    Paragraph {
+        runs: Vec<InlineRun>,
+        #[serde(default)]
+        list_override: Option<ListKind>,
+        #[serde(default)]
+        indent_level: u8,
+        #[serde(default)]
+        align_override: Option<TextAlign>,
+        #[serde(default)]
+        page_break_before: bool,
+    },
     Code(CodeBlock),
+    Table(TableBlock),
     Image(ImageBlock),
     Divider,
 }
@@ -176,10 +325,23 @@ pub struct Block {
 impl Block {
     pub fn plain_text(&self) -> String {
         match &self.kind {
-            BlockKind::Paragraph { runs } => runs.iter().map(|r| r.text.as_str()).collect(),
+            BlockKind::Paragraph { runs, .. } => runs.iter().map(|r| r.text.as_str()).collect(),
             BlockKind::Code(code) => code.source.clone(),
+            BlockKind::Table(table) => table
+                .cells
+                .iter()
+                .map(|row| row.join("\t"))
+                .collect::<Vec<_>>()
+                .join("\n"),
             BlockKind::Image(img) => img.alt_text.clone(),
             BlockKind::Divider => String::new(),
+        }
+    }
+
+    pub fn cell_text(&self, cell_idx: usize) -> String {
+        match &self.kind {
+            BlockKind::Table(table) => table.cell_text(cell_idx).to_string(),
+            _ => self.plain_text(),
         }
     }
 }
@@ -249,11 +411,11 @@ impl Document {
                     header: ThreeColumnBand {
                         left: "RFC-001".to_string(),
                         center: "Storage Engine".to_string(),
-                        right: "Draft".to_string(),
+                        right: "Page {page}".to_string(),
                     },
                     footer: ThreeColumnBand {
                         left: "everyword".to_string(),
-                        center: "Page 1 of 1".to_string(),
+                        center: String::new(),
                         right: "Internal".to_string(),
                     },
                 };
@@ -268,28 +430,28 @@ impl Document {
                 doc
             }
             TemplateKind::Essay => {
-                let mut doc = Self::new("essay", "Untitled Essay", StyleSet::default_presets());
+                let mut doc = Self::new("essay", "Untitled Document", StyleSet::default_presets());
                 doc.header_footer = HeaderFooter {
                     header: ThreeColumnBand {
                         left: "Author".to_string(),
-                        center: "Essay Title".to_string(),
-                        right: "2026".to_string(),
+                        center: "Document Title".to_string(),
+                        right: "Page {page}".to_string(),
                     },
                     footer: ThreeColumnBand {
-                        left: String::new(),
-                        center: "Page 1".to_string(),
-                        right: String::new(),
+                        left: "everyword".to_string(),
+                        center: String::new(),
+                        right: "Dec 5, 2026".to_string(),
                     },
                 };
                 let _ = doc.push_paragraph("title", "On Structured Writing");
                 let _ = doc.push_paragraph("heading-1", "Introduction");
                 let _ = doc.push_paragraph(
                     "body",
-                    "Typed styles separate meaning from formatting so documents stay consistent from first draft to final export.",
+                    "Typed styles separate meaning from presentation so every document stays predictable from first sentence to final print.",
                 );
                 let _ = doc.push_paragraph(
-                    "quote",
-                    "Simplicity is about subtracting the obvious and adding the meaningful.",
+                    "body",
+                    "Move freely across lines, paragraphs, lists, tables, and pages just like a classic word processor — with none of the fragility.",
                 );
                 doc
             }
@@ -303,18 +465,18 @@ impl Document {
                     header: ThreeColumnBand {
                         left: "Product Sync".to_string(),
                         center: "everyword".to_string(),
-                        right: "Dec 4, 2026".to_string(),
+                        right: "Page {page}".to_string(),
                     },
                     footer: ThreeColumnBand {
                         left: "Notes".to_string(),
-                        center: "Page 1".to_string(),
+                        center: String::new(),
                         right: "Auto-saved".to_string(),
                     },
                 };
                 let _ = doc.push_paragraph("title", "Weekly Product Sync");
                 let _ = doc.push_paragraph("heading-1", "Action Items");
-                let _ = doc.push_paragraph("action-item", "Finalize Style Studio inspector controls.");
-                let _ = doc.push_paragraph("action-item", "Add scoped counter resets under Heading 1.");
+                let _ = doc.push_paragraph("action-item", "Finalize Apple Pages inspector controls.");
+                let _ = doc.push_paragraph("action-item", "Verify multi-page header and footer flow.");
                 doc
             }
         }
@@ -332,12 +494,12 @@ impl Document {
             header: ThreeColumnBand {
                 left: "CS 101".to_string(),
                 center: "Assignment 1".to_string(),
-                right: "Fall 2026".to_string(),
+                right: "Page {page}".to_string(),
             },
             footer: ThreeColumnBand {
-                left: "everyword".to_string(),
-                center: "Page 1 of 1".to_string(),
-                right: "Auto-saved".to_string(),
+                left: "Computer Science".to_string(),
+                center: String::new(),
+                right: "Fall 2026".to_string(),
             },
         };
 
@@ -353,7 +515,7 @@ impl Document {
         let _ = doc.push_paragraph("question", "Write a minimal Rust state transition signature.");
         let _ = doc.push_code_block(
             "rust",
-            "pub fn transition(state: SaveState, event: SaveEvent) -> SaveState { ... }",
+            "pub fn transition(state: SaveState, event: SaveEvent) -> SaveState {\n    match (state, event) {\n        (s, _) => s,\n    }\n}",
             true,
         );
         doc
@@ -374,6 +536,10 @@ impl Document {
             style,
             kind: BlockKind::Paragraph {
                 runs: vec![InlineRun::plain(text)],
+                list_override: None,
+                indent_level: 0,
+                align_override: None,
+                page_break_before: false,
             },
         });
         Ok(id)
@@ -402,6 +568,39 @@ impl Document {
         Ok(id)
     }
 
+    pub fn insert_block_after(&mut self, index: usize, style: StyleId, kind: BlockKind) -> BlockId {
+        let id = self.alloc_block_id();
+        let insert_at = if self.blocks.is_empty() {
+            0
+        } else {
+            (index + 1).min(self.blocks.len())
+        };
+        self.blocks.insert(insert_at, Block { id, style, kind });
+        id
+    }
+
+    pub fn insert_table_after(
+        &mut self,
+        index: usize,
+        rows: usize,
+        cols: usize,
+        header_row: bool,
+    ) -> BlockId {
+        self.insert_block_after(
+            index,
+            StyleId::new("body"),
+            BlockKind::Table(TableBlock::new(rows, cols, header_row)),
+        )
+    }
+
+    pub fn insert_image_after(&mut self, index: usize, image: ImageBlock) -> BlockId {
+        self.insert_block_after(index, StyleId::new("body"), BlockKind::Image(image))
+    }
+
+    pub fn insert_divider_after(&mut self, index: usize) -> BlockId {
+        self.insert_block_after(index, StyleId::new("body"), BlockKind::Divider)
+    }
+
     /// Inserts a new empty paragraph after `after_id` using that block style's `next_style` flow rule.
     pub fn insert_next_block_after(&mut self, after_id: BlockId) -> Result<BlockId, CoreError> {
         let index = self
@@ -419,6 +618,10 @@ impl Document {
                 style: next_style,
                 kind: BlockKind::Paragraph {
                     runs: vec![InlineRun::plain("")],
+                    list_override: None,
+                    indent_level: 0,
+                    align_override: None,
+                    page_break_before: false,
                 },
             },
         );
@@ -443,6 +646,73 @@ impl Document {
         Ok(())
     }
 
+    /// Effective [`ListKind`] for `block_idx` (per-paragraph override over style default).
+    pub fn effective_list_kind(&self, block_idx: usize) -> ListKind {
+        let Some(block) = self.blocks.get(block_idx) else {
+            return ListKind::None;
+        };
+        let style_list = self
+            .styles
+            .get(&block.style)
+            .map(|s| {
+                if s.list_kind == ListKind::None && s.numbering.is_some() {
+                    ListKind::CustomStyle
+                } else {
+                    s.list_kind
+                }
+            })
+            .unwrap_or(ListKind::None);
+
+        match &block.kind {
+            BlockKind::Paragraph {
+                list_override: Some(kind),
+                ..
+            } => *kind,
+            BlockKind::Paragraph { .. } => style_list,
+            _ => ListKind::None,
+        }
+    }
+
+    /// Effective [`TextAlign`] for `block_idx`.
+    pub fn effective_align(&self, block_idx: usize) -> TextAlign {
+        let Some(block) = self.blocks.get(block_idx) else {
+            return TextAlign::Left;
+        };
+        let style_align = self
+            .styles
+            .get(&block.style)
+            .map(|s| s.align)
+            .unwrap_or(TextAlign::Left);
+        match &block.kind {
+            BlockKind::Paragraph {
+                align_override: Some(align),
+                ..
+            } => *align,
+            BlockKind::Image(img) => img.align,
+            _ => style_align,
+        }
+    }
+
+    /// Effective left indent in points (`style.indent_pt + indent_level * 18.0 + list_hanging`).
+    pub fn effective_indent_pt(&self, block_idx: usize) -> f32 {
+        let Some(block) = self.blocks.get(block_idx) else {
+            return 0.0;
+        };
+        let base = self
+            .styles
+            .get(&block.style)
+            .map_or(0.0, |s| s.indent_pt);
+        let extra = match &block.kind {
+            BlockKind::Paragraph { indent_level, .. } => f32::from(*indent_level) * 18.0,
+            _ => 0.0,
+        };
+        let list_pad = match self.effective_list_kind(block_idx) {
+            ListKind::Bullet | ListKind::Dash | ListKind::Decimal | ListKind::LowerAlpha => 14.0,
+            ListKind::None | ListKind::CustomStyle => 0.0,
+        };
+        base + extra + list_pad
+    }
+
     /// Replaces the plain text content of a paragraph or code block.
     pub fn set_block_text(
         &mut self,
@@ -456,9 +726,8 @@ impl Document {
             .ok_or(CoreError::BlockNotFound(block_id.0))?;
         let text = text.into();
         match &mut block.kind {
-            BlockKind::Paragraph { runs } => {
-                // Preserve uniform inline format if the block already had a single run.
-                let format = runs.first().map(|r| r.format).unwrap_or_default();
+            BlockKind::Paragraph { runs, .. } => {
+                let format = runs.first().map(|r| r.format.clone()).unwrap_or_default();
                 *runs = vec![InlineRun { text, format }];
             }
             BlockKind::Code(code) => {
@@ -467,15 +736,16 @@ impl Document {
             BlockKind::Image(img) => {
                 img.alt_text = text;
             }
-            BlockKind::Divider => {}
+            BlockKind::Table(_) | BlockKind::Divider => {}
         }
         Ok(())
     }
 
     /// Splits a paragraph block at `byte_offset` (clamped to UTF-8 char boundary).
     ///
-    /// Splitting at the end of a block follows the style's `next_style` rule (e.g., `Question` ->
-    /// `Answer`); splitting mid-paragraph preserves the current style on both halves.
+    /// - Pressing Enter on an empty list item exits the list cleanly (returns `Ok(block_id)` in-place).
+    /// - Splitting at the end of a non-empty paragraph follows `next_style` (and carries list continuation).
+    /// - Splitting mid-paragraph preserves the current style and list settings on both halves.
     pub fn split_block_at(
         &mut self,
         block_id: BlockId,
@@ -487,40 +757,92 @@ impl Document {
             .position(|b| b.id == block_id)
             .ok_or(CoreError::BlockNotFound(block_id.0))?;
         let current_style = self.blocks[index].style.clone();
+        let active_list = self.effective_list_kind(index);
 
-        let (left_runs, right_runs, split_at_end) = match &self.blocks[index].kind {
-            BlockKind::Paragraph { runs } => {
-                let total_len: usize = runs.iter().map(|r| r.text.len()).sum();
-                let clamped = byte_offset.min(total_len);
-                let (left, right) = split_runs_at(runs, clamped);
-                let trailing_empty = right.iter().all(|r| r.text.is_empty());
-                (left, right, trailing_empty)
+        // Pressing Enter on an empty bulleted/numbered item exits list mode cleanly!
+        if self.blocks[index].plain_text().is_empty()
+            && matches!(
+                active_list,
+                ListKind::Bullet | ListKind::Dash | ListKind::Decimal | ListKind::LowerAlpha
+            )
+        {
+            if let BlockKind::Paragraph {
+                list_override,
+                indent_level,
+                ..
+            } = &mut self.blocks[index].kind
+            {
+                if *indent_level > 0 {
+                    *indent_level -= 1;
+                } else {
+                    *list_override = Some(ListKind::None);
+                }
             }
-            _ => return self.insert_next_block_after(block_id),
-        };
+            return Ok(block_id);
+        }
+
+        let (left_runs, right_runs, split_at_end, list_override, indent_level, align_override) =
+            match &self.blocks[index].kind {
+                BlockKind::Paragraph {
+                    runs,
+                    list_override,
+                    indent_level,
+                    align_override,
+                    ..
+                } => {
+                    let total_len: usize = runs.iter().map(|r| r.text.len()).sum();
+                    let clamped = byte_offset.min(total_len);
+                    let (left, right) = split_runs_at(runs, clamped);
+                    let trailing_empty = right.iter().all(|r| r.text.is_empty());
+                    (
+                        left,
+                        right,
+                        trailing_empty,
+                        *list_override,
+                        *indent_level,
+                        *align_override,
+                    )
+                }
+                _ => return self.insert_next_block_after(block_id),
+            };
 
         let next_style = if split_at_end {
             self.styles.next_style_for(&current_style)?
         } else {
-            current_style
+            current_style.clone()
         };
 
-        self.blocks[index].kind = BlockKind::Paragraph { runs: left_runs };
+        // Keep explicit bullet/number list continuation across Enter unless the style itself transitioned.
+        let inherited_list = if next_style == current_style {
+            list_override
+        } else {
+            None
+        };
+
+        if let BlockKind::Paragraph { runs, .. } = &mut self.blocks[index].kind {
+            *runs = left_runs;
+        }
+
         let new_id = self.alloc_block_id();
         self.blocks.insert(
             index + 1,
             Block {
                 id: new_id,
                 style: next_style,
-                kind: BlockKind::Paragraph { runs: right_runs },
+                kind: BlockKind::Paragraph {
+                    runs: right_runs,
+                    list_override: inherited_list,
+                    indent_level,
+                    align_override,
+                    page_break_before: false,
+                },
             },
         );
         Ok(new_id)
     }
 
-    /// Merges `block_id` into the end of the preceding paragraph block (called on Backspace at
-    /// column 0). Returns `Ok(Some((prev_id, join_byte_offset)))`, or `Ok(None)` if there is no
-    /// preceding paragraph block to merge into.
+    /// Merges `block_id` into the end of the preceding block (or deletes a non-text block like a
+    /// Divider when preceding it).
     pub fn merge_with_previous(
         &mut self,
         block_id: BlockId,
@@ -530,22 +852,56 @@ impl Document {
             .iter()
             .position(|b| b.id == block_id)
             .ok_or(CoreError::BlockNotFound(block_id.0))?;
+
+        // Backspacing at column 0 of an indented or bulleted paragraph outdents / removes bullet first!
+        if let BlockKind::Paragraph {
+            list_override,
+            indent_level,
+            ..
+        } = &mut self.blocks[index].kind
+        {
+            if *indent_level > 0 {
+                *indent_level -= 1;
+                return Ok(Some((block_id, 0)));
+            }
+            if matches!(
+                list_override,
+                Some(ListKind::Bullet | ListKind::Dash | ListKind::Decimal | ListKind::LowerAlpha)
+            ) {
+                *list_override = Some(ListKind::None);
+                return Ok(Some((block_id, 0)));
+            }
+        }
+
         if index == 0 {
             return Ok(None);
         }
 
+        // If the preceding block is a Divider, Backspace at col 0 removes the divider seamlessly!
+        if matches!(self.blocks[index - 1].kind, BlockKind::Divider) {
+            self.blocks.remove(index - 1);
+            return Ok(Some((block_id, 0)));
+        }
+
         let current_runs = match &self.blocks[index].kind {
-            BlockKind::Paragraph { runs } => runs.clone(),
+            BlockKind::Paragraph { runs, .. } => runs.clone(),
             BlockKind::Code(code) if code.source.is_empty() => Vec::new(),
+            BlockKind::Divider => Vec::new(),
             _ => return Ok(None),
         };
 
         let prev_id = self.blocks[index - 1].id;
         let join_offset = match &mut self.blocks[index - 1].kind {
-            BlockKind::Paragraph { runs } => {
+            BlockKind::Paragraph { runs, .. } => {
                 let offset: usize = runs.iter().map(|r| r.text.len()).sum();
                 runs.extend(current_runs);
                 *runs = normalize_runs(runs.clone());
+                offset
+            }
+            BlockKind::Code(code) => {
+                let offset = code.source.len();
+                let tail: String = current_runs.iter().map(|r| r.text.as_str()).collect();
+                code.source.push_str(&tail);
                 offset
             }
             _ => return Ok(None),
@@ -555,8 +911,9 @@ impl Document {
         Ok(Some((prev_id, join_offset)))
     }
 
-    /// Toggles `flag` across `range` (in UTF-8 byte offsets) inside a paragraph block.
-    /// If `range` is empty, toggles the flag across the entire block.
+    /// Toggles `flag` strictly across non-empty `range` (in UTF-8 byte offsets) inside a paragraph block.
+    /// An empty `range` is a no-op here (collapsed caret formatting uses `pending_format` at typing time,
+    /// NEVER mutating the whole paragraph like PowerPoint).
     pub fn toggle_inline_format(
         &mut self,
         block_id: BlockId,
@@ -568,16 +925,19 @@ impl Document {
             .iter_mut()
             .find(|b| b.id == block_id)
             .ok_or(CoreError::BlockNotFound(block_id.0))?;
-        let BlockKind::Paragraph { runs } = &mut block.kind else {
+        let BlockKind::Paragraph { runs, .. } = &mut block.kind else {
             return Ok(());
         };
+        if range.start >= range.end {
+            return Ok(());
+        }
 
         let total_len: usize = runs.iter().map(|r| r.text.len()).sum();
-        let (start, end) = if range.start >= range.end {
-            (0, total_len)
-        } else {
-            (range.start.min(total_len), range.end.min(total_len))
-        };
+        let start = range.start.min(total_len);
+        let end = range.end.min(total_len);
+        if start >= end {
+            return Ok(());
+        }
 
         let (before, rest) = split_runs_at(runs, start);
         let (mut middle, after) = split_runs_at(&rest, end - start);
@@ -598,13 +958,96 @@ impl Document {
         Ok(())
     }
 
-    /// Replaces `range` (UTF-8 byte offsets) inside a paragraph or code block with `replacement`,
-    /// preserving the inline formatting of the run at `range.start`. Returns the new caret offset.
+    /// Mutates character-level [`TextFormat`] attributes across a non-empty `range` inside one block.
+    pub fn mutate_inline_format(
+        &mut self,
+        block_id: BlockId,
+        range: Range<usize>,
+        mutate: impl Fn(&mut TextFormat),
+    ) -> Result<(), CoreError> {
+        let block = self
+            .blocks
+            .iter_mut()
+            .find(|b| b.id == block_id)
+            .ok_or(CoreError::BlockNotFound(block_id.0))?;
+        let BlockKind::Paragraph { runs, .. } = &mut block.kind else {
+            return Ok(());
+        };
+        if range.start >= range.end {
+            return Ok(());
+        }
+        let total_len: usize = runs.iter().map(|r| r.text.len()).sum();
+        let start = range.start.min(total_len);
+        let end = range.end.min(total_len);
+        if start >= end {
+            return Ok(());
+        }
+        let (before, rest) = split_runs_at(runs, start);
+        let (mut middle, after) = split_runs_at(&rest, end - start);
+        for run in &mut middle {
+            mutate(&mut run.format);
+        }
+        let mut combined = before;
+        combined.extend(middle);
+        combined.extend(after);
+        *runs = normalize_runs(combined);
+        Ok(())
+    }
+
+    /// Mutates character-level [`TextFormat`] attributes across a continuous `[a..b]` document range.
+    pub fn mutate_format_doc_range(
+        &mut self,
+        a: DocPos,
+        b: DocPos,
+        mutate: impl Fn(&mut TextFormat),
+    ) {
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        if self.blocks.is_empty() || start == end {
+            return;
+        }
+        let max_idx = self.blocks.len() - 1;
+        let s_idx = start.block_idx.min(max_idx);
+        let e_idx = end.block_idx.min(max_idx);
+
+        if s_idx == e_idx {
+            let id = self.blocks[s_idx].id;
+            let _ = self.mutate_inline_format(id, start.offset..end.offset, mutate);
+            return;
+        }
+
+        for idx in s_idx..=e_idx {
+            let id = self.blocks[idx].id;
+            let len = self.blocks[idx].plain_text().len();
+            let range = if idx == s_idx {
+                start.offset.min(len)..len
+            } else if idx == e_idx {
+                0..end.offset.min(len)
+            } else {
+                0..len
+            };
+            let _ = self.mutate_inline_format(id, range, &mutate);
+        }
+    }
+
+    /// Replaces `range` inside a paragraph or code block with `replacement`, inheriting the inline
+    /// formatting at `range.start`.
     pub fn replace_range(
         &mut self,
         block_id: BlockId,
         range: Range<usize>,
         replacement: &str,
+    ) -> Result<usize, CoreError> {
+        self.replace_range_with_format(block_id, range, replacement, None)
+    }
+
+    /// Replaces `range` inside a paragraph or code block, using `explicit_format` when supplied
+    /// (for typing with active `pending_format` at a collapsed caret).
+    pub fn replace_range_with_format(
+        &mut self,
+        block_id: BlockId,
+        range: Range<usize>,
+        replacement: &str,
+        explicit_format: Option<TextFormat>,
     ) -> Result<usize, CoreError> {
         let block = self
             .blocks
@@ -613,7 +1056,7 @@ impl Document {
             .ok_or(CoreError::BlockNotFound(block_id.0))?;
 
         match &mut block.kind {
-            BlockKind::Paragraph { runs } => {
+            BlockKind::Paragraph { runs, .. } => {
                 let total: usize = runs.iter().map(|r| r.text.len()).sum();
                 let start = range.start.min(total);
                 let end = range.end.min(total).max(start);
@@ -621,13 +1064,15 @@ impl Document {
                 let (before, rest) = split_runs_at(runs, start);
                 let (_removed, after) = split_runs_at(&rest, end - start);
 
-                let active_fmt = before
-                    .iter()
-                    .rev()
-                    .find(|r| !r.text.is_empty())
-                    .or_else(|| after.iter().find(|r| !r.text.is_empty()))
-                    .map(|r| r.format)
-                    .unwrap_or_default();
+                let active_fmt = explicit_format.unwrap_or_else(|| {
+                    before
+                        .iter()
+                        .rev()
+                        .find(|r| !r.text.is_empty())
+                        .or_else(|| after.iter().find(|r| !r.text.is_empty()))
+                        .map(|r| r.format.clone())
+                        .unwrap_or_default()
+                });
 
                 let mut combined = before;
                 if !replacement.is_empty() {
@@ -648,8 +1093,43 @@ impl Document {
                 code.source.replace_range(start..end, replacement);
                 Ok(start + replacement.len())
             }
-            BlockKind::Image(_) | BlockKind::Divider => Ok(0),
+            BlockKind::Image(img) => {
+                let start = img
+                    .alt_text
+                    .floor_char_boundary(range.start.min(img.alt_text.len()));
+                let end = img
+                    .alt_text
+                    .floor_char_boundary(range.end.min(img.alt_text.len()).max(start));
+                img.alt_text.replace_range(start..end, replacement);
+                Ok(start + replacement.len())
+            }
+            BlockKind::Table(_) | BlockKind::Divider => Ok(0),
         }
+    }
+
+    /// Replaces `range` inside a specific cell of a `TableBlock`.
+    pub fn replace_table_cell_range(
+        &mut self,
+        block_id: BlockId,
+        cell_idx: usize,
+        range: Range<usize>,
+        replacement: &str,
+    ) -> Result<usize, CoreError> {
+        let block = self
+            .blocks
+            .iter_mut()
+            .find(|b| b.id == block_id)
+            .ok_or(CoreError::BlockNotFound(block_id.0))?;
+        let BlockKind::Table(table) = &mut block.kind else {
+            return Ok(0);
+        };
+        let Some(cell) = table.cell_text_mut(cell_idx) else {
+            return Ok(0);
+        };
+        let start = cell.floor_char_boundary(range.start.min(cell.len()));
+        let end = cell.floor_char_boundary(range.end.min(cell.len()).max(start));
+        cell.replace_range(start..end, replacement);
+        Ok(start + replacement.len())
     }
 
     /// Returns the active [`TextFormat`] at `offset` inside a paragraph block.
@@ -657,21 +1137,24 @@ impl Document {
         let Some(block) = self.blocks.iter().find(|b| b.id == block_id) else {
             return TextFormat::default();
         };
-        let BlockKind::Paragraph { runs } = &block.kind else {
+        let BlockKind::Paragraph { runs, .. } = &block.kind else {
             return TextFormat::default();
         };
         let mut cursor = 0usize;
         for run in runs {
             let end = cursor + run.text.len();
-            if offset <= end {
-                return run.format;
+            if offset == 0 && !run.text.is_empty() {
+                return run.format.clone();
+            }
+            if offset > cursor && offset <= end {
+                return run.format.clone();
             }
             cursor = end;
         }
-        runs.last().map(|r| r.format).unwrap_or_default()
+        runs.last().map(|r| r.format.clone()).unwrap_or_default()
     }
 
-    /// Returns `(word_count, char_count)` across all text and code blocks in the document.
+    /// Returns `(word_count, char_count)` across all text, code, and table blocks in the document.
     pub fn word_and_char_count(&self) -> (usize, usize) {
         let mut words = 0usize;
         let mut chars = 0usize;
@@ -683,7 +1166,7 @@ impl Document {
         (words, chars)
     }
 
-    /// Extracts plain text across a continuous `[start..end]` document range (paragraphs joined by `\n`).
+    /// Extracts plain text across a continuous `[a..b]` document range.
     pub fn extract_doc_range(&self, a: DocPos, b: DocPos) -> String {
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
         if self.blocks.is_empty() || start == end {
@@ -693,8 +1176,8 @@ impl Document {
         let s_idx = start.block_idx.min(max_idx);
         let e_idx = end.block_idx.min(max_idx);
 
-        if s_idx == e_idx {
-            let text = self.blocks[s_idx].plain_text();
+        if s_idx == e_idx && start.cell_idx == end.cell_idx {
+            let text = self.blocks[s_idx].cell_text(start.cell_idx);
             let s = text.floor_char_boundary(start.offset.min(text.len()));
             let e = text.floor_char_boundary(end.offset.min(text.len()).max(s));
             return text[s..e].to_string();
@@ -716,8 +1199,8 @@ impl Document {
         parts.join("\n")
     }
 
-    /// Deletes a continuous `[a..b]` range that may span multiple paragraphs, merging the start
-    /// and end blocks cleanly. Returns the resulting collapsed caret position.
+    /// Deletes a continuous `[a..b]` range that may span multiple blocks, merging start and end
+    /// paragraphs seamlessly. Returns the resulting collapsed caret position.
     pub fn delete_doc_range(&mut self, a: DocPos, b: DocPos) -> DocPos {
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
         if self.blocks.is_empty() || start == end {
@@ -729,16 +1212,32 @@ impl Document {
 
         if s_idx == e_idx {
             let id = self.blocks[s_idx].id;
+            if matches!(self.blocks[s_idx].kind, BlockKind::Table(_)) {
+                if start.cell_idx == end.cell_idx {
+                    let caret = self
+                        .replace_table_cell_range(id, start.cell_idx, start.offset..end.offset, "")
+                        .unwrap_or(start.offset);
+                    return DocPos::cell(s_idx, start.cell_idx, caret);
+                }
+                for c in start.cell_idx..=end.cell_idx {
+                    let len = self.blocks[s_idx].cell_text(c).len();
+                    let r = if c == start.cell_idx {
+                        start.offset.min(len)..len
+                    } else if c == end.cell_idx {
+                        0..end.offset.min(len)
+                    } else {
+                        0..len
+                    };
+                    let _ = self.replace_table_cell_range(id, c, r, "");
+                }
+                return start;
+            }
             let caret = self
                 .replace_range(id, start.offset..end.offset, "")
                 .unwrap_or(start.offset);
-            return DocPos {
-                block_idx: s_idx,
-                offset: caret,
-            };
+            return DocPos::at(s_idx, caret);
         }
 
-        // Keep prefix of start block and suffix of end block, drop everything between.
         let s_id = self.blocks[s_idx].id;
         let s_len = self.blocks[s_idx].plain_text().len();
         let s_off = start.offset.min(s_len);
@@ -748,29 +1247,21 @@ impl Document {
         let e_off = end.offset.min(self.blocks[e_idx].plain_text().len());
         let _ = self.replace_range(e_id, 0..e_off, "");
 
-        // Remove strictly intermediate blocks first.
         if e_idx > s_idx + 1 {
             self.blocks.drain((s_idx + 1)..e_idx);
         }
-        // Now the end block sits directly at `s_idx + 1`; merge it into `s_idx`.
         let tail_id = self.blocks[s_idx + 1].id;
         if let Ok(Some((_, join_off))) = self.merge_with_previous(tail_id) {
-            DocPos {
-                block_idx: s_idx,
-                offset: join_off,
-            }
+            DocPos::at(s_idx, join_off)
         } else {
-            DocPos {
-                block_idx: s_idx,
-                offset: s_off,
-            }
+            DocPos::at(s_idx, s_off)
         }
     }
 
-    /// Toggles `flag` across a continuous `[a..b]` document range (single or multi-paragraph).
+    /// Toggles `flag` across a continuous non-empty `[a..b]` document range.
     pub fn toggle_format_doc_range(&mut self, a: DocPos, b: DocPos, flag: FormatFlag) {
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
-        if self.blocks.is_empty() {
+        if self.blocks.is_empty() || start == end {
             return;
         }
         let max_idx = self.blocks.len() - 1;
@@ -797,26 +1288,52 @@ impl Document {
         }
     }
 
-    /// Computes formatted auto-numbering prefixes (e.g. `"Q1. "`, `"Q2. "`) for every block in order,
-    /// resetting counters whenever a block matches a rule's `reset_on` style.
+    /// Computes formatted markers/prefixes (`"•  "`, `"1.  "`, `"Q1. "`) for every block in order,
+    /// handling both style [`AutoNumbering`] rules and ad-hoc paragraph lists.
     pub fn resolved_prefixes(&self) -> Vec<Option<String>> {
-        let mut counters: BTreeMap<String, u32> = BTreeMap::new();
+        let mut style_counters: BTreeMap<String, u32> = BTreeMap::new();
+        let mut list_seq: (ListKind, u8, u32) = (ListKind::None, 0, 0);
+
         self.blocks
             .iter()
-            .map(|block| {
-                // Reset any counter configured to reset on this block's style.
+            .enumerate()
+            .map(|(idx, block)| {
                 for style in self.styles.iter() {
                     if let Some(rule) = &style.numbering
                         && rule.reset_on.as_ref() == Some(&block.style)
                     {
-                        counters.remove(&rule.counter);
+                        style_counters.remove(&rule.counter);
                     }
                 }
-                let def = self.styles.get(&block.style)?;
-                let rule = def.numbering.as_ref()?;
-                let count = counters.entry(rule.counter.clone()).or_insert(0);
-                *count += 1;
-                Some(rule.format_label(*count))
+
+                let indent = match &block.kind {
+                    BlockKind::Paragraph { indent_level, .. } => *indent_level,
+                    _ => 0,
+                };
+                let kind = self.effective_list_kind(idx);
+
+                match kind {
+                    ListKind::None => {
+                        list_seq = (ListKind::None, 0, 0);
+                        None
+                    }
+                    ListKind::CustomStyle => {
+                        list_seq = (ListKind::None, 0, 0);
+                        let def = self.styles.get(&block.style)?;
+                        let rule = def.numbering.as_ref()?;
+                        let count = style_counters.entry(rule.counter.clone()).or_insert(0);
+                        *count += 1;
+                        Some(rule.format_label(*count))
+                    }
+                    ListKind::Bullet | ListKind::Dash | ListKind::Decimal | ListKind::LowerAlpha => {
+                        if list_seq.0 == kind && list_seq.1 == indent {
+                            list_seq.2 += 1;
+                        } else {
+                            list_seq = (kind, indent, 1);
+                        }
+                        kind.format_marker(list_seq.2)
+                    }
+                }
             })
             .collect()
     }
@@ -826,6 +1343,82 @@ impl Document {
         self.next_block_id += 1;
         id
     }
+}
+
+/// Finds the previous UTF-8 word boundary before `offset` (for `Ctrl/Alt+Left` and `Ctrl/Alt+Backspace`).
+pub fn prev_word_boundary(text: &str, offset: usize) -> usize {
+    let clamped = text.floor_char_boundary(offset.min(text.len()));
+    if clamped == 0 {
+        return 0;
+    }
+    let slice = &text[..clamped];
+    let mut chars = slice.char_indices().rev().peekable();
+
+    // 1. Skip trailing whitespace
+    while let Some(&(_, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    let Some(&(first_idx, first_ch)) = chars.peek() else {
+        return 0;
+    };
+    let is_word = first_ch.is_alphanumeric() || first_ch == '_';
+    let mut result = first_idx;
+    while let Some(&(idx, ch)) = chars.peek() {
+        let same_class = if is_word {
+            ch.is_alphanumeric() || ch == '_'
+        } else {
+            !ch.is_whitespace() && !ch.is_alphanumeric() && ch != '_'
+        };
+        if same_class {
+            result = idx;
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    result
+}
+
+/// Finds the next UTF-8 word boundary after `offset` (for `Ctrl/Alt+Right` and `Ctrl/Alt+Delete`).
+pub fn next_word_boundary(text: &str, offset: usize) -> usize {
+    let clamped = text.floor_char_boundary(offset.min(text.len()));
+    if clamped >= text.len() {
+        return text.len();
+    }
+    let slice = &text[clamped..];
+    let mut chars = slice.char_indices().peekable();
+
+    // 1. Skip leading whitespace
+    while let Some(&(_, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    let Some(&(_, first_ch)) = chars.peek() else {
+        return text.len();
+    };
+    let is_word = first_ch.is_alphanumeric() || first_ch == '_';
+    while let Some(&(_, ch)) = chars.peek() {
+        let same_class = if is_word {
+            ch.is_alphanumeric() || ch == '_'
+        } else {
+            !ch.is_whitespace() && !ch.is_alphanumeric() && ch != '_'
+        };
+        if same_class {
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    chars
+        .peek()
+        .map_or(text.len(), |&(rel_idx, _)| clamped + rel_idx)
 }
 
 fn split_runs_at(runs: &[InlineRun], offset: usize) -> (Vec<InlineRun>, Vec<InlineRun>) {
@@ -845,13 +1438,13 @@ fn split_runs_at(runs: &[InlineRun], offset: usize) -> (Vec<InlineRun>, Vec<Inli
             if !l.is_empty() {
                 left.push(InlineRun {
                     text: l.to_string(),
-                    format: run.format,
+                    format: run.format.clone(),
                 });
             }
             if !r.is_empty() {
                 right.push(InlineRun {
                     text: r.to_string(),
-                    format: run.format,
+                    format: run.format.clone(),
                 });
             }
         }
@@ -955,18 +1548,15 @@ mod tests {
         let mut doc = Document::new("d3", "Edit", StyleSet::assignment_qa_preset());
         let q1 = doc.push_paragraph("question", "Hello world")?;
 
-        // Mid-paragraph split keeps same style on both halves
         let q2 = doc.split_block_at(q1, 6)?;
         assert_eq!(doc.blocks[0].plain_text(), "Hello ");
         assert_eq!(doc.blocks[1].plain_text(), "world");
         assert_eq!(doc.blocks[1].style, StyleId::new("question"));
 
-        // End-of-paragraph split applies next_style flow (question -> answer)
         let a1 = doc.split_block_at(q2, 5)?;
         assert_eq!(doc.blocks[2].style, StyleId::new("answer"));
         assert_eq!(doc.blocks[2].plain_text(), "");
 
-        // Merge q2 back into q1 restores "Hello world" with join offset 6
         let merged = doc.merge_with_previous(q2)?;
         assert_eq!(merged, Some((q1, 6)));
         assert_eq!(doc.blocks[0].plain_text(), "Hello world");
@@ -975,12 +1565,18 @@ mod tests {
     }
 
     #[test]
-    fn toggle_inline_format_splits_and_coalesces_runs() -> Result<(), CoreError> {
+    fn empty_range_toggle_never_mutates_whole_paragraph() -> Result<(), CoreError> {
         let mut doc = Document::new("d4", "Format", StyleSet::default_presets());
         let b = doc.push_paragraph("body", "hello bold world")?;
 
+        // Collapsed range is a no-op on existing runs (prevents PowerPoint whole-box bolding)
+        doc.toggle_inline_format(b, 6..6, FormatFlag::Bold)?;
+        assert!(!doc.format_at(b, 2).bold);
+        assert!(!doc.format_at(b, 8).bold);
+
+        // Explicit selection mutates only [6..10]
         doc.toggle_inline_format(b, 6..10, FormatFlag::Bold)?;
-        let BlockKind::Paragraph { runs } = &doc.blocks[0].kind else {
+        let BlockKind::Paragraph { runs, .. } = &doc.blocks[0].kind else {
             return Ok(());
         };
         assert_eq!(runs.len(), 3);
@@ -991,30 +1587,90 @@ mod tests {
         assert_eq!(runs[2].text, " world");
         assert!(!runs[2].format.bold);
 
-        // Toggling same range again turns Bold off and coalesces back to 1 run
-        doc.toggle_inline_format(b, 6..10, FormatFlag::Bold)?;
-        let BlockKind::Paragraph { runs } = &doc.blocks[0].kind else {
-            return Ok(());
+        // Typing with explicit pending format inserts formatted span cleanly
+        let pending = TextFormat {
+            italic: true,
+            text_rgb: Some(0x7c3aed),
+            ..Default::default()
         };
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].text, "hello bold world");
-        assert!(!runs[0].format.bold);
+        let caret = doc.replace_range_with_format(b, 16..16, "!", Some(pending))?;
+        assert_eq!(caret, 17);
+        assert!(doc.format_at(b, 17).italic);
+        assert_eq!(doc.format_at(b, 17).text_rgb, Some(0x7c3aed));
+        assert!(!doc.format_at(b, 2).italic);
         Ok(())
     }
 
     #[test]
-    fn replace_range_preserves_inline_formatting_runs() -> Result<(), CoreError> {
-        let mut doc = Document::new("d5", "Replace", StyleSet::default_presets());
-        let b = doc.push_paragraph("body", "hello world")?;
-        doc.toggle_inline_format(b, 6..11, FormatFlag::Italic)?;
+    fn bullet_and_numbered_lists_continue_and_exit_on_empty_enter() -> Result<(), CoreError> {
+        let mut doc = Document::new("d-list", "Lists", StyleSet::default_presets());
+        let b1 = doc.push_paragraph("body", "First item")?;
+        if let BlockKind::Paragraph { list_override, .. } = &mut doc.blocks[0].kind {
+            *list_override = Some(ListKind::Decimal);
+        }
 
-        // Insert inside italic "world" -> stays italic
-        let caret = doc.replace_range(b, 11..11, "!")?;
-        assert_eq!(caret, 12);
-        assert_eq!(doc.blocks[0].plain_text(), "hello world!");
-        assert!(doc.format_at(b, 12).italic);
-        assert!(!doc.format_at(b, 2).italic);
+        // Enter at end of item 1 creates item 2 with sequential numbering "2.  "
+        let b2 = doc.split_block_at(b1, 10)?;
+        assert_eq!(
+            doc.resolved_prefixes(),
+            vec![Some("1.  ".to_string()), Some("2.  ".to_string())]
+        );
+
+        // Enter on empty item 2 exits the list cleanly in-place!
+        let stayed = doc.split_block_at(b2, 0)?;
+        assert_eq!(stayed, b2);
+        assert_eq!(doc.blocks.len(), 2);
+        assert_eq!(doc.effective_list_kind(1), ListKind::None);
+        assert_eq!(doc.resolved_prefixes(), vec![Some("1.  ".to_string()), None]);
         Ok(())
+    }
+
+    #[test]
+    fn table_block_operations_and_cell_editing() -> Result<(), CoreError> {
+        let mut doc = Document::new("d-tbl", "Tables", StyleSet::default_presets());
+        let _ = doc.push_paragraph("body", "Intro")?;
+        let tid = doc.insert_table_after(0, 2, 3, true);
+        let caret = doc.replace_table_cell_range(tid, 3, 0..0, "0 0")?;
+        assert_eq!(caret, 3);
+        assert_eq!(doc.blocks[1].cell_text(0), "Column 1");
+        assert_eq!(doc.blocks[1].cell_text(3), "0 0");
+
+        if let BlockKind::Table(tbl) = &mut doc.blocks[1].kind {
+            tbl.add_row();
+            tbl.add_col();
+            assert_eq!((tbl.rows, tbl.cols), (3, 4));
+            tbl.remove_row();
+            tbl.remove_col();
+            assert_eq!((tbl.rows, tbl.cols), (2, 3));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn word_boundary_navigation_table() {
+        let text = "each stage: mux_out => D";
+        let prev_cases = [
+            ("at zero", 0, 0),
+            ("from end", text.len(), 23),
+            ("across operator", 23, 20),
+            ("across word", 19, 12),
+            ("across colon", 12, 10),
+            ("first word", 4, 0),
+        ];
+        for (name, from, expected) in prev_cases {
+            assert_eq!(prev_word_boundary(text, from), expected, "prev: {name}");
+        }
+
+        let next_cases = [
+            ("from zero", 0, 4),
+            ("skip space into word", 4, 10),
+            ("punctuation token", 10, 11),
+            ("identifier with underscore", 11, 19),
+            ("at end", text.len(), text.len()),
+        ];
+        for (name, from, expected) in next_cases {
+            assert_eq!(next_word_boundary(text, from), expected, "next: {name}");
+        }
     }
 
     #[test]
@@ -1024,24 +1680,12 @@ mod tests {
         let _ = doc.push_paragraph("body", "Middle line")?;
         let _ = doc.push_paragraph("body", "Gamma delta")?;
 
-        let a = DocPos {
-            block_idx: 0,
-            offset: 6,
-        };
-        let b = DocPos {
-            block_idx: 2,
-            offset: 6,
-        };
+        let a = DocPos::at(0, 6);
+        let b = DocPos::at(2, 6);
         assert_eq!(doc.extract_doc_range(a, b), "beta\nMiddle line\nGamma ");
 
         let caret = doc.delete_doc_range(a, b);
-        assert_eq!(
-            caret,
-            DocPos {
-                block_idx: 0,
-                offset: 6
-            }
-        );
+        assert_eq!(caret, DocPos::at(0, 6));
         assert_eq!(doc.blocks.len(), 1);
         assert_eq!(doc.blocks[0].plain_text(), "Alpha delta");
         Ok(())
