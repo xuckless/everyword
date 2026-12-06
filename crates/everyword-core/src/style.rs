@@ -229,6 +229,7 @@ struct PresetRow {
     space_after_pt: f32,
     indent_pt: f32,
     text_rgb: u32,
+    align: TextAlign,
     next_style: Option<&'static str>,
 }
 
@@ -246,6 +247,7 @@ const DEFAULT_PRESETS: &[PresetRow] = &[
         space_after_pt: 12.0,
         indent_pt: 0.0,
         text_rgb: 0x111827,
+        align: TextAlign::Left,
         next_style: Some("body"),
     },
     PresetRow {
@@ -260,6 +262,7 @@ const DEFAULT_PRESETS: &[PresetRow] = &[
         space_after_pt: 6.0,
         indent_pt: 0.0,
         text_rgb: 0x111827,
+        align: TextAlign::Left,
         next_style: Some("body"),
     },
     PresetRow {
@@ -274,6 +277,7 @@ const DEFAULT_PRESETS: &[PresetRow] = &[
         space_after_pt: 4.0,
         indent_pt: 0.0,
         text_rgb: 0x111827,
+        align: TextAlign::Left,
         next_style: Some("body"),
     },
     PresetRow {
@@ -288,6 +292,7 @@ const DEFAULT_PRESETS: &[PresetRow] = &[
         space_after_pt: 3.0,
         indent_pt: 0.0,
         text_rgb: 0x1f2937,
+        align: TextAlign::Left,
         next_style: Some("body"),
     },
     PresetRow {
@@ -302,6 +307,7 @@ const DEFAULT_PRESETS: &[PresetRow] = &[
         space_after_pt: 8.0,
         indent_pt: 0.0,
         text_rgb: 0x111827,
+        align: TextAlign::Justify,
         next_style: None,
     },
     PresetRow {
@@ -316,6 +322,7 @@ const DEFAULT_PRESETS: &[PresetRow] = &[
         space_after_pt: 8.0,
         indent_pt: 18.0,
         text_rgb: 0x374151,
+        align: TextAlign::Justify,
         next_style: Some("body"),
     },
     PresetRow {
@@ -330,6 +337,7 @@ const DEFAULT_PRESETS: &[PresetRow] = &[
         space_after_pt: 10.0,
         indent_pt: 0.0,
         text_rgb: 0x111827,
+        align: TextAlign::Left,
         next_style: Some("body"),
     },
 ];
@@ -341,13 +349,13 @@ impl StyleSet {
         for row in DEFAULT_PRESETS {
             let mut decoration = BlockDecoration::default();
             if row.id == "quote" {
-                decoration.left_accent_rgb = Some(0xc4b5fd);
+                decoration.left_accent_rgb = Some(0x8b6cff);
                 decoration.left_accent_pt = 2.5;
-                decoration.padding_pt = 4.0;
+                decoration.padding_pt = 6.0;
             } else if row.id == "code" {
-                decoration.background_rgb = Some(0xf8fafc);
-                decoration.border_rgb = Some(0xe2e8f0);
-                decoration.border_pt = 1.0;
+                decoration.background_rgb = Some(0xf3f3ef);
+                decoration.border_rgb = None;
+                decoration.border_pt = 0.0;
                 decoration.padding_pt = 8.0;
             }
 
@@ -366,7 +374,7 @@ impl StyleSet {
                     space_before_pt: row.space_before_pt,
                     space_after_pt: row.space_after_pt,
                     text_rgb: row.text_rgb,
-                    align: TextAlign::Left,
+                    align: row.align,
                     indent_pt: row.indent_pt,
                     list_kind: ListKind::None,
                     drop_cap: false,
@@ -428,7 +436,7 @@ impl StyleSet {
             space_before_pt: 2.0,
             space_after_pt: 10.0,
             text_rgb: 0x111827,
-            align: TextAlign::Left,
+            align: TextAlign::Justify,
             indent_pt: 0.0,
             list_kind: ListKind::None,
             drop_cap: false,
