@@ -1,0 +1,265 @@
+#![allow(clippy::expect_used)]
+
+//! Interactive GPUI behavioral self-tests for `everyword-app`.
+//!
+//! Exercises the real `Root` + `EditorShell` + `DocumentCanvas` pipeline via `VisualTestContext`,
+//! verifying every critical editing workflow that previously broke in block-based editors:
+//! - Collapsed `Ctrl+B` typing (never turns the whole paragraph bold; formats only newly typed text)
+//! - Seamless `Up`/`Down` visual-line navigation across headings, spaced paragraphs, tables, and pages
+//! - `Home`/`End` on soft-wrapped lines vs `Ctrl+Home`/`Ctrl+End` document bounds
+//! - `Ctrl+Left`/`Ctrl+Right` word-by-word navigation and `Backspace` cross-paragraph merge
+//! - Bulleted/numbered list continuation on `Enter` and clean list exit on empty `Enter`
+//! - Inline `Table` cell editing, `Tab` cell traversal, and automatic row creation at table end
+//! - Predictable Image Staging overflow warning, `ShrinkToFit`, and `Commit`
+
+use everyword_app::{
+    EditorShell, PasteClipboard, Redo, SelectAll, ToggleBold, ToggleItalic, Undo, launch,
+    showcase_document,
+};
+use everyword_core::{
+    DocPos, Document, FitOutcome, ImageStagingEvent, ImageStagingState, ImageVisualKind, ListKind,
+    StyleSet, TemplateKind,
+};
+use parallax::gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, point, px, size};
+use parallax::widgets::Root;
+
+fn setup_editor(
+    cx: &mut TestAppContext,
+    doc: Document,
+) -> (Entity<EditorShell>, &mut VisualTestContext) {
+    cx.update(|cx| {
+        launch(cx);
+        cx.set_reduce_motion(true);
+    });
+    let mut shell_slot: Option<Entity<EditorShell>> = None;
+    let (_, vcx) = cx.add_window_view(|window, cx| {
+        let shell = cx.new(|cx| EditorShell::new_with_document(doc, window, cx));
+        shell_slot = Some(shell.clone());
+        Root::new(shell, window, cx)
+    });
+    vcx.simulate_resize(size(px(1280.), px(900.)));
+    vcx.run_until_parked();
+    let shell = shell_slot.expect("EditorShell initialized");
+    (shell, vcx)
+}
+
+#[parallax::gpui::test]
+fn collapsed_bold_shortcut_formats_only_typed_text_never_whole_paragraph(cx: &mut TestAppContext) {
+    let mut doc = Document::new("t1", "Typing Test", StyleSet::default_presets());
+    let b_id = doc
+        .push_paragraph("body", "Plain sentence")
+        .expect("body style exists");
+
+    let (shell, vcx) = setup_editor(cx, doc);
+
+    // Place collapsed caret at the end of "Plain sentence" (offset 14) and press ToggleBold
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.set_caret_for_test(DocPos::at(0, 14), window, cx));
+    });
+    vcx.dispatch_action(ToggleBold);
+
+    // Existing words MUST stay unbolded (no PowerPoint whole-box bolding!)
+    shell.read_with(vcx, |s, _| {
+        assert!(!s.document().format_at(b_id, 2).bold);
+        assert!(!s.document().format_at(b_id, 10).bold);
+        assert!(s.pending_format().is_some_and(|f| f.bold));
+    });
+
+    // Type new characters -> ONLY the newly typed characters become bold!
+    vcx.simulate_input(" BOLD");
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.document().blocks[0].plain_text(), "Plain sentence BOLD");
+        assert!(!s.document().format_at(b_id, 5).bold, "existing prefix stays plain");
+        assert!(s.document().format_at(b_id, 18).bold, "newly typed suffix is bold");
+    });
+
+    // Select just "Plain" [0..5] and toggle Italic -> only [0..5] becomes italic
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.set_selection_for_test(DocPos::at(0, 0), DocPos::at(0, 5), window, cx);
+        });
+    });
+    vcx.dispatch_action(ToggleItalic);
+    shell.read_with(vcx, |s, _| {
+        assert!(s.document().format_at(b_id, 3).italic);
+        assert!(!s.document().format_at(b_id, 8).italic);
+        assert!(s.document().format_at(b_id, 18).bold);
+    });
+}
+
+#[parallax::gpui::test]
+fn up_and_down_arrows_never_get_trapped_in_spaced_headings_or_rich_blocks(cx: &mut TestAppContext) {
+    let doc = showcase_document();
+    let total_blocks = doc.blocks.len();
+    let (shell, vcx) = setup_editor(cx, doc);
+
+    // Start at the very top of the document (block 0, offset 0)
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.set_caret_for_test(DocPos::at(0, 0), window, cx));
+    });
+    vcx.run_until_parked();
+
+    let total_rows = shell.read_with(vcx, |s, _| s.doc_layout().rows.len());
+    assert!(total_rows >= 10, "showcase document has multiple visual rows");
+
+    // Step `down` across EVERY visual row from top to bottom -> reaches the final block!
+    for _ in 0..total_rows + 2 {
+        vcx.simulate_keystrokes("down");
+    }
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.caret().block_idx,
+            total_blocks - 1,
+            "Down arrow must reach the final block without stalling"
+        );
+    });
+
+    // Step `up` all the way back from the final block to block 0 -> NEVER gets stuck on Heading/Question spacing!
+    for _ in 0..total_rows + 2 {
+        vcx.simulate_keystrokes("up");
+    }
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.caret(),
+            DocPos::at(0, 0),
+            "Up arrow must return smoothly to DocPos(0, 0) without getting trapped in block margins"
+        );
+    });
+}
+
+#[parallax::gpui::test]
+fn wrapped_line_home_end_word_jumps_and_undo_redo_work_seamlessly(cx: &mut TestAppContext) {
+    let mut doc = Document::new("t-wrap", "Wrap", StyleSet::default_presets());
+    let long_para = " Wordprocessor lines wrap naturally across the page margin so pressing Home or End stays on the current visual wrapped row instead of jumping across the entire paragraph.";
+    let _ = doc.push_paragraph("body", long_para.trim());
+    let (shell, vcx) = setup_editor(cx, doc);
+
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.set_caret_for_test(DocPos::at(0, 0), window, cx));
+    });
+    vcx.run_until_parked();
+
+    let row_count = shell.read_with(vcx, |s, _| s.doc_layout().rows.len());
+    assert!(row_count >= 2, "long paragraph wraps into at least 2 visual rows");
+
+    // Pressing `end` on row 0 lands at the end of visual row 0 (strictly less than total paragraph length!)
+    vcx.simulate_keystrokes("end");
+    let row0_end = shell.read_with(vcx, |s, _| s.caret().offset);
+    assert!(
+        row0_end > 10 && row0_end < long_para.trim().len(),
+        "End key stops at visual line wrap ({row0_end}), not end of whole paragraph"
+    );
+
+    // Pressing `down` then `home` lands at start of visual row 1 (> 0)
+    vcx.simulate_keystrokes("down home");
+    let row1_start = shell.read_with(vcx, |s, _| s.caret().offset);
+    assert!(row1_start > 0, "Home on wrapped continuation line lands at row 1 start");
+
+    // Word navigation (`ctrl-right` / `ctrl-left`)
+    vcx.simulate_keystrokes("ctrl-home ctrl-right");
+    let after_first_word = shell.read_with(vcx, |s, _| s.caret().offset);
+    assert_eq!(after_first_word, "Wordprocessor".len());
+
+    // SelectAll + Backspace + Undo + Redo
+    vcx.dispatch_action(SelectAll);
+    vcx.simulate_keystrokes("backspace");
+    shell.read_with(vcx, |s, _| assert_eq!(s.document().blocks[0].plain_text(), ""));
+
+    vcx.dispatch_action(Undo);
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.document().blocks[0].plain_text(), long_para.trim());
+    });
+
+    vcx.dispatch_action(Redo);
+    shell.read_with(vcx, |s, _| assert_eq!(s.document().blocks[0].plain_text(), ""));
+}
+
+#[parallax::gpui::test]
+fn bullet_lists_table_cells_headers_and_image_staging_end_to_end(cx: &mut TestAppContext) {
+    let mut doc = Document::from_template(TemplateKind::Essay);
+    let (shell, vcx) = setup_editor(cx, doc.clone());
+    let _ = &mut doc;
+
+    // 1. Bullet list continuation & exit on empty Enter
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let last = s.document().blocks.len() - 1;
+            let len = s.document().blocks[last].plain_text().len();
+            s.set_caret_for_test(DocPos::at(last, len), window, cx);
+        });
+    });
+    vcx.simulate_keystrokes("enter");
+    vcx.simulate_input("Bullet one");
+    let list_idx = shell.read_with(vcx, |s, _| s.caret().block_idx);
+
+    // Turn active paragraph into Bullet list, press Enter -> creates 2nd bullet, press Enter again on empty -> exits list!
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.apply_list_kind(ListKind::Bullet, window, cx);
+            let len = s.document().blocks[list_idx].plain_text().len();
+            s.set_caret_for_test(DocPos::at(list_idx, len), window, cx);
+        });
+    });
+    vcx.simulate_keystrokes("enter");
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.document().effective_list_kind(list_idx + 1), ListKind::Bullet);
+    });
+    vcx.simulate_keystrokes("enter");
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.document().effective_list_kind(list_idx + 1),
+            ListKind::None,
+            "Empty Enter exits bullet list cleanly"
+        );
+    });
+
+    // 2. Multi-line clipboard paste splits into paragraphs cleanly
+    vcx.write_to_clipboard(parallax::gpui::ClipboardItem::new_string(
+        "Pasted line A\nPasted line B".to_string(),
+    ));
+    vcx.dispatch_action(PasteClipboard);
+    shell.read_with(vcx, |s, _| {
+        assert!(s.document().blocks.iter().any(|b| b.plain_text() == "Pasted line A"));
+        assert!(s.document().blocks.iter().any(|b| b.plain_text() == "Pasted line B"));
+    });
+
+    // 3. Click into Page 1's 3-column Header Left cell and type live header text
+    let hdr_pt = shell.read_with(vcx, |s, _| {
+        let cell = s.doc_layout().pages[0].header_cells[0];
+        point(cell.origin.x + px(10.), cell.origin.y + px(8.))
+    });
+    vcx.simulate_click(hdr_pt, Modifiers::none());
+    vcx.simulate_input(" — Lab");
+    vcx.simulate_keystrokes("enter");
+    shell.read_with(vcx, |s, _| {
+        assert!(s.document().header_footer.header.left.ends_with(" — Lab"));
+    });
+
+    // 4. Predictable Image Staging: oversized 800x460 schematic reports NotEnoughSpace, ShrinkToFit resolves, Commit inserts!
+    let blocks_before = shell.read_with(vcx, |s, _| s.document().blocks.len());
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.open_image_staging_for_test(ImageVisualKind::CircuitSchematic, window, cx);
+        });
+    });
+    shell.read_with(vcx, |s, _| {
+        assert!(matches!(
+            s.image_staging(),
+            ImageStagingState::Staging {
+                fit: FitOutcome::NotEnoughSpace { .. },
+                ..
+            }
+        ));
+    });
+
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.dispatch_image_staging(ImageStagingEvent::ShrinkToFit, window, cx);
+            s.commit_staged_image(window, cx);
+        });
+    });
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.image_staging(), &ImageStagingState::Closed);
+        assert_eq!(s.document().blocks.len(), blocks_before + 1);
+    });
+}

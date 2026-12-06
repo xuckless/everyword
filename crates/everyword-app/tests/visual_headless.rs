@@ -1,0 +1,170 @@
+#![allow(clippy::expect_used)]
+
+//! Headless real-shaper visual layout & accessibility verification suite.
+//!
+//! Uses `HeadlessAppContext` backed by the host OS's real `PlatformTextSystem` (zero display
+//! server required) plus `VisualTestContext` accessibility inspection to verify:
+//! - Multi-page physical sheet geometry (`Page 1`, `Page 2`, ...), symmetric centering, and zoom scaling
+//! - 3-column Header & Footer cells strictly inside page top/bottom margins on every page
+//! - Every visual text row, table cell, code line, and figure strictly bounded inside `body_bounds`
+//! - Accessibility roles and labels for the unified Pages toolbar and `Style | Layout | More` inspector
+
+use everyword_app::{EditorShell, launch, showcase_document};
+use everyword_core::{Document, TemplateKind};
+use parallax::gpui::{
+    AppContext as _, HeadlessAppContext, TestAppContext, accesskit::Role, px, size,
+};
+use parallax::widgets::Root;
+
+#[test]
+fn headless_real_font_shaper_paginates_multi_page_document_without_margin_overflow() {
+    let platform =
+        parallax::platform::current_platform(true).expect("headless platform available");
+    let mut hcx = HeadlessAppContext::new(platform.text_system());
+
+    // Build a multi-section document with headings, tables, figures, lists, and code blocks
+    let mut doc = showcase_document();
+    for section in 2..=6 {
+        let _ = doc.push_paragraph("heading-1", format!("Section {section} — Timing Analysis"));
+        for p in 1..=4 {
+            let _ = doc.push_paragraph(
+                "body",
+                format!(
+                    "Paragraph {section}.{p}: Real font shaping measures glyph advances and wraps lines cleanly at page margins, flowing excess lines onto subsequent pages with zero overlap."
+                ),
+            );
+        }
+    }
+
+    hcx.update(|cx| {
+        launch(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let mut shell_slot = None;
+    let win = hcx
+        .open_window(size(px(1280.), px(900.)), |window, cx| {
+            let shell = cx.new(|cx| EditorShell::new_with_document(doc, window, cx));
+            shell_slot = Some(shell.clone());
+            cx.new(|cx| Root::new(shell, window, cx))
+        })
+        .expect("headless window opened");
+
+    hcx.run_until_parked();
+    let _ = hcx.update_window(win.into(), |_, window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    hcx.run_until_parked();
+
+    let shell = shell_slot.expect("shell entity");
+    hcx.read_entity(&shell, |s, _| {
+        let layout = s.doc_layout();
+        assert!(
+            layout.pages.len() >= 2,
+            "Multi-section document must paginate into >= 2 sheets, got {}",
+            layout.pages.len()
+        );
+
+        // Verify strictly increasing non-overlapping page sheets and 3-col headers/footers on every page
+        for (i, page) in layout.pages.iter().enumerate() {
+            assert!(page.sheet_bounds.size.width > px(500.));
+            assert!(page.sheet_bounds.size.height > px(700.));
+            if i > 0 {
+                let prev = &layout.pages[i - 1];
+                let prev_bottom = prev.sheet_bounds.origin.y + prev.sheet_bounds.size.height;
+                assert!(
+                    page.sheet_bounds.origin.y >= prev_bottom + px(20.),
+                    "Page {} must sit below Page {} with visible dark workspace gap",
+                    i + 1,
+                    i
+                );
+            }
+
+            // 3 header cellssit above `body_bounds`, 3 footer cells sit below `body_bounds`
+            for col in 0..3 {
+                let hc = page.header_cells[col];
+                let fc = page.footer_cells[col];
+                assert!(
+                    hc.origin.y + hc.size.height <= page.body_bounds.origin.y + px(1.),
+                    "Header col {col} on page {i} must stay in top margin"
+                );
+                assert!(
+                    fc.origin.y >= page.body_bounds.origin.y + page.body_bounds.size.height - px(1.),
+                    "Footer col {col} on page {i} must stay in bottom margin"
+                );
+                if col > 0 {
+                    let prev_hc = page.header_cells[col - 1];
+                    assert!(
+                        hc.origin.x >= prev_hc.origin.x + prev_hc.size.width,
+                        "Header columns must not overlap horizontally"
+                    );
+                }
+            }
+        }
+
+        // Verify EVERY visual row across the entire document stays strictly inside its page's body_bounds!
+        assert!(!layout.rows.is_empty());
+        for (r_idx, row) in layout.rows.iter().enumerate() {
+            let page = &layout.pages[row.page_idx];
+            let body_top = page.body_bounds.origin.y - px(1.);
+            let body_bot = page.body_bounds.origin.y + page.body_bounds.size.height + px(2.);
+            assert!(
+                row.row_bounds.origin.y >= body_top,
+                "Row {r_idx} overflowed top body margin on page {}",
+                row.page_idx
+            );
+            assert!(
+                row.row_bounds.origin.y + row.row_bounds.size.height <= body_bot,
+                "Row {r_idx} overflowed bottom body margin into footer on page {}",
+                row.page_idx
+            );
+        }
+    });
+}
+
+#[parallax::gpui::test]
+fn accessibility_tree_exposes_pages_toolbar_and_inspector_controls(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        launch(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (_, vcx) = cx.add_window_view(|window, cx| {
+        let doc = Document::from_template(TemplateKind::Essay);
+        let shell = cx.new(|cx| EditorShell::new_with_document(doc, window, cx));
+        Root::new(shell, window, cx)
+    });
+    vcx.simulate_resize(size(px(1280.), px(900.)));
+    vcx.simulate_accessibility_activation();
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let updates = vcx.a11y_tree_updates();
+    assert!(!updates.is_empty(), "accessibility tree emitted updates");
+
+    let all_labels: Vec<String> = updates
+        .iter()
+        .flat_map(|u| u.nodes.iter())
+        .filter_map(|(_, n)| n.label().map(str::to_string))
+        .collect();
+
+    for expected in [
+        "Close window",
+        "Insert and stage figure",
+        "Choose paragraph style",
+        "Format inspector tabs",
+        "Font size in points",
+        "Paragraph alignment",
+        "Drop Cap",
+    ] {
+        assert!(
+            all_labels.iter().any(|l| l.contains(expected)),
+            "Expected accessible control '{expected}' in tree; found labels: {all_labels:?}"
+        );
+    }
+
+    let has_spinbutton = updates
+        .iter()
+        .flat_map(|u| u.nodes.iter())
+        .any(|(_, n)| n.role() == Role::SpinButton);
+    assert!(has_spinbutton, "Expected Parallax SpinButton nodes in accessibility tree");
+}

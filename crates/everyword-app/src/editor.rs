@@ -1,36 +1,47 @@
-//! Continuous Word-Processor document canvas (`DocumentCanvas`).
+//! Multi-page paginated Word-Processor canvas (`DocumentCanvas`) with flat visual-line navigation.
 //!
-//! Renders the entire document body as ONE seamless flowing page of typography (like Apple Pages
-//! and Google Docs) — no PowerPoint boxes or per-block selection frames. Supports:
-//! - Real resolved system fonts (`FontFamilies::resolve`) with zero missing-font fallbacks
-//! - Mixed inline runs (**bold**, *italic*, <u>underline</u>, <s>strikethrough</s>, `inline code`)
-//! - Continuous cross-paragraph click, drag-select, double-click word select, and IME input.
+//! Renders physical pages (`US Letter` / `A4` scaled by zoom) with 3-column headers & footers on
+//! every page, mid-paragraph line-level page breaks, character-level inline formatting, bulleted
+//! & numbered lists, inline-editable tables, syntax-highlighted code blocks, and predictable images.
 
 use std::ops::Range;
 use std::sync::Arc;
 
 use everyword_core::{
-    Block, BlockKind, DocPos, Document, FontWeight, StyleDef, StyleId, TextAlign as CoreAlign,
+    Block, BlockKind, CharacterStyle, DocPos, Document, FontWeight, HeaderFooter, ImageVisualKind,
+    InlineRun, StyleDef, StyleId, TextAlign as CoreAlign, highlight_code_line,
 };
 use parallax::gpui::{
-    App, Bounds, Element, ElementId, ElementInputHandler, Entity, FocusHandle, Font, FontStyle,
-    FontWeight as GpuiFontWeight, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels,
-    Point, SharedString, Size, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle,
-    Window, WrappedLine, fill, point, px, rgb, size,
+    App, BorderStyle, Bounds, BoxShadow, Corners, Edges, Element, ElementId, ElementInputHandler,
+    Entity, FocusHandle, Font, FontStyle, FontWeight as GpuiFontWeight, GlobalElementId, Hsla,
+    InspectorElementId, LayoutId, PathBuilder, Pixels, Point, SharedString, ShapedLine, Size,
+    StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, quad,
+    rgb, size, transparent_black,
 };
 
-use crate::EditorShell;
+use crate::theme::ChromeColors;
+use crate::{BandSlot, EditTarget, EditorShell};
 
-/// Resolved real system font families discovered from `cx.text_system().all_font_names()`.
+/// Installed system fonts resolved once at startup for zero-fallback shaping and Font `Select`.
 #[derive(Debug, Clone)]
-pub struct FontFamilies {
+pub struct FontCatalog {
+    pub serif: SharedString,
     pub sans: SharedString,
     pub mono: SharedString,
+    /// `(canonical_key, display_label)` pairs offered in the Inspector Font dropdown.
+    pub choices: Vec<(String, String)>,
 }
 
-impl FontFamilies {
-    /// Picks the best installed sans-serif and monospace fonts on this host OS.
+impl FontCatalog {
     pub fn resolve(cx: &App) -> Self {
+        const SERIF_CANDIDATES: &[&str] = &[
+            "Times New Roman",
+            "Liberation Serif",
+            "Noto Serif",
+            "DejaVu Serif",
+            "Georgia",
+            "FreeSerif",
+        ];
         const SANS_CANDIDATES: &[&str] = &[
             "Inter",
             "SF Pro Text",
@@ -44,6 +55,7 @@ impl FontFamilies {
             "JetBrains Mono",
             "SF Mono",
             "Cascadia Code",
+            "Fira Code",
             "Noto Sans Mono",
             "DejaVu Sans Mono",
             "Liberation Mono",
@@ -63,138 +75,483 @@ impl FontFamilies {
                 .unwrap_or_else(|| SharedString::from(fallback))
         };
 
+        let serif = pick(SERIF_CANDIDATES, "Noto Serif");
+        let sans = pick(SANS_CANDIDATES, "Noto Sans");
+        let mono = pick(MONO_CANDIDATES, "Noto Sans Mono");
+
+        let mut choices = vec![
+            ("Serif".to_string(), format!("{serif} (Serif)")),
+            ("Sans".to_string(), format!("{sans} (Sans)")),
+            ("Monospace".to_string(), format!("{mono} (Mono)")),
+        ];
+
+        for extra in [
+            "Times New Roman",
+            "Georgia",
+            "Inter",
+            "Noto Serif",
+            "Noto Sans",
+            "Liberation Serif",
+            "Liberation Sans",
+            "DejaVu Serif",
+            "DejaVu Sans",
+            "Ubuntu",
+            "JetBrains Mono",
+        ] {
+            if installed.iter().any(|f| f == extra)
+                && !choices.iter().any(|(k, _)| k == extra)
+            {
+                choices.push((extra.to_string(), extra.to_string()));
+            }
+        }
+
         Self {
-            sans: pick(SANS_CANDIDATES, "Noto Sans"),
-            mono: pick(MONO_CANDIDATES, "Noto Sans Mono"),
+            serif,
+            sans,
+            mono,
+            choices,
+        }
+    }
+
+    pub fn family_for(&self, requested: &str) -> SharedString {
+        match requested {
+            "Serif" => self.serif.clone(),
+            "Sans" | "System" | "" => self.sans.clone(),
+            "Monospace" => self.mono.clone(),
+            exact => {
+                if self.choices.iter().any(|(k, _)| k == exact) {
+                    SharedString::from(exact.to_string())
+                } else if exact.contains("Serif") || exact.contains("Times") {
+                    self.serif.clone()
+                } else if exact.contains("Mono") || exact.contains("Code") {
+                    self.mono.clone()
+                } else {
+                    self.sans.clone()
+                }
+            }
         }
     }
 }
 
-/// Cached continuous layout for every paragraph on the page.
+/// Geometry of one physical page on the dark workspace.
+#[derive(Clone)]
+pub struct PageVisual {
+    pub page_idx: usize,
+    pub sheet_bounds: Bounds<Pixels>,
+    pub body_bounds: Bounds<Pixels>,
+    pub header_cells: [Bounds<Pixels>; 3],
+    pub footer_cells: [Bounds<Pixels>; 3],
+}
+
+/// One cell inside a rendered table row.
+#[derive(Clone)]
+pub struct TableCellVisual {
+    pub cell_idx: usize,
+    pub cell_bounds: Bounds<Pixels>,
+    pub text_origin: Point<Pixels>,
+    pub text_len: usize,
+    pub line_height: Pixels,
+    pub shaped: Arc<ShapedLine>,
+}
+
+/// Visual payload for a single row in the flat document line index.
+#[derive(Clone)]
+pub enum VisualRowKind {
+    Text {
+        text_origin: Point<Pixels>,
+        text_width: Pixels,
+        align: CoreAlign,
+        text_start: usize,
+        text_len: usize,
+        has_trailing_wrap_space: bool,
+        shaped: Arc<ShapedLine>,
+        marker: Option<(Point<Pixels>, Arc<ShapedLine>)>,
+        code_gutter_num: Option<(Point<Pixels>, Arc<ShapedLine>)>,
+    },
+    TableRow {
+        cols: Vec<TableCellVisual>,
+        is_header: bool,
+    },
+    Image {
+        image_bounds: Bounds<Pixels>,
+        visual: ImageVisualKind,
+        caption: Option<(Point<Pixels>, Arc<ShapedLine>)>,
+    },
+    Divider {
+        y_mid: Pixels,
+        x_start: Pixels,
+        width: Pixels,
+    },
+}
+
+/// One visual row in reading order across the entire multi-page document.
+#[derive(Clone)]
+pub struct VisualRow {
+    pub block_idx: usize,
+    pub page_idx: usize,
+    pub row_bounds: Bounds<Pixels>,
+    pub line_height: Pixels,
+    pub doc_start: DocPos,
+    pub doc_end: DocPos,
+    pub is_soft_wrapped: bool,
+    pub kind: VisualRowKind,
+}
+
+/// Background/border decoration painted behind a contiguous slice of rows on one page.
+#[derive(Clone)]
+pub struct BlockSliceDecoration {
+    pub bounds: Bounds<Pixels>,
+    pub background_rgb: Option<u32>,
+    pub left_accent: Option<(u32, f32)>,
+    pub border: Option<(u32, f32)>,
+    pub code_badge: Option<(Point<Pixels>, Arc<ShapedLine>)>,
+}
+
+/// Complete cached multi-page layout used for painting, hit-testing, and keyboard navigation.
 #[derive(Clone, Default)]
 pub struct DocumentLayout {
     pub bounds: Bounds<Pixels>,
-    pub blocks: Vec<BlockVisual>,
-}
-
-#[derive(Clone)]
-pub struct BlockVisual {
-    pub block_idx: usize,
-    pub outer_bounds: Bounds<Pixels>,
-    pub text_bounds: Bounds<Pixels>,
-    pub line_height: Pixels,
-    pub lines: Vec<ShapedSegment>,
-}
-
-#[derive(Clone)]
-pub struct ShapedSegment {
-    pub text_start: usize,
-    pub text_len: usize,
-    pub prefix_offset: usize,
-    pub origin_y: Pixels,
-    pub wrapped: Arc<WrappedLine>,
+    pub scale: f32,
+    pub pages: Vec<PageVisual>,
+    pub rows: Vec<VisualRow>,
+    pub decorations: Vec<BlockSliceDecoration>,
 }
 
 impl DocumentLayout {
-    /// Hit-tests ANY window-space point on the paper into a continuous [`DocPos`].
-    /// Clicking below the last paragraph places the caret at the very end of the document.
-    pub fn pos_for_point(&self, pos: Point<Pixels>) -> DocPos {
-        if self.blocks.is_empty() {
-            return DocPos::default();
-        }
-        let block = self
-            .blocks
-            .iter()
-            .find(|b| pos.y < b.outer_bounds.origin.y + b.outer_bounds.size.height)
-            .unwrap_or_else(|| &self.blocks[self.blocks.len() - 1]);
+    pub fn page_count(&self) -> usize {
+        self.pages.len().max(1)
+    }
 
-        if block.lines.is_empty() {
-            return DocPos {
-                block_idx: block.block_idx,
-                offset: 0,
+    /// Remaining vertical points on the page containing `pos` (used for predictable image fit checks).
+    pub fn remaining_page_space_pt(&self, pos: DocPos, doc: &Document) -> everyword_core::SpaceBudget {
+        let scale = self.scale.max(0.25);
+        let available_width_pt = doc.page_setup.content_width_pt();
+        let (row_idx, _, _) = self.locate_caret(pos);
+        let Some(row) = self.rows.get(row_idx) else {
+            return everyword_core::SpaceBudget {
+                available_width_pt,
+                remaining_height_pt: doc.page_setup.content_height_pt(),
             };
-        }
-
-        // Clicking below the last block's text snaps to the end of the document.
-        if block.block_idx == self.blocks.len() - 1
-            && pos.y > block.text_bounds.origin.y + block.text_bounds.size.height
-        {
-            let last = &block.lines[block.lines.len() - 1];
-            return DocPos {
-                block_idx: block.block_idx,
-                offset: last.text_start + last.text_len,
-            };
-        }
-
-        let local_x = (pos.x - block.text_bounds.origin.x).max(px(0.));
-        let local_y = pos.y - block.text_bounds.origin.y;
-        let seg = block
-            .lines
-            .iter()
-            .find(|s| local_y < s.origin_y + s.wrapped.size(block.line_height).height)
-            .unwrap_or_else(|| &block.lines[block.lines.len() - 1]);
-
-        let rel = point(local_x, (local_y - seg.origin_y).max(px(0.)));
-        let raw_idx = match seg.wrapped.closest_index_for_position(rel, block.line_height) {
-            Ok(i) | Err(i) => i,
         };
-        let editable = raw_idx.saturating_sub(seg.prefix_offset).min(seg.text_len);
-        DocPos {
-            block_idx: block.block_idx,
-            offset: seg.text_start + editable,
+        let Some(page) = self.pages.get(row.page_idx) else {
+            return everyword_core::SpaceBudget {
+                available_width_pt,
+                remaining_height_pt: doc.page_setup.content_height_pt(),
+            };
+        };
+        let bottom = page.body_bounds.origin.y + page.body_bounds.size.height;
+        let used_bottom = row.row_bounds.origin.y + row.row_bounds.size.height;
+        let rem_px = (bottom - used_bottom).max(px(40.));
+        everyword_core::SpaceBudget {
+            available_width_pt,
+            remaining_height_pt: (rem_px.as_f32() / scale).max(40.0),
         }
     }
 
-    /// Returns `(caret_top_left, line_height)` for a continuous [`DocPos`].
-    pub fn caret_geometry(&self, pos: DocPos) -> (Point<Pixels>, Pixels) {
-        let Some(block) = self.blocks.get(pos.block_idx) else {
-            return (self.bounds.origin, px(18.));
-        };
-        let Some(seg) = block
-            .lines
-            .iter()
-            .find(|s| pos.offset <= s.text_start + s.text_len)
-            .or_else(|| block.lines.last())
-        else {
-            return (block.text_bounds.origin, block.line_height);
-        };
-        let local_idx =
-            (pos.offset.saturating_sub(seg.text_start)).min(seg.text_len) + seg.prefix_offset;
-        let rel = seg
-            .wrapped
-            .position_for_index(local_idx, block.line_height)
-            .unwrap_or(point(px(0.), px(0.)));
-        (
-            point(
-                block.text_bounds.origin.x + rel.x,
-                block.text_bounds.origin.y + seg.origin_y + rel.y,
+    /// Checks whether `pt` hits a 3-column header or footer cell on any page.
+    pub fn band_slot_for_point(&self, pt: Point<Pixels>) -> Option<(usize, BandSlot)> {
+        let header_slots = [
+            BandSlot::HeaderLeft,
+            BandSlot::HeaderCenter,
+            BandSlot::HeaderRight,
+        ];
+        let footer_slots = [
+            BandSlot::FooterLeft,
+            BandSlot::FooterCenter,
+            BandSlot::FooterRight,
+        ];
+        for page in &self.pages {
+            for (col, slot) in header_slots.into_iter().enumerate() {
+                if page.header_cells[col].contains(&pt) {
+                    return Some((page.page_idx, slot));
+                }
+            }
+            for (col, slot) in footer_slots.into_iter().enumerate() {
+                if page.footer_cells[col].contains(&pt) {
+                    return Some((page.page_idx, slot));
+                }
+            }
+        }
+        None
+    }
+
+    /// Maps ANY window-space point onto the nearest [`VisualRow`] and exact character [`DocPos`].
+    pub fn pos_for_point(&self, pt: Point<Pixels>) -> DocPos {
+        if self.rows.is_empty() {
+            return DocPos::default();
+        }
+
+        // Pick the visual row with minimum vertical distance to `pt.y`.
+        let mut best_idx = 0usize;
+        let mut best_dist = f32::MAX;
+        for (idx, row) in self.rows.iter().enumerate() {
+            let top = row.row_bounds.origin.y.as_f32();
+            let bot = top + row.row_bounds.size.height.as_f32();
+            let py = pt.y.as_f32();
+            let dist = if py < top {
+                top - py
+            } else if py > bot {
+                py - bot
+            } else {
+                0.0
+            };
+            if dist < best_dist {
+                best_dist = dist;
+                best_idx = idx;
+                if dist == 0.0 {
+                    break;
+                }
+            }
+        }
+
+        // Clicking well below the final row snaps cleanly to the end of the document.
+        if best_idx + 1 == self.rows.len() {
+            let last = &self.rows[best_idx];
+            let bot = last.row_bounds.origin.y + last.row_bounds.size.height;
+            if pt.y > bot + last.line_height * 0.5 && !matches!(last.kind, VisualRowKind::TableRow { .. })
+            {
+                return last.doc_end;
+            }
+        }
+
+        Self::pos_in_row_at_x(&self.rows[best_idx], pt.x)
+    }
+
+    fn pos_in_row_at_x(row: &VisualRow, x: Pixels) -> DocPos {
+        match &row.kind {
+            VisualRowKind::Text {
+                text_origin,
+                text_width,
+                align,
+                text_start,
+                text_len,
+                has_trailing_wrap_space,
+                shaped,
+                ..
+            } => {
+                let draw_x = aligned_x(text_origin.x, *text_width, shaped.width, *align);
+                let rel_x = (x - draw_x).max(px(0.));
+                let raw = shaped.closest_index_for_x(rel_x).min(*text_len);
+                let max_local = if row.is_soft_wrapped && *has_trailing_wrap_space {
+                    text_len.saturating_sub(1)
+                } else {
+                    *text_len
+                };
+                DocPos::at(row.block_idx, text_start + raw.min(max_local))
+            }
+            VisualRowKind::TableRow { cols, .. } => {
+                let Some(first) = cols.first() else {
+                    return row.doc_start;
+                };
+                let cell = cols
+                    .iter()
+                    .find(|c| x <= c.cell_bounds.origin.x + c.cell_bounds.size.width)
+                    .unwrap_or_else(|| cols.last().unwrap_or(first));
+                let rel_x = (x - cell.text_origin.x).max(px(0.));
+                let off = cell.shaped.closest_index_for_x(rel_x).min(cell.text_len);
+                DocPos::cell(row.block_idx, cell.cell_idx, off)
+            }
+            VisualRowKind::Image { image_bounds, .. } => {
+                let mid = image_bounds.origin.x + image_bounds.size.width * 0.5;
+                if x < mid { row.doc_start } else { row.doc_end }
+            }
+            VisualRowKind::Divider { .. } => row.doc_start,
+        }
+    }
+
+    /// Locates `(row_index, caret_top_left, line_height)` for `pos`.
+    pub fn locate_caret(&self, pos: DocPos) -> (usize, Point<Pixels>, Pixels) {
+        if self.rows.is_empty() {
+            return (0, self.bounds.origin, px(18.));
+        }
+
+        let mut chosen_idx = self.rows.len() - 1;
+        for (idx, row) in self.rows.iter().enumerate() {
+            if row.block_idx < pos.block_idx {
+                continue;
+            }
+            if row.block_idx > pos.block_idx {
+                chosen_idx = idx.saturating_sub(1);
+                break;
+            }
+            match &row.kind {
+                VisualRowKind::TableRow { cols, .. } => {
+                    if cols.iter().any(|c| c.cell_idx == pos.cell_idx) {
+                        chosen_idx = idx;
+                        break;
+                    }
+                    if cols.last().is_some_and(|c| pos.cell_idx > c.cell_idx) {
+                        continue;
+                    }
+                    chosen_idx = idx;
+                    break;
+                }
+                _ => {
+                    let in_row = if row.is_soft_wrapped {
+                        pos.offset < row.doc_end.offset
+                    } else {
+                        pos.offset <= row.doc_end.offset
+                    };
+                    if in_row {
+                        chosen_idx = idx;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let row = &self.rows[chosen_idx];
+        match &row.kind {
+            VisualRowKind::Text {
+                text_origin,
+                text_width,
+                align,
+                text_start,
+                text_len,
+                shaped,
+                ..
+            } => {
+                let local = pos.offset.saturating_sub(*text_start).min(*text_len);
+                let draw_x = aligned_x(text_origin.x, *text_width, shaped.width, *align);
+                let dx = shaped.x_for_index(local);
+                (
+                    chosen_idx,
+                    point(draw_x + dx, text_origin.y),
+                    row.line_height,
+                )
+            }
+            VisualRowKind::TableRow { cols, .. } => {
+                if let Some(cell) = cols
+                    .iter()
+                    .find(|c| c.cell_idx == pos.cell_idx)
+                    .or_else(|| cols.first())
+                {
+                    let dx = cell.shaped.x_for_index(pos.offset.min(cell.text_len));
+                    (
+                        chosen_idx,
+                        point(cell.text_origin.x + dx, cell.text_origin.y),
+                        cell.line_height,
+                    )
+                } else {
+                    (chosen_idx, row.row_bounds.origin, row.line_height)
+                }
+            }
+            VisualRowKind::Image { image_bounds, .. } => {
+                let x = if pos.offset == 0 {
+                    image_bounds.origin.x
+                } else {
+                    image_bounds.origin.x + image_bounds.size.width
+                };
+                (
+                    chosen_idx,
+                    point(x, image_bounds.origin.y),
+                    image_bounds.size.height.min(px(28.)),
+                )
+            }
+            VisualRowKind::Divider { x_start, y_mid, .. } => (
+                chosen_idx,
+                point(*x_start, *y_mid - px(8.)),
+                px(16.),
             ),
-            block.line_height,
-        )
+        }
     }
 
     pub fn caret_bounds(&self, pos: DocPos) -> Bounds<Pixels> {
-        let (origin, lh) = self.caret_geometry(pos);
+        let (_, origin, lh) = self.locate_caret(pos);
         Bounds::new(origin, size(px(2.), lh))
+    }
+
+    /// Moves one visual line up (`dir = -1`) or down (`dir = +1`), preserving horizontal `preferred_x`
+    /// across wrapped lines, paragraphs, lists, code blocks, tables, and page breaks.
+    pub fn move_vertical(
+        &self,
+        current: DocPos,
+        dir: i32,
+        preferred_x: Option<Pixels>,
+    ) -> (DocPos, Pixels) {
+        if self.rows.is_empty() {
+            return (current, px(0.));
+        }
+        let (row_idx, caret_pt, _) = self.locate_caret(current);
+        let target_x = preferred_x.unwrap_or(caret_pt.x);
+
+        let next_idx = if dir < 0 {
+            if row_idx == 0 {
+                return (self.rows[0].doc_start, target_x);
+            }
+            row_idx - 1
+        } else {
+            if row_idx + 1 >= self.rows.len() {
+                return (self.rows[row_idx].doc_end, target_x);
+            }
+            row_idx + 1
+        };
+
+        let next_pos = Self::pos_in_row_at_x(&self.rows[next_idx], target_x);
+        (next_pos, target_x)
+    }
+
+    /// Start and end [`DocPos`] of the visual wrapped line (or table cell) containing `pos`.
+    pub fn visual_line_endpoints(&self, pos: DocPos) -> (DocPos, DocPos) {
+        if self.rows.is_empty() {
+            return (pos, pos);
+        }
+        let (row_idx, _, _) = self.locate_caret(pos);
+        let row = &self.rows[row_idx];
+        match &row.kind {
+            VisualRowKind::Text {
+                text_start,
+                text_len,
+                has_trailing_wrap_space,
+                ..
+            } => {
+                let end_local = if row.is_soft_wrapped && *has_trailing_wrap_space {
+                    text_len.saturating_sub(1)
+                } else {
+                    *text_len
+                };
+                (
+                    DocPos::at(row.block_idx, *text_start),
+                    DocPos::at(row.block_idx, *text_start + end_local),
+                )
+            }
+            VisualRowKind::TableRow { cols, .. } => {
+                if let Some(cell) = cols.iter().find(|c| c.cell_idx == pos.cell_idx) {
+                    (
+                        DocPos::cell(row.block_idx, cell.cell_idx, 0),
+                        DocPos::cell(row.block_idx, cell.cell_idx, cell.text_len),
+                    )
+                } else {
+                    (row.doc_start, row.doc_end)
+                }
+            }
+            _ => (row.doc_start, row.doc_end),
+        }
     }
 }
 
-/// One continuous GPUI `Element` rendering the entire flowing document on paper.
+/// Multi-page GPUI `Element` rendering all pages, 3-column headers/footers, and body content.
 pub struct DocumentCanvas {
     pub shell: Entity<EditorShell>,
     pub focus_handle: FocusHandle,
     pub document: Document,
-    pub fonts: FontFamilies,
-    pub is_focused: bool,
+    pub fonts: FontCatalog,
+    pub zoom_percent: u16,
+    pub edit_target: EditTarget,
+    pub band_caret: usize,
+    pub hovered_band: Option<(usize, BandSlot)>,
+    pub show_caret: bool,
     pub sel_start: DocPos,
     pub sel_end: DocPos,
     pub selection_color: Hsla,
     pub caret_color: Hsla,
 }
 
+type ShapedBandPair = ([Arc<ShapedLine>; 3], [Arc<ShapedLine>; 3]);
+
 pub struct CanvasPrepaint {
     layout: DocumentLayout,
-    styles: Vec<StyleDef>,
+    band_lines: Vec<ShapedBandPair>,
 }
 
 impl Element for DocumentCanvas {
@@ -218,6 +575,7 @@ impl Element for DocumentCanvas {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let doc = self.document.clone();
         let fonts = self.fonts.clone();
+        let scale = (f32::from(self.zoom_percent) / 100.0).clamp(0.5, 2.5);
 
         let mut layout_style = Style::default();
         layout_style.size.width = parallax::gpui::relative(1.).into();
@@ -225,29 +583,30 @@ impl Element for DocumentCanvas {
         let layout_id = window.request_measured_layout(
             layout_style,
             move |known_dimensions, available_space, window, _cx| {
-                let width = known_dimensions
+                let avail_w = known_dimensions
                     .width
                     .or(match available_space.width {
                         parallax::gpui::AvailableSpace::Definite(w) => Some(w),
                         _ => None,
                     })
-                    .unwrap_or(px(500.))
-                    .max(px(120.));
-                let (layout, _) = build_document_layout(
+                    .unwrap_or(px(820.));
+                let page_w = px(doc.page_setup.width_pt * scale);
+                let width = avail_w.max(page_w + px(48.));
+                let layout = build_document_layout(
                     &doc,
                     &fonts,
-                    Bounds::new(point(px(0.), px(0.)), size(width, px(640.))),
+                    scale,
+                    Bounds::new(point(px(0.), px(0.)), size(width, px(900.))),
                     window,
                 );
-                let content_h = layout
-                    .blocks
+                let total_h = layout
+                    .pages
                     .last()
-                    .map(|b| b.outer_bounds.origin.y + b.outer_bounds.size.height)
-                    .unwrap_or(px(400.))
-                    .max(px(620.));
+                    .map(|p| p.sheet_bounds.origin.y + p.sheet_bounds.size.height + px(36.))
+                    .unwrap_or(px(900.));
                 Size {
                     width,
-                    height: content_h,
+                    height: total_h,
                 }
             },
         );
@@ -263,12 +622,24 @@ impl Element for DocumentCanvas {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let (layout, styles) = build_document_layout(&self.document, &self.fonts, bounds, window);
+        let scale = (f32::from(self.zoom_percent) / 100.0).clamp(0.5, 2.5);
+        let layout = build_document_layout(&self.document, &self.fonts, scale, bounds, window);
+        let total_pages = layout.page_count();
+        let band_lines = shape_all_band_lines(
+            &self.document.header_footer,
+            &self.fonts,
+            scale,
+            total_pages,
+            self.edit_target,
+            window,
+        );
+
         let cached = layout.clone();
         self.shell.update(cx, |shell, _| {
             shell.doc_layout = cached;
         });
-        CanvasPrepaint { layout, styles }
+
+        CanvasPrepaint { layout, band_lines }
     }
 
     fn paint(
@@ -287,111 +658,497 @@ impl Element for DocumentCanvas {
             cx,
         );
 
-        let has_selection = self.sel_start < self.sel_end;
+        let scale = prepaint.layout.scale;
+        let band_lh = px((15.0 * scale).max(12.0));
+        let paper_bg: Hsla = rgb(ChromeColors::PAPER_BG).into();
+        let paper_border: Hsla = rgb(ChromeColors::PAPER_BORDER).into();
+        let purple: Hsla = rgb(ChromeColors::PURPLE_ACTIVE).into();
 
-        for (visual, style) in prepaint.layout.blocks.iter().zip(&prepaint.styles) {
-            let block = &self.document.blocks[visual.block_idx];
+        // 1. Paint crisp physical paper sheets + 3-column headers & footers on EVERY page
+        for (page, (hdr_shaped, ftr_shaped)) in
+            prepaint.layout.pages.iter().zip(&prepaint.band_lines)
+        {
+            window.paint_drop_shadows(
+                page.sheet_bounds,
+                Corners::all(px(2.)),
+                Default::default(),
+                &[BoxShadow {
+                    color: Hsla {
+                        h: 0.0,
+                        s: 0.0,
+                        l: 0.0,
+                        a: 0.42,
+                    },
+                    offset: point(px(0.), px(6.)),
+                    blur_radius: px(20.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }],
+            );
+            window.paint_quad(quad(
+                page.sheet_bounds,
+                Corners::all(px(2.)),
+                paper_bg,
+                Edges::all(px(1.)),
+                paper_border,
+                BorderStyle::Solid,
+            ));
 
-            // 1. Optional style decoration (only when the style explicitly defines tint/accent/border)
-            if let Some(bg) = style.decoration.background_rgb {
-                window.paint_quad(fill(visual.outer_bounds, rgb(bg)));
+            paint_band_cells(
+                &page.header_cells,
+                hdr_shaped,
+                [
+                    BandSlot::HeaderLeft,
+                    BandSlot::HeaderCenter,
+                    BandSlot::HeaderRight,
+                ],
+                page.page_idx,
+                band_lh,
+                self.edit_target,
+                self.hovered_band,
+                self.band_caret,
+                self.show_caret,
+                purple,
+                window,
+                cx,
+            );
+            paint_band_cells(
+                &page.footer_cells,
+                ftr_shaped,
+                [
+                    BandSlot::FooterLeft,
+                    BandSlot::FooterCenter,
+                    BandSlot::FooterRight,
+                ],
+                page.page_idx,
+                band_lh,
+                self.edit_target,
+                self.hovered_band,
+                self.band_caret,
+                self.show_caret,
+                purple,
+                window,
+                cx,
+            );
+        }
+
+        // 2. Paint optional block decorations (code block surface, quote bar, callout tint)
+        for deco in &prepaint.layout.decorations {
+            if let Some(bg_hex) = deco.background_rgb {
+                window.paint_quad(quad(
+                    deco.bounds,
+                    Corners::all(px(4.)),
+                    rgb(bg_hex),
+                    Edges::all(px(0.)),
+                    transparent_black(),
+                    BorderStyle::Solid,
+                ));
             }
-            if let Some(accent) = style.decoration.left_accent_rgb
-                && style.decoration.left_accent_pt > 0.0
+            if let Some((b_hex, b_pt)) = deco.border
+                && b_pt > 0.0
+            {
+                window.paint_quad(quad(
+                    deco.bounds,
+                    Corners::all(px(4.)),
+                    transparent_black(),
+                    Edges::all(px(b_pt * scale)),
+                    rgb(b_hex),
+                    BorderStyle::Solid,
+                ));
+            }
+            if let Some((a_hex, a_pt)) = deco.left_accent
+                && a_pt > 0.0
             {
                 let bar = Bounds::new(
-                    visual.outer_bounds.origin,
-                    size(px(style.decoration.left_accent_pt), visual.outer_bounds.size.height),
+                    deco.bounds.origin,
+                    size(px(a_pt * scale), deco.bounds.size.height),
                 );
-                window.paint_quad(fill(bar, rgb(accent)));
+                window.paint_quad(fill(bar, rgb(a_hex)));
             }
-
-            // 2. Continuous cross-paragraph selection highlight
-            if has_selection
-                && visual.block_idx >= self.sel_start.block_idx
-                && visual.block_idx <= self.sel_end.block_idx
-            {
-                let total_len = block.plain_text().len();
-                let s = if visual.block_idx == self.sel_start.block_idx {
-                    self.sel_start.offset
-                } else {
-                    0
-                };
-                let e = if visual.block_idx == self.sel_end.block_idx {
-                    self.sel_end.offset
-                } else {
-                    total_len
-                };
-                if s < e || visual.block_idx < self.sel_end.block_idx {
-                    paint_block_selection(visual, s..e.max(s), self.selection_color, window);
-                }
-            }
-
-            // 3. Paint inline backgrounds (e.g. inline code) + styled text runs
-            let align = map_align(style.align);
-            for seg in &visual.lines {
-                let origin = point(
-                    visual.text_bounds.origin.x,
-                    visual.text_bounds.origin.y + seg.origin_y,
-                );
-                let _ = seg.wrapped.paint_background(
-                    origin,
-                    visual.line_height,
-                    align,
-                    Some(visual.text_bounds),
-                    window,
-                    cx,
-                );
-                let _ = seg.wrapped.paint(
-                    origin,
-                    visual.line_height,
-                    align,
-                    Some(visual.text_bounds),
+            if let Some((badge_origin, badge_line)) = &deco.code_badge {
+                let _ = badge_line.paint(
+                    *badge_origin,
+                    px(14.0 * scale),
+                    TextAlign::Left,
+                    None,
                     window,
                     cx,
                 );
             }
         }
 
-        // 4. Paint crisp 2px vertical caret when focused & selection is collapsed
-        if self.is_focused && self.sel_start == self.sel_end {
+        // 3. Paint continuous selection highlights, text runs, list markers, tables, images, dividers
+        let has_selection = self.edit_target == EditTarget::Body && self.sel_start < self.sel_end;
+        for row in &prepaint.layout.rows {
+            if has_selection {
+                paint_row_selection(
+                    row,
+                    self.sel_start,
+                    self.sel_end,
+                    self.selection_color,
+                    window,
+                );
+            }
+
+            match &row.kind {
+                VisualRowKind::Text {
+                    text_origin,
+                    text_width,
+                    align,
+                    shaped,
+                    marker,
+                    code_gutter_num,
+                    ..
+                } => {
+                    if let Some((m_pt, m_line)) = marker {
+                        let _ = m_line.paint(
+                            *m_pt,
+                            row.line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                    if let Some((g_pt, g_line)) = code_gutter_num {
+                        let _ = g_line.paint(
+                            *g_pt,
+                            row.line_height,
+                            TextAlign::Right,
+                            Some(px(22.0 * scale)),
+                            window,
+                            cx,
+                        );
+                    }
+                    let gpui_align = map_align(*align);
+                    let align_w = Some(*text_width);
+                    let _ = shaped.paint_background(
+                        *text_origin,
+                        row.line_height,
+                        gpui_align,
+                        align_w,
+                        window,
+                        cx,
+                    );
+                    let _ = shaped.paint(
+                        *text_origin,
+                        row.line_height,
+                        gpui_align,
+                        align_w,
+                        window,
+                        cx,
+                    );
+                }
+                VisualRowKind::TableRow { cols, is_header } => {
+                    let grid_color: Hsla = rgb(ChromeColors::TABLE_GRID).into();
+                    let hdr_bg: Hsla = rgb(ChromeColors::TABLE_HEADER_BG).into();
+                    for cell in cols {
+                        let is_active_cell = self.edit_target == EditTarget::Body
+                            && self.sel_end.block_idx == row.block_idx
+                            && self.sel_end.cell_idx == cell.cell_idx;
+                        let fill_color: Hsla = if *is_header {
+                            hdr_bg
+                        } else {
+                            transparent_black()
+                        };
+                        window.paint_quad(quad(
+                            cell.cell_bounds,
+                            Corners::default(),
+                            fill_color,
+                            Edges::all(px(1.)),
+                            if is_active_cell {
+                                purple.opacity(0.65)
+                            } else {
+                                grid_color
+                            },
+                            BorderStyle::Solid,
+                        ));
+                        let align = if *is_header {
+                            TextAlign::Center
+                        } else {
+                            TextAlign::Left
+                        };
+                        let align_w = (*is_header)
+                            .then_some((cell.cell_bounds.size.width - px(12. * scale)).max(px(10.)));
+                        let _ = cell.shaped.paint(
+                            cell.text_origin,
+                            cell.line_height,
+                            align,
+                            align_w,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                VisualRowKind::Image {
+                    image_bounds,
+                    visual,
+                    caption,
+                } => {
+                    paint_vector_figure(*image_bounds, *visual, scale, window);
+                    if let Some((c_pt, c_line)) = caption {
+                        let _ = c_line.paint(
+                            *c_pt,
+                            px(15.0 * scale),
+                            TextAlign::Center,
+                            Some(image_bounds.size.width),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                VisualRowKind::Divider {
+                    y_mid,
+                    x_start,
+                    width,
+                } => {
+                    window.paint_quad(fill(
+                        Bounds::new(point(*x_start, *y_mid), size(*width, px(1.))),
+                        rgb(0xd1d5db),
+                    ));
+                }
+            }
+        }
+
+        // 4. Paint crisp 2px purple caret in the document body
+        if self.edit_target == EditTarget::Body && self.show_caret && self.sel_start == self.sel_end
+        {
             let caret_bounds = prepaint.layout.caret_bounds(self.sel_end);
             window.paint_quad(fill(caret_bounds, self.caret_color));
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_band_cells(
+    cells: &[Bounds<Pixels>; 3],
+    shaped: &[Arc<ShapedLine>; 3],
+    slots: [BandSlot; 3],
+    page_idx: usize,
+    lh: Pixels,
+    edit_target: EditTarget,
+    hovered_band: Option<(usize, BandSlot)>,
+    band_caret: usize,
+    show_caret: bool,
+    purple: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let aligns = [TextAlign::Left, TextAlign::Center, TextAlign::Right];
+    let band_hovered = hovered_band.is_some_and(|(p, s)| p == page_idx && slots.contains(&s));
+    let band_active = matches!(
+        edit_target,
+        EditTarget::Band {
+            page_idx: p,
+            slot: s
+        } if p == page_idx && slots.contains(&s)
+    );
+
+    for i in 0..3 {
+        let cell = cells[i];
+        let is_this_active = edit_target
+            == EditTarget::Band {
+                page_idx,
+                slot: slots[i],
+            };
+
+        // Show the 3-column blocked outlines when hovering or editing headers/footers!
+        if band_hovered || band_active {
+            window.paint_quad(quad(
+                cell,
+                Corners::all(px(3.)),
+                if is_this_active {
+                    purple.opacity(0.06)
+                } else {
+                    transparent_black()
+                },
+                Edges::all(px(1.)),
+                if is_this_active {
+                    purple
+                } else {
+                    rgb(0xd1d5db).into()
+                },
+                BorderStyle::Solid,
+            ));
+        }
+
+        let inner_x = cell.origin.x + px(4.);
+        let inner_w = (cell.size.width - px(8.)).max(px(10.));
+        let inner_y = cell.origin.y + (cell.size.height - lh) * 0.5;
+        let _ = shaped[i].paint(
+            point(inner_x, inner_y),
+            lh,
+            aligns[i],
+            Some(inner_w),
+            window,
+            cx,
+        );
+
+        if is_this_active && show_caret {
+            let clamped = band_caret.min(shaped[i].len());
+            let base_x = match aligns[i] {
+                TextAlign::Left => inner_x,
+                TextAlign::Center => inner_x + (inner_w - shaped[i].width) * 0.5,
+                TextAlign::Right => inner_x + (inner_w - shaped[i].width),
+            };
+            let cx_pos = base_x + shaped[i].x_for_index(clamped);
+            window.paint_quad(fill(
+                Bounds::new(point(cx_pos, inner_y), size(px(1.8), lh)),
+                purple,
+            ));
+        }
+    }
+}
+
+fn shape_all_band_lines(
+    hf: &HeaderFooter,
+    fonts: &FontCatalog,
+    scale: f32,
+    total_pages: usize,
+    edit_target: EditTarget,
+    window: &mut Window,
+) -> Vec<ShapedBandPair> {
+    let font_size = px((11.0 * scale).max(9.0));
+    let mut out = Vec::with_capacity(total_pages);
+
+    for p in 0..total_pages {
+        let page_num = p + 1;
+        let hdr_editing = matches!(
+            edit_target,
+            EditTarget::Band {
+                page_idx,
+                slot: BandSlot::HeaderLeft | BandSlot::HeaderCenter | BandSlot::HeaderRight
+            } if page_idx == p
+        );
+        let ftr_editing = matches!(
+            edit_target,
+            EditTarget::Band {
+                page_idx,
+                slot: BandSlot::FooterLeft | BandSlot::FooterCenter | BandSlot::FooterRight
+            } if page_idx == p
+        );
+
+        let hdr_texts = if hdr_editing {
+            [
+                hf.header.left.clone(),
+                hf.header.center.clone(),
+                hf.header.right.clone(),
+            ]
+        } else {
+            hf.header.resolved_cells(page_num, total_pages)
+        };
+        let ftr_texts = if ftr_editing {
+            [
+                hf.footer.left.clone(),
+                hf.footer.center.clone(),
+                hf.footer.right.clone(),
+            ]
+        } else {
+            hf.footer.resolved_cells(page_num, total_pages)
+        };
+
+        let shape_cell = |text: String| -> Arc<ShapedLine> {
+            let runs = if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![TextRun {
+                    len: text.len(),
+                    font: Font {
+                        family: fonts.serif.clone(),
+                        weight: GpuiFontWeight::NORMAL,
+                        style: FontStyle::Italic,
+                        ..Default::default()
+                    },
+                    color: rgb(0x1f2937).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }]
+            };
+            Arc::new(window.text_system().shape_line(
+                SharedString::from(text),
+                font_size,
+                &runs,
+                None,
+            ))
+        };
+
+        out.push((hdr_texts.map(shape_cell), ftr_texts.map(shape_cell)));
+    }
+    out
+}
+
 fn build_document_layout(
     doc: &Document,
-    fonts: &FontFamilies,
+    fonts: &FontCatalog,
+    scale: f32,
     bounds: Bounds<Pixels>,
     window: &mut Window,
-) -> (DocumentLayout, Vec<StyleDef>) {
+) -> DocumentLayout {
+    let top_pad = px(28.0);
+    let page_gap = px(26.0);
+    let page_w = px(doc.page_setup.width_pt * scale);
+    let page_h = px(doc.page_setup.height_pt * scale);
+    let page_x = bounds.origin.x + ((bounds.size.width - page_w).max(px(0.))) * 0.5;
+
+    let m_top = px(doc.page_setup.margins.top_pt * scale);
+    let m_bot = px(doc.page_setup.margins.bottom_pt * scale);
+    let m_left = px(doc.page_setup.margins.left_pt * scale);
+    let m_right = px(doc.page_setup.margins.right_pt * scale);
+    let body_w = (page_w - m_left - m_right).max(px(80.));
+
+    let make_page = |page_idx: usize| -> PageVisual {
+        let sy = bounds.origin.y + top_pad + (page_h + page_gap) * (page_idx as f32);
+        let sheet_bounds = Bounds::new(point(page_x, sy), size(page_w, page_h));
+        let body_bounds = Bounds::new(
+            point(page_x + m_left, sy + m_top),
+            size(body_w, (page_h - m_top - m_bot).max(px(100.))),
+        );
+        let band_h = px((22.0 * scale).max(18.0));
+        let col_gap = px(4.0 * scale);
+        let col_w = (body_w - col_gap * 2.0) / 3.0;
+        let hdr_y = sy + (m_top - band_h) * 0.52;
+        let ftr_y = sy + page_h - m_bot + (m_bot - band_h) * 0.48;
+        let cells_at = |y: Pixels| -> [Bounds<Pixels>; 3] {
+            [0usize, 1, 2].map(|c| {
+                Bounds::new(
+                    point(page_x + m_left + (col_w + col_gap) * (c as f32), y),
+                    size(col_w, band_h),
+                )
+            })
+        };
+        PageVisual {
+            page_idx,
+            sheet_bounds,
+            body_bounds,
+            header_cells: cells_at(hdr_y),
+            footer_cells: cells_at(ftr_y),
+        }
+    };
+
+    let mut pages = vec![make_page(0)];
+    let mut rows: Vec<VisualRow> = Vec::new();
+    let mut decorations: Vec<BlockSliceDecoration> = Vec::new();
+
+    let mut cur_page = 0usize;
+    let mut cursor_y = pages[0].body_bounds.origin.y;
+
+    let advance_page = |pages: &mut Vec<PageVisual>, cur_page: &mut usize, cursor_y: &mut Pixels| {
+        *cur_page += 1;
+        while pages.len() <= *cur_page {
+            pages.push(make_page(pages.len()));
+        }
+        *cursor_y = pages[*cur_page].body_bounds.origin.y;
+    };
+
     let prefixes = doc.resolved_prefixes();
     let fallback_style = doc
         .styles
         .get(&StyleId::new("body"))
         .cloned()
-        .unwrap_or_else(|| StyleDef {
-            id: StyleId::new("body"),
-            name: "Body".to_string(),
-            built_in: true,
-            font_family: "System".to_string(),
-            font_size_pt: 11.5,
-            font_weight: FontWeight::Regular,
-            line_height: 1.5,
-            space_before_pt: 0.0,
-            space_after_pt: 8.0,
-            text_rgb: 0x1f2937,
-            align: CoreAlign::Left,
-            next_style: None,
-            numbering: None,
-            decoration: Default::default(),
+        .unwrap_or_else(|| {
+            StyleSet_default_body()
         });
-
-    let mut visuals = Vec::with_capacity(doc.blocks.len());
-    let mut styles = Vec::with_capacity(doc.blocks.len());
-    let mut cursor_y = bounds.origin.y;
 
     for (block_idx, (block, prefix)) in doc.blocks.iter().zip(prefixes).enumerate() {
         let style = doc
@@ -400,261 +1157,646 @@ fn build_document_layout(
             .cloned()
             .unwrap_or_else(|| fallback_style.clone());
 
-        if block_idx > 0 {
-            cursor_y += px(style.space_before_pt);
+        if let BlockKind::Paragraph {
+            page_break_before: true,
+            ..
+        } = &block.kind
+            && (block_idx > 0 || cursor_y > pages[cur_page].body_bounds.origin.y)
+        {
+            advance_page(&mut pages, &mut cur_page, &mut cursor_y);
         }
 
-        let pad = px(style.decoration.padding_pt);
-        let accent_inset = if style.decoration.left_accent_rgb.is_some() {
-            px(style.decoration.left_accent_pt + 6.0)
-        } else {
-            px(0.)
-        };
-        let font_size = px(style.font_size_pt * 1.15);
-        let line_height = px((style.font_size_pt * 1.15 * style.line_height).max(18.0));
-        let text_x = bounds.origin.x + pad + accent_inset;
-        let text_w = (bounds.size.width - pad * 2.0 - accent_inset).max(px(60.));
-        let text_y = cursor_y + pad;
+        let at_top_of_page = (cursor_y - pages[cur_page].body_bounds.origin.y).abs() < px(1.);
+        if !at_top_of_page {
+            cursor_y += px(style.space_before_pt * scale);
+        }
 
-        let lines = shape_block_segments(
-            block,
-            &style,
-            prefix.as_deref(),
-            fonts,
-            font_size,
-            line_height,
-            text_w,
-            window,
-        );
+        match &block.kind {
+            BlockKind::Paragraph { runs, .. } => {
+                layout_paragraph_or_code(
+                    doc,
+                    block_idx,
+                    block,
+                    runs,
+                    &style,
+                    prefix.as_deref(),
+                    fonts,
+                    scale,
+                    &mut pages,
+                    &mut cur_page,
+                    &mut cursor_y,
+                    &advance_page,
+                    &mut rows,
+                    &mut decorations,
+                    window,
+                );
+            }
+            BlockKind::Code(_) => {
+                layout_paragraph_or_code(
+                    doc,
+                    block_idx,
+                    block,
+                    &[],
+                    &style,
+                    None,
+                    fonts,
+                    scale,
+                    &mut pages,
+                    &mut cur_page,
+                    &mut cursor_y,
+                    &advance_page,
+                    &mut rows,
+                    &mut decorations,
+                    window,
+                );
+            }
+            BlockKind::Table(table) => {
+                let font_size = px(11.0 * scale);
+                let cell_lh = px((17.0 * scale).max(14.0));
+                let row_h = cell_lh + px(8.0 * scale);
+                let table_x = pages[cur_page].body_bounds.origin.x;
+                let table_w = pages[cur_page].body_bounds.size.width;
+                let col_w = table_w / (table.cols.max(1) as f32);
 
-        let text_h = lines
-            .last()
-            .map(|s| s.origin_y + s.wrapped.size(line_height).height)
-            .unwrap_or(line_height)
-            .max(line_height);
+                for r in 0..table.rows {
+                    let page_bot =
+                        pages[cur_page].body_bounds.origin.y + pages[cur_page].body_bounds.size.height;
+                    if cursor_y + row_h > page_bot && cursor_y > pages[cur_page].body_bounds.origin.y {
+                        advance_page(&mut pages, &mut cur_page, &mut cursor_y);
+                    }
+                    let tx = pages[cur_page].body_bounds.origin.x;
+                    let is_header = r == 0 && table.header_row;
+                    let mut cols_vis = Vec::with_capacity(table.cols);
 
-        let outer_h = text_h + pad * 2.0;
-        let outer_bounds = Bounds::new(point(bounds.origin.x, cursor_y), size(bounds.size.width, outer_h));
-        let text_bounds = Bounds::new(point(text_x, text_y), size(text_w, text_h));
+                    for c in 0..table.cols {
+                        let cell_idx = r * table.cols + c;
+                        let cell_str = table.cell_text(cell_idx);
+                        let cell_bounds = Bounds::new(
+                            point(tx + col_w * (c as f32), cursor_y),
+                            size(col_w, row_h),
+                        );
+                        let runs = if cell_str.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![TextRun {
+                                len: cell_str.len(),
+                                font: Font {
+                                    family: fonts.serif.clone(),
+                                    weight: if is_header {
+                                        GpuiFontWeight::BOLD
+                                    } else {
+                                        GpuiFontWeight::NORMAL
+                                    },
+                                    style: FontStyle::Normal,
+                                    ..Default::default()
+                                },
+                                color: rgb(0x111827).into(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            }]
+                        };
+                        let shaped = Arc::new(window.text_system().shape_line(
+                            SharedString::from(cell_str.to_string()),
+                            font_size,
+                            &runs,
+                            None,
+                        ));
+                        cols_vis.push(TableCellVisual {
+                            cell_idx,
+                            cell_bounds,
+                            text_origin: point(
+                                cell_bounds.origin.x + px(6.0 * scale),
+                                cell_bounds.origin.y + px(4.0 * scale),
+                            ),
+                            text_len: cell_str.len(),
+                            line_height: cell_lh,
+                            shaped,
+                        });
+                    }
 
-        visuals.push(BlockVisual {
-            block_idx,
-            outer_bounds,
-            text_bounds,
-            line_height,
-            lines,
-        });
-        styles.push(style.clone());
-        cursor_y += outer_h + px(style.space_after_pt);
+                    let first_cell = r * table.cols;
+                    let last_cell = r * table.cols + table.cols.saturating_sub(1);
+                    let last_len = table.cell_text(last_cell).len();
+                    rows.push(VisualRow {
+                        block_idx,
+                        page_idx: cur_page,
+                        row_bounds: Bounds::new(point(table_x, cursor_y), size(table_w, row_h)),
+                        line_height: cell_lh,
+                        doc_start: DocPos::cell(block_idx, first_cell, 0),
+                        doc_end: DocPos::cell(block_idx, last_cell, last_len),
+                        is_soft_wrapped: false,
+                        kind: VisualRowKind::TableRow {
+                            cols: cols_vis,
+                            is_header,
+                        },
+                    });
+                    cursor_y += row_h;
+                }
+            }
+            BlockKind::Image(img) => {
+                let img_w = px(img.display_width_pt * scale).min(body_w);
+                let img_h = px(img.display_height_pt * scale);
+                let cap_extra = if img.alt_text.is_empty() {
+                    px(0.)
+                } else {
+                    px(20.0 * scale)
+                };
+                let total_h = img_h + cap_extra + px(8.0 * scale);
+                let page_bot =
+                    pages[cur_page].body_bounds.origin.y + pages[cur_page].body_bounds.size.height;
+                if cursor_y + total_h > page_bot && cursor_y > pages[cur_page].body_bounds.origin.y {
+                    advance_page(&mut pages, &mut cur_page, &mut cursor_y);
+                }
+                let bx = pages[cur_page].body_bounds.origin.x;
+                let bw = pages[cur_page].body_bounds.size.width;
+                let ix = match img.align {
+                    CoreAlign::Left | CoreAlign::Justify => bx,
+                    CoreAlign::Center => bx + (bw - img_w) * 0.5,
+                    CoreAlign::Right => bx + (bw - img_w),
+                };
+                let image_bounds = Bounds::new(point(ix, cursor_y + px(4.0 * scale)), size(img_w, img_h));
+                let caption = (!img.alt_text.is_empty()).then(|| {
+                    let cap_runs = vec![TextRun {
+                        len: img.alt_text.len(),
+                        font: Font {
+                            family: fonts.serif.clone(),
+                            weight: GpuiFontWeight::NORMAL,
+                            style: FontStyle::Italic,
+                            ..Default::default()
+                        },
+                        color: rgb(0x4b5563).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }];
+                    let shaped = Arc::new(window.text_system().shape_line(
+                        SharedString::from(img.alt_text.clone()),
+                        px(10.0 * scale),
+                        &cap_runs,
+                        None,
+                    ));
+                    (point(ix, image_bounds.origin.y + img_h + px(3.0 * scale)), shaped)
+                });
+                rows.push(VisualRow {
+                    block_idx,
+                    page_idx: cur_page,
+                    row_bounds: Bounds::new(point(bx, cursor_y), size(bw, total_h)),
+                    line_height: img_h,
+                    doc_start: DocPos::at(block_idx, 0),
+                    doc_end: DocPos::at(block_idx, img.alt_text.len()),
+                    is_soft_wrapped: false,
+                    kind: VisualRowKind::Image {
+                        image_bounds,
+                        visual: img.visual,
+                        caption,
+                    },
+                });
+                cursor_y += total_h;
+            }
+            BlockKind::Divider => {
+                let div_h = px(18.0 * scale);
+                let page_bot =
+                    pages[cur_page].body_bounds.origin.y + pages[cur_page].body_bounds.size.height;
+                if cursor_y + div_h > page_bot && cursor_y > pages[cur_page].body_bounds.origin.y {
+                    advance_page(&mut pages, &mut cur_page, &mut cursor_y);
+                }
+                let bx = pages[cur_page].body_bounds.origin.x;
+                let bw = pages[cur_page].body_bounds.size.width;
+                rows.push(VisualRow {
+                    block_idx,
+                    page_idx: cur_page,
+                    row_bounds: Bounds::new(point(bx, cursor_y), size(bw, div_h)),
+                    line_height: div_h,
+                    doc_start: DocPos::at(block_idx, 0),
+                    doc_end: DocPos::at(block_idx, 0),
+                    is_soft_wrapped: false,
+                    kind: VisualRowKind::Divider {
+                        y_mid: cursor_y + div_h * 0.5,
+                        x_start: bx,
+                        width: bw,
+                    },
+                });
+                cursor_y += div_h;
+            }
+        }
+
+        cursor_y += px(style.space_after_pt * scale);
     }
 
-    (
-        DocumentLayout {
-            bounds,
-            blocks: visuals,
-        },
-        styles,
-    )
-}
-
-fn paint_block_selection(
-    visual: &BlockVisual,
-    selection: Range<usize>,
-    color: Hsla,
-    window: &mut Window,
-) {
-    let lh = visual.line_height;
-    let base_x = visual.text_bounds.origin.x;
-    let base_y = visual.text_bounds.origin.y;
-    let max_w = visual.text_bounds.size.width;
-
-    for seg in &visual.lines {
-        let seg_start = seg.text_start;
-        let seg_end = seg.text_start + seg.text_len;
-        if selection.end < seg_start || selection.start > seg_end {
-            continue;
-        }
-        let local_s =
-            selection.start.saturating_sub(seg_start).min(seg.text_len) + seg.prefix_offset;
-        let local_e =
-            selection.end.saturating_sub(seg_start).min(seg.text_len) + seg.prefix_offset;
-
-        let p_s = seg
-            .wrapped
-            .position_for_index(local_s, lh)
-            .unwrap_or(point(px(0.), px(0.)));
-        let p_e = seg
-            .wrapped
-            .position_for_index(local_e, lh)
-            .unwrap_or(point(seg.wrapped.width(), px(0.)));
-
-        let seg_y = base_y + seg.origin_y;
-        if p_s.y == p_e.y {
-            let w = (p_e.x - p_s.x).max(px(4.));
-            window.paint_quad(fill(Bounds::new(point(base_x + p_s.x, seg_y + p_s.y), size(w, lh)), color));
-        } else {
-            let first_w = (max_w - p_s.x).max(px(4.));
-            window.paint_quad(fill(
-                Bounds::new(point(base_x + p_s.x, seg_y + p_s.y), size(first_w, lh)),
-                color,
-            ));
-            let mut y = p_s.y + lh;
-            while y < p_e.y {
-                window.paint_quad(fill(Bounds::new(point(base_x, seg_y + y), size(max_w, lh)), color));
-                y += lh;
-            }
-            let last_w = p_e.x.max(px(4.));
-            window.paint_quad(fill(Bounds::new(point(base_x, seg_y + p_e.y), size(last_w, lh)), color));
-        }
+    DocumentLayout {
+        bounds,
+        scale,
+        pages,
+        rows,
+        decorations,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn shape_block_segments(
+fn layout_paragraph_or_code(
+    doc: &Document,
+    block_idx: usize,
     block: &Block,
+    doc_runs: &[InlineRun],
     style: &StyleDef,
     prefix: Option<&str>,
-    fonts: &FontFamilies,
-    font_size: Pixels,
-    line_height: Pixels,
-    wrap_width: Pixels,
+    fonts: &FontCatalog,
+    scale: f32,
+    pages: &mut Vec<PageVisual>,
+    cur_page: &mut usize,
+    cursor_y: &mut Pixels,
+    advance_page: &impl Fn(&mut Vec<PageVisual>, &mut usize, &mut Pixels),
+    rows: &mut Vec<VisualRow>,
+    decorations: &mut Vec<BlockSliceDecoration>,
     window: &mut Window,
-) -> Vec<ShapedSegment> {
-    let base_color: Hsla = rgb(style.text_rgb).into();
-    let base_weight = map_weight(style.font_weight);
-    let base_family = if style.font_family == "Monospace" || matches!(block.kind, BlockKind::Code(_))
-    {
-        fonts.mono.clone()
-    } else {
-        fonts.sans.clone()
+) {
+    let is_code = matches!(block.kind, BlockKind::Code(_));
+    let show_line_nums = matches!(&block.kind, BlockKind::Code(c) if c.show_line_numbers);
+    let code_lang = match &block.kind {
+        BlockKind::Code(c) => Some(c.language.as_str()),
+        _ => None,
     };
 
-    let full_text = block.plain_text();
-    let mut segments = Vec::new();
-    let mut origin_y = px(0.);
-    let mut text_cursor = 0usize;
+    let pad = px(style.decoration.padding_pt * scale);
+    let accent_inset = if style.decoration.left_accent_rgb.is_some() {
+        px((style.decoration.left_accent_pt + 6.0) * scale)
+    } else {
+        px(0.)
+    };
+    let indent = px(doc.effective_indent_pt(block_idx) * scale);
+    let align = doc.effective_align(block_idx);
+    let code_gutter = if show_line_nums {
+        px(28.0 * scale)
+    } else {
+        px(0.)
+    };
 
+    let base_font_size = px(style.font_size_pt * scale);
+    let line_height = px((style.font_size_pt * style.line_height * scale).max(15.0 * scale));
+    let base_family = if is_code {
+        fonts.mono.clone()
+    } else {
+        fonts.family_for(&style.font_family)
+    };
+    let base_weight = map_weight(style.font_weight);
+    let base_italic = style.italic;
+    let base_color: Hsla = rgb(style.text_rgb).into();
+
+    // Shape optional marker (`•  `, `1.  `, `Q1. `) once for line 0
+    let shaped_prefix = prefix.filter(|p| !p.is_empty()).map(|p_str| {
+        let p_runs = vec![TextRun {
+            len: p_str.len(),
+            font: Font {
+                family: base_family.clone(),
+                weight: if style.numbering.is_some() {
+                    GpuiFontWeight::BOLD
+                } else {
+                    base_weight
+                },
+                style: FontStyle::Normal,
+                ..Default::default()
+            },
+            color: base_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        Arc::new(window.text_system().shape_line(
+            SharedString::from(p_str.to_string()),
+            base_font_size,
+            &p_runs,
+            None,
+        ))
+    });
+    let inline_prefix_w = if style.numbering.is_some() {
+        shaped_prefix.as_ref().map_or(px(0.), |s| s.width)
+    } else {
+        px(0.)
+    };
+
+    let has_deco = style.decoration.background_rgb.is_some()
+        || style.decoration.left_accent_rgb.is_some()
+        || style.decoration.border_rgb.is_some();
+
+    let full_text = block.plain_text();
     let raw_lines: Vec<&str> = if full_text.is_empty() {
         vec![""]
     } else {
         full_text.split('\n').collect()
     };
 
-    for (line_idx, raw_line) in raw_lines.iter().enumerate() {
-        let line_len = raw_line.len();
-        let line_prefix = if line_idx == 0 {
-            prefix.unwrap_or("")
-        } else {
-            ""
+    let mut slice_page = *cur_page;
+    let mut slice_top: Option<Pixels> = None;
+    let mut slice_bot = *cursor_y;
+    let mut text_cursor = 0usize;
+
+    let flush_deco = |decorations: &mut Vec<BlockSliceDecoration>,
+                      pages: &[PageVisual],
+                      p_idx: usize,
+                      top: Option<Pixels>,
+                      bot: Pixels,
+                      first_slice: bool| {
+        if !has_deco {
+            return;
+        }
+        let Some(top_y) = top else {
+            return;
         };
-        let prefix_offset = line_prefix.len();
-
-        let mut display = String::with_capacity(prefix_offset + line_len.max(1));
-        display.push_str(line_prefix);
-        display.push_str(raw_line);
-
-        let mut runs: Vec<TextRun> = Vec::new();
-        if prefix_offset > 0 {
-            runs.push(TextRun {
-                len: prefix_offset,
+        let body = pages[p_idx].body_bounds;
+        let deco_bounds = Bounds::new(
+            point(body.origin.x, top_y - pad),
+            size(body.size.width, (bot - top_y) + pad * 2.0),
+        );
+        let code_badge = if first_slice
+            && let Some(lang) = code_lang
+            && !lang.is_empty()
+        {
+            let b_runs = vec![TextRun {
+                len: lang.len(),
                 font: Font {
-                    family: base_family.clone(),
-                    weight: GpuiFontWeight::BOLD,
+                    family: fonts.mono.clone(),
+                    weight: GpuiFontWeight::MEDIUM,
                     style: FontStyle::Normal,
                     ..Default::default()
                 },
-                color: base_color,
+                color: rgb(0x64748b).into(),
                 background_color: None,
                 underline: None,
                 strikethrough: None,
-            });
-        }
+            }];
+            let shaped = Arc::new(window.text_system().shape_line(
+                SharedString::from(lang.to_string()),
+                px(9.5 * scale),
+                &b_runs,
+                None,
+            ));
+            Some((
+                point(
+                    deco_bounds.origin.x + deco_bounds.size.width - shaped.width - px(8.0 * scale),
+                    deco_bounds.origin.y + px(4.0 * scale),
+                ),
+                shaped,
+            ))
+        } else {
+            None
+        };
+        decorations.push(BlockSliceDecoration {
+            bounds: deco_bounds,
+            background_rgb: style.decoration.background_rgb,
+            left_accent: style
+                .decoration
+                .left_accent_rgb
+                .map(|c| (c, style.decoration.left_accent_pt)),
+            border: style
+                .decoration
+                .border_rgb
+                .map(|c| (c, style.decoration.border_pt)),
+            code_badge,
+        });
+    };
 
+    let mut is_first_deco_slice = true;
+    if has_deco {
+        *cursor_y += pad;
+    }
+
+    for (raw_line_idx, raw_line) in raw_lines.iter().enumerate() {
+        let line_len = raw_line.len();
+        let first_line_prefix_w = if raw_line_idx == 0 {
+            inline_prefix_w
+        } else {
+            px(0.)
+        };
+
+        let body_w = pages[*cur_page].body_bounds.size.width;
+        let base_text_w =
+            (body_w - pad * 2.0 - accent_inset - indent - code_gutter).max(px(60.));
+        let wrap_w = (base_text_w - first_line_prefix_w).max(px(50.));
+
+        let mut runs: Vec<TextRun> = Vec::new();
         if line_len > 0 {
-            match &block.kind {
-                BlockKind::Paragraph { runs: doc_runs } => {
-                    append_styled_runs_for_slice(
-                        doc_runs,
-                        text_cursor..text_cursor + line_len,
-                        &base_family,
-                        &fonts.mono,
-                        base_weight,
-                        base_color,
-                        &mut runs,
-                    );
-                }
-                _ => {
+            if is_code {
+                for (span, kind) in highlight_code_line(raw_line) {
                     runs.push(TextRun {
-                        len: line_len,
+                        len: span.len(),
                         font: Font {
-                            family: base_family.clone(),
-                            weight: base_weight,
-                            style: FontStyle::Normal,
+                            family: fonts.mono.clone(),
+                            weight: if kind == everyword_core::SyntaxKind::Keyword {
+                                GpuiFontWeight::SEMIBOLD
+                            } else {
+                                GpuiFontWeight::NORMAL
+                            },
+                            style: if kind == everyword_core::SyntaxKind::Comment {
+                                FontStyle::Italic
+                            } else {
+                                FontStyle::Normal
+                            },
                             ..Default::default()
                         },
-                        color: base_color,
+                        color: rgb(kind.color_rgb()).into(),
                         background_color: None,
                         underline: None,
                         strikethrough: None,
                     });
                 }
+            } else {
+                append_styled_runs_for_slice(
+                    doc_runs,
+                    text_cursor..(text_cursor + line_len),
+                    raw_line_idx == 0 && style.drop_cap,
+                    fonts,
+                    &base_family,
+                    base_weight,
+                    base_italic,
+                    base_color,
+                    &mut runs,
+                );
             }
-        } else if display.is_empty() {
-            display.push(' ');
-            runs.push(TextRun {
-                len: 1,
-                font: Font {
-                    family: base_family.clone(),
-                    weight: base_weight,
-                    style: FontStyle::Normal,
-                    ..Default::default()
-                },
-                color: rgb(0x9ca3af).into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            });
         }
 
-        let shaped = window
-            .text_system()
-            .shape_text(
-                SharedString::from(display),
-                font_size,
-                &runs,
-                Some(wrap_width),
-                None,
-            )
-            .ok()
-            .and_then(|mut v| v.pop());
-
-        if let Some(wrapped) = shaped {
-            let h = wrapped.size(line_height).height.max(line_height);
-            segments.push(ShapedSegment {
-                text_start: text_cursor,
-                text_len: line_len,
-                prefix_offset,
-                origin_y,
-                wrapped: Arc::new(wrapped),
-            });
-            origin_y += h;
+        let shared_line = SharedString::from((*raw_line).to_string());
+        let row_font_size = if raw_line_idx == 0 && style.drop_cap && line_len > 0 {
+            base_font_size * 1.12
         } else {
-            origin_y += line_height;
+            base_font_size
+        };
+
+        // Compute word-wrap split points via GPUI's wrapper, then split a crisp `ShapedLine` into individual visual rows!
+        let wrap_splits: Vec<usize> = if line_len == 0 {
+            Vec::new()
+        } else {
+            window
+                .text_system()
+                .shape_text(shared_line.clone(), row_font_size, &runs, Some(wrap_w), None)
+                .ok()
+                .and_then(|mut v| v.pop())
+                .map(|wl| {
+                    wl.wrap_boundaries
+                        .iter()
+                        .filter_map(|wb| {
+                            wl.unwrapped_layout
+                                .runs
+                                .get(wb.run_ix)
+                                .and_then(|r| r.glyphs.get(wb.glyph_ix))
+                                .map(|g| g.index)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        let full_shaped =
+            window
+                .text_system()
+                .shape_line(shared_line, row_font_size, &runs, None);
+        let mut cursor = full_shaped.cursor();
+        let mut boundaries = wrap_splits;
+        boundaries.push(line_len);
+
+        let mut prev_split = 0usize;
+        for (sub_idx, &split_end) in boundaries.iter().enumerate() {
+            let sub_shaped = Arc::new(cursor.take_until(split_end));
+            let is_soft_wrapped = sub_idx + 1 < boundaries.len();
+            let sub_len = split_end - prev_split;
+            let has_trailing_wrap_space = is_soft_wrapped
+                && raw_line
+                    .get(prev_split..split_end)
+                    .is_some_and(|s| s.ends_with(' '));
+
+            let page_bot =
+                pages[*cur_page].body_bounds.origin.y + pages[*cur_page].body_bounds.size.height;
+            if *cursor_y + line_height > page_bot && *cursor_y > pages[*cur_page].body_bounds.origin.y
+            {
+                flush_deco(
+                    decorations,
+                    pages,
+                    slice_page,
+                    slice_top,
+                    slice_bot,
+                    is_first_deco_slice,
+                );
+                is_first_deco_slice = false;
+                advance_page(pages, cur_page, cursor_y);
+                if has_deco {
+                    *cursor_y += pad;
+                }
+                slice_page = *cur_page;
+                slice_top = None;
+            }
+
+            if slice_top.is_none() {
+                slice_top = Some(*cursor_y);
+            }
+
+            let body = pages[*cur_page].body_bounds;
+            let base_x = body.origin.x + pad + accent_inset + indent + code_gutter;
+            let prefix_shift = if raw_line_idx == 0 && sub_idx == 0 {
+                inline_prefix_w
+            } else {
+                px(0.)
+            };
+            let text_origin = point(base_x + prefix_shift, *cursor_y);
+            let text_width = (base_text_w - prefix_shift).max(px(40.));
+
+            let marker = if raw_line_idx == 0 && sub_idx == 0 {
+                shaped_prefix.as_ref().map(|sp| {
+                    let mx = if style.numbering.is_some() {
+                        base_x
+                    } else {
+                        (base_x - px(14.0 * scale)).max(body.origin.x)
+                    };
+                    (point(mx, *cursor_y), sp.clone())
+                })
+            } else {
+                None
+            };
+
+            let code_gutter_num = if show_line_nums && sub_idx == 0 {
+                let num_str = format!("{}", raw_line_idx + 1);
+                let g_runs = vec![TextRun {
+                    len: num_str.len(),
+                    font: Font {
+                        family: fonts.mono.clone(),
+                        weight: GpuiFontWeight::NORMAL,
+                        style: FontStyle::Normal,
+                        ..Default::default()
+                    },
+                    color: rgb(0x94a3b8).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }];
+                let g_shaped = Arc::new(window.text_system().shape_line(
+                    SharedString::from(num_str),
+                    px(9.5 * scale),
+                    &g_runs,
+                    None,
+                ));
+                Some((
+                    point(body.origin.x + pad + accent_inset, *cursor_y),
+                    g_shaped,
+                ))
+            } else {
+                None
+            };
+
+            let seg_start = text_cursor + prev_split;
+            let seg_end = text_cursor + split_end;
+            rows.push(VisualRow {
+                block_idx,
+                page_idx: *cur_page,
+                row_bounds: Bounds::new(
+                    point(body.origin.x, *cursor_y),
+                    size(body.size.width, line_height),
+                ),
+                line_height,
+                doc_start: DocPos::at(block_idx, seg_start),
+                doc_end: DocPos::at(block_idx, seg_end),
+                is_soft_wrapped,
+                kind: VisualRowKind::Text {
+                    text_origin,
+                    text_width,
+                    align,
+                    text_start: seg_start,
+                    text_len: sub_len,
+                    has_trailing_wrap_space,
+                    shaped: sub_shaped,
+                    marker,
+                    code_gutter_num,
+                },
+            });
+
+            *cursor_y += line_height;
+            slice_bot = *cursor_y;
+            prev_split = split_end;
         }
 
         text_cursor += line_len + 1;
     }
 
-    segments
+    flush_deco(
+        decorations,
+        pages,
+        slice_page,
+        slice_top,
+        slice_bot,
+        is_first_deco_slice,
+    );
+    if has_deco {
+        *cursor_y += pad;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn append_styled_runs_for_slice(
-    doc_runs: &[everyword_core::InlineRun],
+    doc_runs: &[InlineRun],
     slice: Range<usize>,
+    drop_cap_first_char: bool,
+    fonts: &FontCatalog,
     base_family: &SharedString,
-    mono_family: &SharedString,
     base_weight: GpuiFontWeight,
+    base_italic: bool,
     base_color: Hsla,
     out: &mut Vec<TextRun>,
 ) {
@@ -664,42 +1806,338 @@ fn append_styled_runs_for_slice(
         let overlap_start = slice.start.max(cursor);
         let overlap_end = slice.end.min(run_end);
         if overlap_start < overlap_end {
-            let fmt = run.format;
-            let family = if fmt.inline_code {
-                mono_family.clone()
+            let fmt = &run.format;
+            let is_code = fmt.inline_code || fmt.char_style == CharacterStyle::Code;
+            let family = if is_code {
+                fonts.mono.clone()
+            } else if let Some(custom_fam) = &fmt.font_family {
+                fonts.family_for(custom_fam)
             } else {
                 base_family.clone()
             };
-            out.push(TextRun {
-                len: overlap_end - overlap_start,
-                font: Font {
-                    family,
-                    weight: if fmt.bold {
-                        GpuiFontWeight::BOLD
-                    } else {
-                        base_weight
+            let bold = fmt.bold || fmt.char_style == CharacterStyle::Strong;
+            let italic = fmt.italic || base_italic || fmt.char_style == CharacterStyle::Emphasis;
+            let color: Hsla = if let Some(hex) = fmt.text_rgb {
+                rgb(hex).into()
+            } else if fmt.char_style == CharacterStyle::Accent {
+                rgb(0x7c3aed).into()
+            } else {
+                base_color
+            };
+
+            let len = overlap_end - overlap_start;
+            if drop_cap_first_char && overlap_start == 0 {
+                let first_len = run.text.chars().next().map_or(1, char::len_utf8).min(len);
+                out.push(TextRun {
+                    len: first_len,
+                    font: Font {
+                        family: family.clone(),
+                        weight: GpuiFontWeight::BOLD,
+                        style: FontStyle::Normal,
+                        ..Default::default()
                     },
-                    style: if fmt.italic {
-                        FontStyle::Italic
-                    } else {
-                        FontStyle::Normal
+                    color: rgb(0x7c3aed).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+                if len > first_len {
+                    out.push(TextRun {
+                        len: len - first_len,
+                        font: Font {
+                            family,
+                            weight: if bold { GpuiFontWeight::BOLD } else { base_weight },
+                            style: if italic {
+                                FontStyle::Italic
+                            } else {
+                                FontStyle::Normal
+                            },
+                            ..Default::default()
+                        },
+                        color,
+                        background_color: is_code.then(|| rgb(0xf1f5f9).into()),
+                        underline: fmt.underline.then(|| UnderlineStyle {
+                            color: Some(color),
+                            thickness: px(1.),
+                            wavy: false,
+                        }),
+                        strikethrough: fmt.strikethrough.then(|| StrikethroughStyle {
+                            color: Some(color),
+                            thickness: px(1.),
+                        }),
+                    });
+                }
+            } else {
+                out.push(TextRun {
+                    len,
+                    font: Font {
+                        family,
+                        weight: if bold { GpuiFontWeight::BOLD } else { base_weight },
+                        style: if italic {
+                            FontStyle::Italic
+                        } else {
+                            FontStyle::Normal
+                        },
+                        ..Default::default()
                     },
-                    ..Default::default()
-                },
-                color: base_color,
-                background_color: fmt.inline_code.then(|| rgb(0xe5e7eb).into()),
-                underline: fmt.underline.then(|| UnderlineStyle {
-                    color: Some(base_color),
-                    thickness: px(1.),
-                    wavy: false,
-                }),
-                strikethrough: fmt.strikethrough.then(|| StrikethroughStyle {
-                    color: Some(base_color),
-                    thickness: px(1.),
-                }),
-            });
+                    color,
+                    background_color: is_code.then(|| rgb(0xf1f5f9).into()),
+                    underline: fmt.underline.then(|| UnderlineStyle {
+                        color: Some(color),
+                        thickness: px(1.),
+                        wavy: false,
+                    }),
+                    strikethrough: fmt.strikethrough.then(|| StrikethroughStyle {
+                        color: Some(color),
+                        thickness: px(1.),
+                    }),
+                });
+            }
         }
         cursor = run_end;
+    }
+}
+
+fn paint_row_selection(
+    row: &VisualRow,
+    sel_start: DocPos,
+    sel_end: DocPos,
+    color: Hsla,
+    window: &mut Window,
+) {
+    if row.block_idx < sel_start.block_idx || row.block_idx > sel_end.block_idx {
+        return;
+    }
+
+    match &row.kind {
+        VisualRowKind::Text {
+            text_origin,
+            text_width,
+            align,
+            text_start,
+            text_len,
+            shaped,
+            ..
+        } => {
+            let row_s = *text_start;
+            let row_e = *text_start + *text_len;
+            let s_off = if row.block_idx == sel_start.block_idx {
+                sel_start.offset
+            } else {
+                0
+            };
+            let e_off = if row.block_idx == sel_end.block_idx {
+                sel_end.offset
+            } else {
+                usize::MAX
+            };
+            if e_off < row_s || s_off > row_e {
+                return;
+            }
+            if s_off == row_e && row.is_soft_wrapped {
+                return;
+            }
+            let local_s = s_off.saturating_sub(row_s).min(*text_len);
+            let local_e = e_off.saturating_sub(row_s).min(*text_len);
+            let draw_x = aligned_x(text_origin.x, *text_width, shaped.width, *align);
+            let x1 = draw_x + shaped.x_for_index(local_s);
+            let x2 = draw_x + shaped.x_for_index(local_e);
+            let extra = if e_off > row_e && !row.is_soft_wrapped {
+                px(6.)
+            } else {
+                px(0.)
+            };
+            let w = (x2 - x1 + extra).max(if local_s < local_e || extra > px(0.) {
+                px(4.)
+            } else {
+                px(0.)
+            });
+            if w > px(0.) {
+                window.paint_quad(fill(
+                    Bounds::new(point(x1, text_origin.y), size(w, row.line_height)),
+                    color,
+                ));
+            }
+        }
+        VisualRowKind::TableRow { cols, .. } => {
+            for cell in cols {
+                let c_start = DocPos::cell(row.block_idx, cell.cell_idx, 0);
+                let c_end = DocPos::cell(row.block_idx, cell.cell_idx, cell.text_len);
+                if sel_end < c_start || sel_start > c_end {
+                    continue;
+                }
+                let ls = if sel_start.block_idx == row.block_idx && sel_start.cell_idx == cell.cell_idx
+                {
+                    sel_start.offset.min(cell.text_len)
+                } else {
+                    0
+                };
+                let le = if sel_end.block_idx == row.block_idx && sel_end.cell_idx == cell.cell_idx {
+                    sel_end.offset.min(cell.text_len)
+                } else {
+                    cell.text_len
+                };
+                if ls < le {
+                    let x1 = cell.text_origin.x + cell.shaped.x_for_index(ls);
+                    let x2 = cell.text_origin.x + cell.shaped.x_for_index(le);
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(x1, cell.text_origin.y),
+                            size((x2 - x1).max(px(4.)), cell.line_height),
+                        ),
+                        color,
+                    ));
+                }
+            }
+        }
+        VisualRowKind::Image { image_bounds, .. } => {
+            window.paint_quad(quad(
+                *image_bounds,
+                Corners::all(px(4.)),
+                color,
+                Edges::all(px(2.)),
+                rgb(ChromeColors::PURPLE_ACTIVE),
+                BorderStyle::Solid,
+            ));
+        }
+        VisualRowKind::Divider {
+            x_start,
+            y_mid,
+            width,
+        } => {
+            window.paint_quad(fill(
+                Bounds::new(point(*x_start, *y_mid - px(4.)), size(*width, px(8.))),
+                color,
+            ));
+        }
+    }
+}
+
+/// Paints crisp in-house vector diagrams (`CircuitSchematic`, `ArchitectureDiagram`, `WaveformPlot`)
+/// for `BlockKind::Image` so placed figures look publication-grade on the page.
+fn paint_vector_figure(
+    bounds: Bounds<Pixels>,
+    visual: ImageVisualKind,
+    scale: f32,
+    window: &mut Window,
+) {
+    let dark_canvas: Hsla = rgb(0x141619).into();
+    let stroke_white: Hsla = rgb(0xe5e7eb).into();
+    let accent_purple: Hsla = rgb(0xa78bfa).into();
+
+    window.paint_quad(quad(
+        bounds,
+        Corners::all(px(4.)),
+        dark_canvas,
+        Edges::all(px(1.)),
+        rgb(0x374151),
+        BorderStyle::Solid,
+    ));
+
+    let stroke_line = |pts: &[(f32, f32)], color: Hsla, window: &mut Window| {
+        let mut pb = PathBuilder::stroke(px((1.35 * scale).max(1.0)));
+        for (i, &(nx, ny)) in pts.iter().enumerate() {
+            let p = point(
+                bounds.origin.x + bounds.size.width * nx,
+                bounds.origin.y + bounds.size.height * ny,
+            );
+            if i == 0 {
+                pb.move_to(p);
+            } else {
+                pb.line_to(p);
+            }
+        }
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, color);
+        }
+    };
+
+    match visual {
+        ImageVisualKind::CircuitSchematic => {
+            for stage in 0..4 {
+                let y0 = 0.08 + (stage as f32) * 0.22;
+                let y1 = y0 + 0.15;
+                let ym = (y0 + y1) * 0.5;
+                // 4x1 MUX block
+                stroke_line(
+                    &[(0.24, y0), (0.38, y0), (0.38, y1), (0.24, y1), (0.24, y0)],
+                    stroke_white,
+                    window,
+                );
+                // D Flip-Flop block
+                stroke_line(
+                    &[(0.52, y0), (0.68, y0), (0.68, y1), (0.52, y1), (0.52, y0)],
+                    accent_purple,
+                    window,
+                );
+                // Interconnects + feedback bus
+                stroke_line(&[(0.38, ym), (0.52, ym)], stroke_white, window);
+                stroke_line(&[(0.68, y0 + 0.04), (0.88, y0 + 0.04)], stroke_white, window);
+                stroke_line(&[(0.10, y1 - 0.03), (0.24, y1 - 0.03)], stroke_white, window);
+                stroke_line(
+                    &[
+                        (0.76, y0 + 0.04),
+                        (0.76, y0 - 0.03),
+                        (0.19, y0 - 0.03),
+                        (0.19, y0 + 0.03),
+                        (0.24, y0 + 0.03),
+                    ],
+                    stroke_white.opacity(0.75),
+                    window,
+                );
+            }
+        }
+        ImageVisualKind::ArchitectureDiagram => {
+            for i in 0..3 {
+                let x0 = 0.08 + (i as f32) * 0.30;
+                stroke_line(
+                    &[(x0, 0.28), (x0 + 0.22, 0.28), (x0 + 0.22, 0.72), (x0, 0.72), (x0, 0.28)],
+                    if i == 1 { accent_purple } else { stroke_white },
+                    window,
+                );
+                if i < 2 {
+                    stroke_line(&[(x0 + 0.22, 0.50), (x0 + 0.30, 0.50)], stroke_white, window);
+                }
+            }
+        }
+        ImageVisualKind::WaveformPlot => {
+            stroke_line(
+                &[
+                    (0.08, 0.35),
+                    (0.20, 0.35),
+                    (0.20, 0.20),
+                    (0.35, 0.20),
+                    (0.35, 0.35),
+                    (0.50, 0.35),
+                    (0.50, 0.20),
+                    (0.65, 0.20),
+                    (0.65, 0.35),
+                    (0.90, 0.35),
+                ],
+                stroke_white,
+                window,
+            );
+            stroke_line(
+                &[
+                    (0.08, 0.75),
+                    (0.35, 0.75),
+                    (0.35, 0.55),
+                    (0.65, 0.55),
+                    (0.65, 0.75),
+                    (0.90, 0.75),
+                ],
+                accent_purple,
+                window,
+            );
+        }
+    }
+}
+
+fn aligned_x(origin_x: Pixels, align_width: Pixels, line_width: Pixels, align: CoreAlign) -> Pixels {
+    match align {
+        CoreAlign::Left | CoreAlign::Justify => origin_x,
+        CoreAlign::Center => origin_x + (align_width - line_width) * 0.5,
+        CoreAlign::Right => origin_x + (align_width - line_width),
     }
 }
 
@@ -718,6 +2156,33 @@ fn map_align(align: CoreAlign) -> TextAlign {
         CoreAlign::Center => TextAlign::Center,
         CoreAlign::Right => TextAlign::Right,
     }
+}
+
+#[allow(non_snake_case)]
+fn StyleSet_default_body() -> StyleDef {
+    everyword_core::StyleSet::default_presets()
+        .get(&StyleId::new("body"))
+        .cloned()
+        .unwrap_or(StyleDef {
+            id: StyleId::new("body"),
+            name: "Body".to_string(),
+            built_in: true,
+            font_family: "Serif".to_string(),
+            font_size_pt: 12.5,
+            font_weight: FontWeight::Regular,
+            italic: false,
+            line_height: 1.5,
+            space_before_pt: 0.0,
+            space_after_pt: 8.0,
+            text_rgb: 0x111827,
+            align: CoreAlign::Left,
+            indent_pt: 0.0,
+            list_kind: everyword_core::ListKind::None,
+            drop_cap: false,
+            next_style: None,
+            numbering: None,
+            decoration: Default::default(),
+        })
 }
 
 /// Finds word boundaries around `offset` for double-click word selection.
