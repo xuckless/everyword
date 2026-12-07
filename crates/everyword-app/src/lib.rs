@@ -3135,8 +3135,8 @@ impl Render for EditorShell {
 
         // 1. Sync Wayland/CSD client inset + corner radii so OS blur/shadow matches our R=20 continuous shell
         //    with zero faint square window facade!
-        let (csd_inset, win_radii, framed_csd) = match window.window_decorations() {
-            Decorations::Client { tiling } if !window.is_maximized() => {
+        let (csd_inset, win_radii, framed_csd, resize_edges) = match window.window_decorations() {
+            Decorations::Client { tiling } if !window.is_maximized() && !window.is_fullscreen() => {
                 let r = px(Grid::WINDOW_RADIUS);
                 let z = px(0.);
                 let is_tiled = tiling.top || tiling.bottom || tiling.left || tiling.right;
@@ -3147,9 +3147,9 @@ impl Render for EditorShell {
                     bottom_left: if tiling.bottom || tiling.left { z } else { r },
                 };
                 let inset = if is_tiled { z } else { px(Grid::CSD_INSET) };
-                (inset, radii, !is_tiled)
+                (inset, radii, !is_tiled, window.is_resizable().then_some(tiling))
             }
-            _ => (px(0.), Corners::all(px(0.)), false),
+            _ => (px(0.), Corners::all(px(0.)), false, None),
         };
         if window.client_inset() != Some(csd_inset) {
             window.set_client_inset(csd_inset);
@@ -3690,9 +3690,33 @@ impl Render for EditorShell {
         );
 
         div()
+            .relative()
             .size_full()
             .p(csd_inset)
             .child(inner_shell)
+            .when_some(resize_edges, |frame, tiled| {
+                use parallax::gpui::{CursorStyle as Cursor, ResizeEdge as Edge};
+                // Place corners last so they win where horizontal and vertical strips meet.
+                let grip = csd_inset.max(px(Grid::U));
+                let corner = grip + px(Grid::U);
+                let regions = [
+                    (Edge::Top, tiled.top, Cursor::ResizeUpDown, div().top_0().left_0().right_0().h(grip)),
+                    (Edge::Bottom, tiled.bottom, Cursor::ResizeUpDown, div().bottom_0().left_0().right_0().h(grip)),
+                    (Edge::Left, tiled.left, Cursor::ResizeLeftRight, div().left_0().top_0().bottom_0().w(grip)),
+                    (Edge::Right, tiled.right, Cursor::ResizeLeftRight, div().right_0().top_0().bottom_0().w(grip)),
+                    (Edge::TopLeft, tiled.top || tiled.left, Cursor::ResizeUpLeftDownRight, div().top_0().left_0().size(corner)),
+                    (Edge::TopRight, tiled.top || tiled.right, Cursor::ResizeUpRightDownLeft, div().top_0().right_0().size(corner)),
+                    (Edge::BottomLeft, tiled.bottom || tiled.left, Cursor::ResizeUpRightDownLeft, div().bottom_0().left_0().size(corner)),
+                    (Edge::BottomRight, tiled.bottom || tiled.right, Cursor::ResizeUpLeftDownRight, div().bottom_0().right_0().size(corner)),
+                ];
+                frame.children(regions.into_iter().filter(|(_, blocked, _, _)| !blocked).map(
+                    |(edge, _, cursor, region)| region.absolute().occlude().cursor(cursor)
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            window.start_window_resize(edge);
+                        }),
+                ))
+            })
             .into_any_element()
     }
 }
@@ -3956,6 +3980,7 @@ pub fn open_window(cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1280.), px(900.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        is_resizable: true,
         titlebar: Some(TitlebarOptions {
             title: Some("everyword".into()),
             appears_transparent: true,
