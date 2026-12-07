@@ -17,8 +17,8 @@ use parallax::widgets::{
 };
 
 use crate::motion::{
-    DROPDOWN_CLOSE_MS, DROPDOWN_OPEN_MS, EASE_IN, EASE_IN_OUT, EASE_OUT, MOVE_MS,
-    POPOVER_START_SCALE, calm_settle_spring,
+    DROPDOWN_CLOSE_MS, EASE_IN, KNOB_STRETCH,
+    POPOVER_START_SCALE, move_transition,
 };
 
 /// Exact palette tokens from `EveryAI CreatorStudio` (`studio.css`) and `Wubble` (`tokens.slint`).
@@ -316,7 +316,7 @@ pub fn paper_sheet_shadows() -> [BoxShadow; 1] {
 /// - Borderless (`border: 0`) `#1F2027` / `#282A33` Athas controls
 /// - Restrained `#7656FA` / `#8B6CFF` violet accent
 /// - `200ms` ease-out open / `160ms` ease-in close (`-20%` exits) from `0.95` trigger anchor
-/// - `12%` knob & indicator stretch, zero bounce on everyday UI
+/// - `28%` knob and indicator stretch with an underdamped spring
 pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
     let mut theme = Theme::neutral(Appearance::Dark, behaviour);
 
@@ -424,13 +424,14 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
 
     // 20-Law Motion tokens on all Parallax widgets:
     // - Law #1, #2, #10, #11, #15: 200ms ease-out open from 0.95 anchor, 160ms (-20%) ease-in close
-    // - Law #5, #9, #13: 240ms ease-in-out indicator + 12% glass stretch + calm critically damped toggles
-    theme.motion.open = Timing::new(Duration::from_millis(DROPDOWN_OPEN_MS), EASE_OUT).into();
+    theme.motion.open = move_transition();
     theme.motion.close = Timing::new(Duration::from_millis(DROPDOWN_CLOSE_MS), EASE_IN).into();
-    theme.motion.hover = Timing::new(Duration::from_millis(150), EASE_OUT).into();
-    theme.motion.toggle = calm_settle_spring();
-    theme.motion.fast_spatial = calm_settle_spring();
-    theme.motion.indicator = Timing::new(Duration::from_millis(MOVE_MS), EASE_IN_OUT).into();
+    theme.motion.hover = move_transition();
+    theme.motion.toggle = move_transition();
+    theme.motion.fast_spatial = move_transition();
+    theme.motion.indicator = move_transition();
+    theme.motion.sheet = move_transition();
+    theme.motion.dialog = Some(move_transition());
 
     theme.parts.menu_open = MenuOpen::FromAnchor {
         start_scale: POPOVER_START_SCALE,
@@ -445,7 +446,7 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
         ring
     };
 
-    // Frosted glass material tokens with morph-from-trigger (Law #11), 12% indicator stretch (Law #5), and edge fade (Law #17).
+    // Frosted glass material tokens with morph-from-trigger (Law #11), 28% indicator stretch (Law #5), and edge fade (Law #17).
     let mut materials = MaterialTokens::solid(&theme.colors);
     let glass_tint = surface.opacity(0.72);
     let menu_glass = Material::Backdrop(frosted_backdrop(glass_tint, 28., 0.28));
@@ -458,7 +459,7 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
     materials.glass = {
         let mut g = GlassTokens::NEUTRAL;
         g.morph = true;
-        g.stretch = 0.12;
+        g.stretch = KNOB_STRETCH;
         g.edge_fade = 0.65;
         g
     };

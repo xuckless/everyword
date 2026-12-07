@@ -5,6 +5,7 @@
 //! & numbered lists, inline-editable tables, syntax-highlighted code blocks, and predictable images.
 
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use everyword_core::{
@@ -29,7 +30,7 @@ pub struct FontCatalog {
     pub sans: SharedString,
     pub mono: SharedString,
     /// `(canonical_key, display_label)` pairs offered in the Inspector Font dropdown.
-    pub choices: Vec<(String, String)>,
+    pub choices: Arc<[(String, String)]>,
 }
 
 impl FontCatalog {
@@ -98,7 +99,7 @@ impl FontCatalog {
             serif,
             sans,
             mono,
-            choices,
+            choices: choices.into(),
         }
     }
 
@@ -576,10 +577,10 @@ impl DocumentLayout {
 pub struct DocumentCanvas {
     pub shell: Entity<EditorShell>,
     pub focus_handle: FocusHandle,
-    pub document: Document,
+    pub document: Rc<Document>,
+    pub cached_layout: Option<Rc<DocumentLayout>>,
     pub fonts: FontCatalog,
     pub zoom_percent: u16,
-    pub right_inset: Pixels,
     pub hidden_flight_block: Option<usize>,
     pub edit_target: EditTarget,
     pub band_caret: usize,
@@ -594,7 +595,7 @@ pub struct DocumentCanvas {
 type ShapedBandPair = ([Arc<ShapedLine>; 3], [Arc<ShapedLine>; 3]);
 
 pub struct CanvasPrepaint {
-    layout: DocumentLayout,
+    layout: Rc<DocumentLayout>,
     band_lines: Vec<ShapedBandPair>,
 }
 
@@ -620,7 +621,7 @@ impl Element for DocumentCanvas {
         let doc = self.document.clone();
         let fonts = self.fonts.clone();
         let scale = (f32::from(self.zoom_percent) / 100.0).clamp(0.5, 2.5);
-        let right_inset = self.right_inset;
+        let cached = self.cached_layout.clone();
 
         let mut layout_style = Style::default();
         layout_style.size.width = parallax::gpui::relative(1.).into();
@@ -637,18 +638,20 @@ impl Element for DocumentCanvas {
                     .unwrap_or(px(820.));
                 let page_w = px(doc.page_setup.width_pt * scale);
                 let width = avail_w.max(page_w + px(48.));
-                let layout = build_document_layout(
-                    &doc,
-                    &fonts,
-                    scale,
-                    right_inset,
-                    Bounds::new(point(px(0.), px(0.)), size(width, px(900.))),
-                    window,
-                );
-                let total_h = layout
-                    .pages
-                    .last()
-                    .map(|p| p.sheet_bounds.origin.y + p.sheet_bounds.size.height + px(64.))
+                // Pagination uses physical page margins. Only page centering depends on viewport width.
+                let measured;
+                let layout = match cached.as_deref() {
+                    Some(layout) => layout,
+                    None => {
+                        measured = build_document_layout(
+                            &doc, &fonts, scale, px(0.),
+                            Bounds::new(point(px(0.), px(0.)), size(width, px(900.))), window,
+                        );
+                        &measured
+                    }
+                };
+                let total_h = layout.pages.last()
+                    .map(|p| p.sheet_bounds.bottom() - layout.bounds.top() + px(64.))
                     .unwrap_or(px(900.));
                 Size {
                     width,
@@ -669,14 +672,10 @@ impl Element for DocumentCanvas {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let scale = (f32::from(self.zoom_percent) / 100.0).clamp(0.5, 2.5);
-        let layout = build_document_layout(
-            &self.document,
-            &self.fonts,
-            scale,
-            self.right_inset,
-            bounds,
-            window,
-        );
+        let layout = self.cached_layout.as_ref().filter(|layout| layout.bounds == bounds)
+            .cloned().unwrap_or_else(|| Rc::new(build_document_layout(
+                &self.document, &self.fonts, scale, px(0.), bounds, window,
+            )));
         let total_pages = layout.page_count();
         let band_lines = shape_all_band_lines(
             &self.document.header_footer,
@@ -690,6 +689,7 @@ impl Element for DocumentCanvas {
         let cached = layout.clone();
         self.shell.update(cx, |shell, _| {
             shell.doc_layout = cached;
+            shell.layout_source = Some((self.document.clone(), window.scale_factor()));
         });
 
         CanvasPrepaint { layout, band_lines }

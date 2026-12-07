@@ -1,27 +1,6 @@
 //! Declarative 20-law motion specification for `everyword`.
 //!
-//! Mirrors the physics and timing tables of `EveryAI CreatorStudio` (`studio.css`, `physics.ts`)
-//! and `Wubble` (`tokens.slint`) built directly onto `parallax::motion`:
-//! 1. Ease-out for entrances (`EASE_OUT`: `cubic-bezier(0.22, 1.0, 0.36, 1.0)`)
-//! 2. Dropdowns at 150–250ms (`DROPDOWN_OPEN_MS = 200`)
-//! 3. Stagger list rows by 30ms (`ROW_STAGGER_MS = 30`)
-//! 4. Scale to 0.97 on press (`PRESS_SCALE = 0.97`, `PRESS_IN_MS = 120`, `PRESS_OUT_MS = 200`)
-//! 5. Stretch moving knobs 12% (`KNOB_STRETCH = 0.12`)
-//! 6. Stagger as details settle (`DETAIL_SETTLE_STAGGER_MS = 30`)
-//! 7. Arcs for object movement (`arc_bounds` via `MaterialRectArcTween`)
-//! 8. Pulse to confirm success (`PULSE_MS = 650`)
-//! 9. Ease-in-out for moves (`EASE_IN_OUT`: `cubic-bezier(0.65, 0.0, 0.35, 1.0)`)
-//! 10. Start popovers at 0.95 (`POPOVER_START_SCALE = 0.95`)
-//! 11. Enter from the trigger (`MenuOpen::FromAnchor { start_scale: 0.95 }` + glass `morph`)
-//! 12. Exit to the trigger (`Presence` exit scale to `0.95`)
-//! 13. No bounce on everyday UI (`SETTLE_SPRING` critically damped, `overshoot_clamping: true`)
-//! 14. Don't tween while held (`1:1` direct tracking during drag/hold)
-//! 15. Make exits 20% shorter (`exit_ms(enter)` = `enter * 4 / 5`)
-//! 16. Overlap old & new states (`OVERLAP_IN_MS = 240`, `OVERLAP_OUT_MS = 192`)
-//! 17. Masks for reveals & colour (`animate_size` clip + `BackdropMaterial::mask`)
-//! 18. Crossfade icons + blur (`ICON_SWAP_MS = 200`)
-//! 19. Rubber band past bounds (`rubber_band(delta, k)`)
-//! 20. Reuse the same `layoutId` (`LayoutExt::layout` + shared rail indicator bounds)
+//! Shared timing, spring response, and geometry for editor chrome.
 
 use std::time::Duration;
 
@@ -38,6 +17,9 @@ pub const EASE_OUT: Cubic = Cubic::new(0.22, 1.0, 0.36, 1.0);
 pub const EASE_IN_OUT: Cubic = Cubic::new(0.65, 0.0, 0.35, 1.0);
 /// `CreatorStudio` & `Wubble` exit curve: `cubic-bezier(0.55, 0.0, 1.0, 0.45)`.
 pub const EASE_IN: Cubic = Cubic::new(0.55, 0.0, 1.0, 0.45);
+
+/// Fast arrival with a small rebound for finite entrance effects.
+pub const REBOUND: Cubic = Cubic::new(0.18, 1.45, 0.35, 1.0);
 
 /// Law #15: every exit duration is exactly 20% shorter (`0.8×`) than its entrance.
 pub const fn exit_ms(enter_ms: u64) -> u64 {
@@ -59,16 +41,16 @@ pub const PANEL_OUT_MS: u64 = exit_ms(PANEL_IN_MS);
 /// Law #9: spatial moves (sliding segmented thumb, paper re-center, disclosure height) at `240ms`.
 pub const MOVE_MS: u64 = 240;
 
-/// Law #3 & #6: list rows and settling details stagger by `30ms`.
-pub const ROW_STAGGER_MS: u64 = 30;
+/// Law #3 & #6: list rows and settling details stagger by `12ms`.
+pub const ROW_STAGGER_MS: u64 = 12;
 
 /// Law #4: tactile press scale (`0.97` over `120ms` in, `200ms` ease-out release).
 pub const PRESS_SCALE: f32 = 0.97;
 pub const PRESS_IN_MS: u64 = 120;
 pub const PRESS_OUT_MS: u64 = 200;
 
-/// Law #5: moving switch knobs and rail indicators stretch by `12%` along travel.
-pub const KNOB_STRETCH: f32 = 0.12;
+/// Law #5: moving switch knobs and rail indicators stretch by `28%` along travel.
+pub const KNOB_STRETCH: f32 = 0.28;
 
 /// Law #10: popovers, menus, and anchored sheets start and end at `0.95` scale.
 pub const POPOVER_START_SCALE: f32 = 0.95;
@@ -93,16 +75,7 @@ pub fn exit_transition(enter_ms: u64) -> Transition {
 }
 
 pub fn move_transition() -> Transition {
-    Timing::new(Duration::from_millis(MOVE_MS), EASE_IN_OUT).into()
-}
-
-/// Law #13: critically damped settle spring (`ζ = 1.0`, `overshoot_clamping = true`) — zero bounce on everyday UI.
-pub fn calm_settle_spring() -> Transition {
-    Spring {
-        overshoot_clamping: true,
-        ..Spring::with_duration(Duration::from_millis(240), 1.0)
-    }
-    .into()
+    Spring::from_response(Duration::from_millis(220), 0.59).into()
 }
 
 /// Law #20 & #9: shared-`layoutId` transition moving elements smoothly along `EASE_IN_OUT` with zero bounce.
@@ -118,7 +91,7 @@ pub fn popover_enter_effects(origin_offset: Point<Pixels>) -> Effects {
         .fade_in()
         .duration(Duration::from_millis(DROPDOWN_OPEN_MS))
         .curve(EASE_OUT)
-        .scale(Some(POPOVER_START_SCALE), Some(1.0))
+        .scale(Some(POPOVER_START_SCALE), Some(1.0)).curve(REBOUND)
         .move_(Some(origin_offset), Some(Point::new(px(0.), px(0.))))
 }
 
@@ -138,7 +111,7 @@ pub fn overlap_enter_effects() -> Effects {
         .fade_in()
         .duration(Duration::from_millis(OVERLAP_IN_MS))
         .curve(EASE_OUT)
-        .move_y(Some(px(5.)), Some(px(0.)))
+        .move_y(Some(px(9.)), Some(px(0.))).curve(REBOUND)
 }
 
 /// Law #16 & #15: overlapping section/tab exit (`192ms` `-20%` fade + upward drift).
@@ -150,7 +123,7 @@ pub fn overlap_exit_effects() -> Effects {
         .move_y(Some(px(0.)), Some(px(-5.)))
 }
 
-/// Law #3 & #6: staggered row/detail entrance (`30ms * index` delay, `200ms` ease-out).
+/// Law #3 & #6: staggered row/detail entrance (`12ms * index` delay, `200ms` ease-out).
 pub fn staggered_row_effects(index: usize) -> Effects {
     let delay_ms = (index.min(12) as u64) * ROW_STAGGER_MS;
     Effects::new()
@@ -158,7 +131,7 @@ pub fn staggered_row_effects(index: usize) -> Effects {
         .delay(Duration::from_millis(delay_ms))
         .duration(Duration::from_millis(DROPDOWN_OPEN_MS))
         .curve(EASE_OUT)
-        .move_y(Some(px(6.)), Some(px(0.)))
+        .move_y(Some(px(6.)), Some(px(0.))).curve(REBOUND)
 }
 
 /// Law #19: exact hyperbolic rubber-band curve from `physics.ts`:
@@ -183,11 +156,14 @@ pub fn rubber_clamp(raw: f32, min: f32, max: f32, k: f32) -> f32 {
     }
 }
 
-/// Law #5: computes the mid-flight horizontal stretch factor (`1.0` at endpoints, `1.12` at `t = 0.5`).
-pub fn knob_stretch_at(progress: f32) -> f32 {
-    let p = progress.clamp(0.0, 1.0);
-    let bell = 4.0 * p * (1.0 - p);
-    1.0 + KNOB_STRETCH * bell
+/// Stretch toward the target and compress at the ends of the rail during overshoot.
+pub fn rail_edges(position: f32, target: f32, segments: usize) -> (f32, f32) {
+    let end = segments.max(1) as f32;
+    let stretch = (target - position).abs().min(1.) * KNOB_STRETCH;
+    (
+        (position - stretch * 0.5).clamp(0., end - 0.5),
+        (position + 1. + stretch * 0.5).clamp(0.5, end),
+    )
 }
 
 /// Law #7: evaluates curved 2D object trajectory between `from` and `to` along `MaterialRectArcTween`.
@@ -219,12 +195,16 @@ mod tests {
             }
         }
 
-        assert_eq!(ROW_STAGGER_MS, 30);
+        assert_eq!(ROW_STAGGER_MS, 12);
         assert!((PRESS_SCALE - 0.97).abs() < 1e-6);
         assert!((POPOVER_START_SCALE - 0.95).abs() < 1e-6);
-        assert!((knob_stretch_at(0.0) - 1.0).abs() < 1e-6);
-        assert!((knob_stretch_at(0.5) - 1.12).abs() < 1e-6);
-        assert!((knob_stretch_at(1.0) - 1.0).abs() < 1e-6);
+        for (position, target, left, right) in [
+            (1., 1., 1., 2.), (1., 2., 0.86, 2.14),
+            (-0.2, 0., 0., 0.828), (3.2, 3., 3.172, 4.),
+        ] {
+            let edges = rail_edges(position, target, 4);
+            assert!((edges.0 - left).abs() < 1e-5 && (edges.1 - right).abs() < 1e-5);
+        }
 
         // Rubber-band invariants: zero at 0, odd symmetry, strictly bounded by k, monotonic.
         let rb_rows = [

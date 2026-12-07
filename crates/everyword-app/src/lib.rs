@@ -8,6 +8,7 @@ pub mod motion;
 pub mod theme;
 
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Duration;
 
 use everyword_core::{
@@ -41,7 +42,7 @@ use crate::editor::{
 use crate::icons::{IconGlyph, crossfade_icon, vector_icon};
 use crate::motion::{
     ARC_FLIGHT_MS, EASE_IN, EASE_OUT, PANEL_IN_MS, PANEL_OUT_MS, PRESS_IN_MS, PRESS_OUT_MS,
-    PRESS_SCALE, PULSE_MS, RUBBER_SEAM_K, arc_bounds, calm_settle_spring, entrance_transition,
+    PRESS_SCALE, PULSE_MS, RUBBER_SEAM_K, arc_bounds, entrance_transition,
     move_transition, overlap_enter_effects, overlap_exit_effects, popover_enter_effects,
     popover_exit_effects, rubber_clamp,
 };
@@ -218,7 +219,8 @@ pub struct EditorShell {
     editing_title: bool,
     doc_focus: FocusHandle,
     pub(crate) fonts: FontCatalog,
-    pub(crate) doc_layout: DocumentLayout,
+    pub(crate) doc_layout: Rc<DocumentLayout>,
+    layout_source: Option<(Rc<Document>, f32)>,
     pub(crate) image_staging: ImageStagingState,
     vault: Option<Vault>,
     pub(crate) saved_style_sets: Vec<String>,
@@ -749,7 +751,8 @@ impl EditorShell {
             editing_title: false,
             doc_focus,
             fonts,
-            doc_layout: DocumentLayout::default(),
+            doc_layout: Rc::default(),
+            layout_source: None,
             image_staging: ImageStagingState::Closed,
             vault,
             saved_style_sets,
@@ -2718,12 +2721,12 @@ impl Render for EditorShell {
         window.set_client_corner_radii(win_radii);
 
         // 2. Advance implicit physics:
-        //    - Inspector seam width (`1:1` direct while held, critically damped spring on release)
+        //    - Inspector seam width (`1:1` direct while held, spring on release)
         let shown_inspector_w = if matches!(self.seam_state, InspectorSeamState::Dragging { .. }) {
             self.inspector_width
         } else {
             self.inspector_width_anim
-                .animate(self.inspector_width, calm_settle_spring(), window, cx)
+                .animate(self.inspector_width, move_transition(), window, cx)
         };
         let target_right_inset = if self.inspector_open {
             shown_inspector_w + Grid::CHROME_MARGIN * 2.0
@@ -2784,6 +2787,15 @@ impl Render for EditorShell {
         let (sel_start, sel_end) = self.ordered_selection();
         let staging_open = matches!(self.image_staging, ImageStagingState::Staging { .. });
         let (status_hex, status_label) = self.save_status_meta();
+        let cached_source = self.layout_source.as_ref().filter(|(doc, dpi)| {
+            **doc == self.document && *dpi == window.scale_factor()
+        });
+        let canvas_document = cached_source
+            .map(|(doc, _)| doc.clone())
+            .unwrap_or_else(|| Rc::new(self.document.clone()));
+        let cached_layout = cached_source
+            .filter(|_| self.doc_layout.scale == (f32::from(self.zoom_percent) / 100.).clamp(0.5, 2.5))
+            .map(|_| self.doc_layout.clone());
         let page_count = self.doc_layout.pages.len().max(1);
         let (word_count, _) = self.document.word_and_char_count();
 
@@ -3252,7 +3264,8 @@ impl Render for EditorShell {
             .fade_in()
             .duration(Duration::from_millis(PANEL_IN_MS))
             .curve(EASE_OUT)
-            .move_x(Some(px(shown_inspector_w + 20.0)), Some(px(0.)));
+            .move_x(Some(px(shown_inspector_w + 20.0)), Some(px(0.)))
+            .curve(motion::REBOUND);
         let drawer_exit = Effects::new()
             .fade_out()
             .duration(Duration::from_millis(PANEL_OUT_MS))
@@ -3589,10 +3602,10 @@ impl Render for EditorShell {
                                 .child(DocumentCanvas {
                                     shell: cx.entity().clone(),
                                     focus_handle: self.doc_focus.clone(),
-                                    document: self.document.clone(),
+                                    document: canvas_document,
+                                    cached_layout,
                                     fonts: self.fonts.clone(),
                                     zoom_percent: self.zoom_percent,
-                                    right_inset: px(0.),
                                     hidden_flight_block,
                                     edit_target: self.edit_target,
                                     band_caret: self.band_caret,

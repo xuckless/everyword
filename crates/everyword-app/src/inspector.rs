@@ -4,10 +4,9 @@
 //! - Strict `4px` spatial lattice + Golden-Ratio (`φ ≈ 1.618`) two-column alignment (`164 + 12 + 96 = 272px`)
 //! - Borderless `#1F2027` / `#282A33` controls with concentric inner radii (`R_inner = R_outer - inset`)
 //! - Zero eyebrows, pills, tags, fake chevrons, or redundant copy
-//! - Full 20-law motion integration: `0.97` press scale, `12%` indicator stretch, `30ms` row stagger,
+//! - Full 20-law motion integration: `0.97` press scale, `28%` indicator stretch, `12ms` row stagger,
 //!   `0.95` trigger-origin popovers with `20%` shorter exits, clipped disclosure masks, and `Presence` tab overlap.
 
-use std::time::Duration;
 
 use everyword_core::{
     AutoNumbering, BlockKind, FitOutcome, ImageStagingEvent, ImageStagingState, ImageVisualKind,
@@ -18,18 +17,18 @@ use parallax::gpui::{
     MouseDownEvent, MouseUpEvent, Pixels, Point, SharedString, Window, div, prelude::*, px, rgb,
 };
 use parallax::motion::{
-    AnimateExt as _, Chain as _, ImplicitExt as _, LayoutExt as _, Presence, Timing,
+    AnimateExt as _, Chain as _, ImplicitExt as _, LayoutExt as _, Presence,
 };
 use parallax::widgets::{
     ActiveTheme as _, Button, ButtonVariant, Checkbox, CheckboxState, ColorPicker, ControlSize, Disclosure, Popover,
-    SegmentItem, SegmentedControl, Select, SpinButton, Switch,
+    ScrollView, ScrollbarMode, Scrollbars, SegmentItem, SegmentedControl, Select, SpinButton, Switch,
 };
 
 use crate::editor::map_weight;
 use crate::icons::{IconGlyph, vector_icon};
 use crate::motion::{
-    EASE_OUT, PRESS_IN_MS, PRESS_OUT_MS, PRESS_SCALE,
-    move_transition, overlap_enter_effects, overlap_exit_effects, staggered_row_effects,
+    PRESS_SCALE,
+    rail_edges, move_transition, overlap_enter_effects, overlap_exit_effects, staggered_row_effects,
 };
 use crate::theme::{
     ChromeColors, Grid, apply_frost_glass, concentric_radius, continuous, floating_panel_shadows,
@@ -62,6 +61,33 @@ const FORMAT_CYCLE: [(NumberingFormat, &str); 4] = [
     (NumberingFormat::UpperRoman, "I, II, III"),
 ];
 
+fn hover_cell(id: SharedString, tint: Hsla, window: &mut Window, cx: &mut App) -> parallax::gpui::Stateful<parallax::gpui::Div> {
+    let hover = window.use_keyed_state(SharedString::from(format!("{id}-hover")), cx, |_, _| false);
+    let progress = window.animated(
+        SharedString::from(format!("{id}-hover-fill")),
+        if *hover.read(cx) { 1.0_f32 } else { 0.0 },
+        move_transition(), cx,
+    );
+    // Expand the painted surface while keeping the pointer hit area stationary.
+    let inset = 5. * (1. - progress);
+    div()
+        .id(id)
+        .relative()
+        .child(
+            div().absolute()
+                .left(px(inset)).right(px(inset))
+                .top(px(inset * 0.5)).bottom(px(inset * 0.5))
+                .rounded(px(Grid::CONTROL_RADIUS))
+                .bg(tint.opacity(progress.clamp(0., 1.))),
+        )
+        .on_hover(move |inside, _, cx| {
+            hover.update(cx, |value, cx| {
+                *value = *inside;
+                cx.notify();
+            });
+        })
+}
+
 /// Law #4 (`Scale to 0.97 on press`): tactile pressable wrapper tracked per element ID.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pressable_cell(
@@ -81,11 +107,10 @@ pub(crate) fn pressable_cell(
         |_, _| false,
     );
     let is_held = *held_state.read(cx);
-    let dur = if is_held { PRESS_IN_MS } else { PRESS_OUT_MS };
     let scale = window.animated(
         SharedString::from(format!("{id}-scale")),
         if is_held { PRESS_SCALE } else { 1.0_f32 },
-        Timing::new(Duration::from_millis(dur), EASE_OUT),
+        move_transition(),
         cx,
     );
 
@@ -98,10 +123,10 @@ pub(crate) fn pressable_cell(
     let h_down = held_state.clone();
     let h_up = held_state.clone();
 
-    div()
-        .id(id)
+    hover_cell(id, hover_bg, window, cx)
         .role(parallax::gpui::Role::Button)
         .aria_label(a11y_label.into())
+        .rounded(px(radius_px))
         .flex_1()
         .h(px(height_px))
         .py(px(press_inset))
@@ -142,7 +167,7 @@ pub(crate) fn pressable_cell(
                         .border_color(active_ring)
                         .text_color(rgb(ChromeColors::FOREGROUND))
                 })
-                .when(!is_selected, |d| d.hover(move |s| s.bg(hover_bg)))
+
                 .child(child),
         )
         .into_any_element()
@@ -234,13 +259,14 @@ pub(crate) fn sliding_rail<const N: usize>(
         .items_center();
 
     if selected_idx.is_some() {
+        let (left, right) = rail_edges(anim_pos, target_pos, N);
         container = container.child(
             div()
                 .id(SharedString::from(format!("{rail_id}-shared-ind")))
                 .absolute()
-                .left(px(inset + anim_pos * seg_w))
+                .left(px(inset + left * seg_w))
                 .top(px(inset))
-                .w(px(seg_w))
+                .w(px((right - left) * seg_w))
                 .h(px(seg_h))
                 .rounded(px(inner_r))
                 .bg(rgb(ChromeColors::PURPLE_SURFACE))
@@ -264,10 +290,7 @@ pub(crate) fn sliding_rail<const N: usize>(
         let scale = window.animated(
             SharedString::from(format!("{cell_id}-sc")),
             if is_held { PRESS_SCALE } else { 1.0_f32 },
-            Timing::new(
-                Duration::from_millis(if is_held { PRESS_IN_MS } else { PRESS_OUT_MS }),
-                EASE_OUT,
-            ),
+            move_transition(),
             cx,
         );
         let pad_v = (seg_h * (1.0 - scale)) * 0.5;
@@ -275,8 +298,7 @@ pub(crate) fn sliding_rail<const N: usize>(
         let hu = held_state.clone();
 
         container = container.child(
-            div()
-                .id(cell_id)
+            hover_cell(cell_id, if is_sel { hover_bg.opacity(0.) } else { hover_bg }, window, cx)
                 .role(parallax::gpui::Role::Button)
                 .aria_label(a11y)
                 .relative()
@@ -288,7 +310,7 @@ pub(crate) fn sliding_rail<const N: usize>(
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(!is_sel, |d| d.hover(move |s| s.bg(hover_bg)))
+
                 .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, _, cx| {
                     hd.update(cx, |v, cx| {
                         *v = true;
@@ -334,10 +356,7 @@ fn square_tile(
     let scale = window.animated(
         SharedString::from(format!("{id}-scale")),
         if is_held { PRESS_SCALE } else { 1.0_f32 },
-        Timing::new(
-            Duration::from_millis(if is_held { PRESS_IN_MS } else { PRESS_OUT_MS }),
-            EASE_OUT,
-        ),
+        move_transition(),
         cx,
     );
     let pad = 8.0 * scale;
@@ -535,13 +554,19 @@ fn render_format_inspector(
         .anchor(Anchor::TopLeft)
         .accessibility_label("Paragraph Styles")
         .trigger(style_card_trigger)
-        .content(move |_popover_state, _window, cx_pop| {
+        .content(move |_popover_state, window, cx_pop| {
             let pop_entity = cx_pop.entity().clone();
             let view_create = view_drawer.clone();
             let view_del = view_drawer.clone();
             let pop_create = pop_entity.clone();
             let pop_del = pop_entity.clone();
 
+            let theme = cx_pop.theme();
+            let primary = theme.colors.primary;
+            let on_primary = theme.colors.primary_foreground;
+            let max_height = theme.size.list_max_height;
+            let list_height = px(all_styles.len() as f32 * 36.).min(max_height);
+            let gutter = theme.lists.scrollbar_thumb_active + theme.lists.scrollbar_inset * 2.;
             div()
                 .w(px(inner_width_px))
                 .p(px(4.))
@@ -598,11 +623,12 @@ fn render_format_inspector(
                         ),
                 )
                 .child(
-                    div()
-                        .id("paragraph-style-list")
-                        .max_h(px(252.))
-                        .overflow_y_scroll()
-                        .children(all_styles.into_iter().map(|st| {
+                    ScrollView::new("paragraph-style-list")
+                        .w_full()
+                        .h(list_height)
+                        .scrollbar(Scrollbars::Mode(ScrollbarMode::Scrolling))
+                        .accessibility_label("Paragraph style options")
+                        .child(div().w_full().pr(gutter).children(all_styles.into_iter().map(|st| {
                             let id = st.id.clone();
                             let is_cur = id == selected_id;
                             let fam = fonts.family_for(&st.font_family);
@@ -612,8 +638,10 @@ fn render_format_inspector(
                             let pop_pick = pop_entity.clone();
                             let row_id = SharedString::from(format!("drawer-style-{}", id.as_str()));
 
-                            div()
-                                .id(row_id)
+                            hover_cell(row_id, primary.opacity(if is_cur { 0. } else { 0.18 }), window, cx_pop)
+                                .role(parallax::gpui::Role::Button)
+                                .aria_label(st.name.clone())
+                                .w_full()
                                 .h(px(36.))
                                 .px(px(12.))
                                 .rounded(px(Grid::CONTROL_RADIUS))
@@ -622,13 +650,9 @@ fn render_format_inspector(
                                 .items_center()
                                 .justify_between()
                                 .when(is_cur, |d| {
-                                    d.bg(rgb(ChromeColors::PURPLE_SURFACE))
-                                        .border_1()
-                                        .border_color(rgb(ChromeColors::PURPLE))
+                                    d.bg(primary)
                                 })
-                                .when(!is_cur, |d| {
-                                    d.hover(|s| s.bg(rgb(ChromeColors::CONTROL_BG)))
-                                })
+
                                 .on_click(move |_: &ClickEvent, window, cx| {
                                     view_pick.update(cx, |s, cx| {
                                         s.select_and_apply_style(id.clone(), window, cx);
@@ -640,18 +664,20 @@ fn render_format_inspector(
                                         .font_family(fam)
                                         .font_weight(wt)
                                         .when(st.italic, |d| d.italic())
+                                        .flex_1().min_w_0().truncate()
+                                        .line_height(parallax::gpui::relative(1.5))
                                         .text_size(sz)
-                                        .text_color(fg)
+                                        .text_color(if is_cur { on_primary } else { fg })
                                         .child(st.name),
                                 )
                                 .when(is_cur, |d| {
                                     d.child(vector_icon(
                                         IconGlyph::Check,
                                         14.,
-                                        rgb(ChromeColors::PURPLE).into(),
+                                        on_primary,
                                     ))
                                 })
-                        })),
+                        }))),
                 )
         });
 
@@ -671,7 +697,7 @@ fn render_format_inspector(
         .gap(px(Grid::INSPECTOR_SECTION_GAP))
         // 1. Style Preview Selector (`48px = 12u`)
         .child(style_drawer)
-        // 2. 3-way SegmentedControl (`Style | Layout | More`, `36px = 9u`, 12% glass stretch)
+        // 2. 3-way SegmentedControl (`Style | Layout | More`, `36px = 9u`, 28% glass stretch)
         .child(
             SegmentedControl::new("format-inspector-tabs")
                 .w_full()
@@ -1077,7 +1103,7 @@ fn render_style_tab(
                 .animate("sec-typo")
                 .add_effects(staggered_row_effects(0)),
         )
-        // ── Section 2: Alignment & Indent (stagger 30ms) ───────────────────
+        // ── Section 2: Alignment & Indent (stagger 12ms) ───────────────────
         .child(
             div()
                 .id("paragraph-align-group")
@@ -1803,7 +1829,7 @@ fn render_document_inspector(
                 .animate("doc-margins")
                 .add_effects(staggered_row_effects(1)),
         )
-        // 3. Templates (staggered 30ms apart)
+        // 3. Templates (staggered 12ms apart)
         .child(
             div()
                 .w_full()
