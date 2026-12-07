@@ -25,6 +25,8 @@ pub use syntax::{SyntaxKind, highlight_code_line};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CoreError {
+    #[error("invalid document: {0}")]
+    InvalidDocument(&'static str),
     #[error("unknown style id: {0}")]
     UnknownStyle(String),
     #[error("cannot delete built-in style: {0}")]

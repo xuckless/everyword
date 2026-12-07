@@ -1663,6 +1663,9 @@ dependencies = [
  "everyword-store",
  "log",
  "parallax",
+ "parallax-native-ui",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]
@@ -1680,6 +1683,7 @@ dependencies = [
  "everyword-core",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -4228,6 +4232,30 @@ dependencies = [
  "parallax-gpui",
  "thiserror 2.0.21",
  "web-time",
+]
+
+[[package]]
+name = "parallax-native-ui"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e27879c8e1326e39e99ef8b928017f6ccf8abb3770aa614facc30a38e760f455"
+dependencies = [
+ "ashpd",
+ "futures-channel",
+ "js-sys",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "parallax",
+ "raw-window-handle",
+ "serde_json",
+ "thiserror 2.0.21",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "windows 0.62.2",
+ "windows-collections 0.3.2",
 ]
 
 [[package]]

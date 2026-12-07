@@ -46,7 +46,7 @@ fn headless_real_font_shaper_paginates_multi_page_document_without_margin_overfl
     let mut shell_slot = None;
     let win = hcx
         .open_window(size(px(1280.), px(900.)), |window, cx| {
-            let shell = cx.new(|cx| EditorShell::new_with_document(doc, window, cx));
+            let shell = cx.new(|cx| EditorShell::with_vault(doc, None, window, cx));
             shell_slot = Some(shell.clone());
             cx.new(|cx| Root::new(shell, window, cx))
         })
@@ -133,7 +133,7 @@ fn accessibility_tree_exposes_pages_toolbar_and_inspector_controls(cx: &mut Test
     });
     let (_, vcx) = cx.add_window_view(|window, cx| {
         let doc = Document::from_template(TemplateKind::Essay);
-        let shell = cx.new(|cx| EditorShell::new_with_document(doc, window, cx));
+        let shell = cx.new(|cx| EditorShell::with_vault(doc, None, window, cx));
         Root::new(shell, window, cx)
     });
     vcx.simulate_resize(size(px(1280.), px(900.)));
@@ -201,7 +201,7 @@ fn custom_wgsl_frost_and_stage_shaders_compile_and_floating_stage_clears_islands
     let mut shell_slot = None;
     let win = hcx
         .open_window(size(px(1280.), px(900.)), |window, cx| {
-            let shell = cx.new(|cx| EditorShell::new_with_document(doc, window, cx));
+            let shell = cx.new(|cx| EditorShell::with_vault(doc, None, window, cx));
             shell_slot = Some(shell.clone());
             cx.new(|cx| Root::new(shell, window, cx))
         })

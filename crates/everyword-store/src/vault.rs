@@ -1,6 +1,7 @@
 //! Explicit auto-save lifecycle and local-first JSON vault storage.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use everyword_core::{Document, StyleSet};
@@ -13,6 +14,10 @@ pub enum VaultError {
         #[source]
         source: std::io::Error,
     },
+    #[error(transparent)]
+    Document(#[from] everyword_core::CoreError),
+    #[error("Invalid document: {0}")]
+    InvalidDocument(String),
     #[error("serialization error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -50,12 +55,13 @@ pub fn transition_save_state(state: SaveState, event: SaveEvent) -> SaveState {
             revision: revision + 1,
         },
 
-        (SaveState::Dirty { revision } | SaveState::Failed { revision, .. }, SaveEvent::FlushStarted) => {
-            SaveState::Saving { revision }
-        }
-        (other @ (SaveState::Saved { .. } | SaveState::Saving { .. }), SaveEvent::FlushStarted) => {
-            other
-        }
+        (
+            SaveState::Saved { revision }
+            | SaveState::Dirty { revision }
+            | SaveState::Failed { revision, .. },
+            SaveEvent::FlushStarted,
+        ) => SaveState::Saving { revision },
+        (other @ SaveState::Saving { .. }, SaveEvent::FlushStarted) => other,
 
         (SaveState::Saving { revision }, SaveEvent::FlushSucceeded { flushed_revision }) => {
             if flushed_revision >= revision {
@@ -79,6 +85,22 @@ pub struct Vault {
     root: PathBuf,
 }
 
+/// A fully written revision waiting for the editor to confirm it is still current.
+pub struct PendingDocument {
+    file: tempfile::NamedTempFile,
+    path: PathBuf,
+}
+
+impl PendingDocument {
+    pub fn commit(self) -> Result<PathBuf, VaultError> {
+        self.file.persist(&self.path).map_err(|e| VaultError::Io {
+            path: self.path.clone(),
+            source: e.error,
+        })?;
+        Ok(self.path)
+    }
+}
+
 impl Vault {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
         let root = root.into();
@@ -94,19 +116,76 @@ impl Vault {
     }
 
     pub fn save_document(&self, doc: &Document) -> Result<PathBuf, VaultError> {
-        let path = self.document_path(&doc.id);
-        let bytes = serde_json::to_vec_pretty(doc)?;
-        fs::write(&path, bytes).map_err(|source| VaultError::Io {
+        self.prepare_document(doc)?.commit()
+    }
+
+    pub fn prepare_document(&self, doc: &Document) -> Result<PendingDocument, VaultError> {
+        let path = self.document_path(&doc.id)?;
+        let bytes = Self::document_bytes(doc)?;
+        let write = || -> std::io::Result<_> {
+            let mut file = tempfile::NamedTempFile::new_in(self.root.join("documents"))?;
+            file.write_all(&bytes)?;
+            file.as_file().sync_all()?;
+            Ok(file)
+        };
+        let file = write().map_err(|source| VaultError::Io {
             path: path.clone(),
             source,
         })?;
-        Ok(path)
+        Ok(PendingDocument { file, path })
+    }
+
+    pub fn document_bytes(doc: &Document) -> Result<Vec<u8>, VaultError> {
+        Ok(serde_json::to_vec_pretty(doc)?)
+    }
+
+    pub fn decode_document(bytes: &[u8]) -> Result<Document, VaultError> {
+        let document: Document = serde_json::from_slice(bytes)?;
+        document.validate_for_editing()?;
+        Ok(document)
     }
 
     pub fn load_document(&self, id: &str) -> Result<Document, VaultError> {
-        let path = self.document_path(id);
+        let path = self.document_path(id)?;
         let bytes = fs::read(&path).map_err(|source| VaultError::Io { path, source })?;
-        Ok(serde_json::from_slice(&bytes)?)
+        Self::decode_document(&bytes)
+    }
+
+    pub fn latest_document(&self) -> Result<Option<Document>, VaultError> {
+        let dir = self.root.join("documents");
+        let entries = fs::read_dir(&dir).map_err(|source| VaultError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        let mut latest = None;
+        for entry in entries {
+            let entry = entry.map_err(|source| VaultError::Io {
+                path: dir.clone(),
+                source,
+            })?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".ewd.json")) else {
+                continue;
+            };
+            let metadata = entry.metadata().map_err(|source| VaultError::Io {
+                path: entry.path(),
+                source,
+            })?;
+            if metadata.is_file() {
+                let modified = metadata.modified().map_err(|source| VaultError::Io {
+                    path: entry.path(),
+                    source,
+                })?;
+                latest = latest.max(Some((modified, id.to_owned())));
+            }
+        }
+        latest
+            .map(|(_, id)| {
+                let mut document = self.load_document(&id)?;
+                document.id = id;
+                Ok(document)
+            })
+            .transpose()
     }
 
     pub fn save_style_set(&self, slug: &str, set: &StyleSet) -> Result<PathBuf, VaultError> {
@@ -158,8 +237,11 @@ impl Vault {
             .join(".everyword")
     }
 
-    fn document_path(&self, id: &str) -> PathBuf {
-        self.root.join("documents").join(format!("{id}.ewd.json"))
+    fn document_path(&self, id: &str) -> Result<PathBuf, VaultError> {
+        if id.is_empty() || id.contains(['/', '\\', ':']) {
+            return Err(VaultError::InvalidDocument("Invalid vault filename".into()));
+        }
+        Ok(self.root.join("documents").join(format!("{id}.ewd.json")))
     }
 }
 
@@ -216,24 +298,46 @@ mod tests {
                 },
             ),
             (
-                "flush from saved is no-op",
+                "explicit save of an unchanged document can report an I/O error",
                 SaveState::Saved { revision: 2 },
                 SaveEvent::FlushStarted,
-                SaveState::Saved { revision: 2 },
+                SaveState::Saving { revision: 2 },
             ),
         ];
 
         for (name, start, event, expected) in cases {
-            assert_eq!(transition_save_state(start, event), expected, "case: {name}");
+            assert_eq!(
+                transition_save_state(start, event),
+                expected,
+                "case: {name}"
+            );
         }
     }
 
     #[test]
+    fn recovery_ignores_uncommitted_revisions() -> Result<(), VaultError> {
+        let temp = tempfile::tempdir().map_err(|source| VaultError::Io {
+            path: std::env::temp_dir(),
+            source,
+        })?;
+        let vault = Vault::open(temp.path())?;
+        assert_eq!(vault.latest_document()?, None);
+        let mut doc = Document::sample_assignment();
+        vault.save_document(&doc)?;
+        let original = doc.clone();
+        doc.title = "Next revision".into();
+        let pending = vault.prepare_document(&doc)?;
+        assert_eq!(vault.latest_document()?, Some(original));
+        pending.commit()?;
+        assert_eq!(vault.latest_document()?, Some(doc.clone()));
+        doc.id = "../outside".into();
+        assert!(vault.save_document(&doc).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn vault_round_trips_document_and_style_set() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!(
-            "everyword-vault-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("everyword-vault-test-{}", std::process::id()));
         let vault = Vault::open(&dir)?;
 
         let doc = Document::sample_assignment();

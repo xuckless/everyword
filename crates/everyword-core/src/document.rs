@@ -397,6 +397,35 @@ impl Document {
         }
     }
 
+    /// Checks structural invariants required by the editor when reopening serialized data.
+    pub fn validate_for_editing(&self) -> Result<(), CoreError> {
+        if self.blocks.is_empty() {
+            return Err(CoreError::InvalidDocument(
+                "The document has no editable blocks",
+            ));
+        }
+        let mut ids = std::collections::HashSet::new();
+        for block in &self.blocks {
+            if !ids.insert(block.id)
+                || block.id.0 >= self.next_block_id
+                || self.next_block_id == u64::MAX
+            {
+                return Err(CoreError::InvalidDocument("Invalid block identifiers"));
+            }
+            if let BlockKind::Table(t) = &block.kind
+                && (t.rows == 0
+                    || t.cols == 0
+                    || t.cells.len() != t.rows
+                    || t.cells.iter().any(|row| row.len() != t.cols))
+            {
+                return Err(CoreError::InvalidDocument(
+                    "Table dimensions do not match its cells",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Builds a starter document from a named template.
     pub fn from_template(template: TemplateKind) -> Self {
         match template {

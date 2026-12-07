@@ -4,6 +4,7 @@
 pub mod editor;
 mod icons;
 mod inspector;
+mod menus;
 pub mod motion;
 pub mod theme;
 
@@ -57,6 +58,16 @@ parallax::gpui::actions!(
         Undo,
         Redo,
         SaveDocument,
+        NewDocument,
+        OpenDocumentCopy,
+        ExportDocument,
+        ExportText,
+        ShowVault,
+        ToggleInspector,
+        FullScreen,
+        MinimizeWindow,
+        ZoomWindow,
+        QuitEditor,
         SelectAll,
         CopySelection,
         CutSelection,
@@ -223,6 +234,7 @@ pub struct EditorShell {
     document_counts: (usize, usize),
     pub(crate) image_staging: ImageStagingState,
     vault: Option<Vault>,
+    autosave: Option<parallax::gpui::Task<()>>,
     pub(crate) saved_style_sets: Vec<String>,
     pub(crate) status_note: Option<String>,
     canvas_scroll: ScrollHandle,
@@ -267,6 +279,10 @@ impl EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_vault(document, Vault::open(Vault::default_root()).ok(), window, cx)
+    }
+
+    pub fn with_vault(document: Document, vault: Option<Vault>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let fonts = FontCatalog::resolve(cx);
         let initial_pos = document
             .blocks
@@ -279,16 +295,29 @@ impl EditorShell {
             .map(|b| b.style.clone())
             .unwrap_or_else(|| StyleId::new("body"));
 
-        let vault = Vault::open(Vault::default_root()).ok();
         let saved_style_sets = vault
             .as_ref()
             .and_then(|v| v.list_style_sets().ok())
             .unwrap_or_default();
 
         let mut subs = Vec::new();
+        subs.push(cx.on_release(|this, _| {
+            if !matches!(this.save_state, SaveState::Saved { .. })
+                && let Some(vault) = &this.vault
+                && let Err(error) = vault.save_document(&this.document) {
+                log::error!("Saving document on close failed: {error}");
+            }
+        }));
+        subs.push(cx.on_app_quit(|this, cx| {
+            if !matches!(this.save_state, SaveState::Saved { .. }) {
+                this.flush_save(cx);
+            }
+            async {}
+        }));
 
         // Title inline TextField (32px height, concentric 8px radius, borderless control + violet ring)
         let initial_title = document.title.clone();
+        window.set_window_title(&initial_title);
         let title_field = cx.new(|cx| {
             let mut tf = TextField::new("doc-title-field", cx)
                 .placeholder("Document title")
@@ -316,6 +345,7 @@ impl EditorShell {
                 TextFieldEvent::Change => {
                     let t = field.read(cx).text().to_string();
                     if !t.trim().is_empty() {
+                        window.set_window_title(&t);
                         this.document.title = t;
                         this.mark_dirty(cx);
                     }
@@ -743,6 +773,7 @@ impl EditorShell {
             layout_source: None,
             image_staging: ImageStagingState::Closed,
             vault,
+            autosave: None,
             saved_style_sets,
             status_note: None,
             canvas_scroll: ScrollHandle::new(),
@@ -2338,6 +2369,7 @@ impl EditorShell {
     fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(prev) = self.history.undo(self.document.clone()) {
             self.document = prev;
+            window.set_window_title(&self.document.title);
             self.clamp_selection(window, cx);
             self.mark_dirty(cx);
         }
@@ -2346,6 +2378,7 @@ impl EditorShell {
     fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(next) = self.history.redo(self.document.clone()) {
             self.document = next;
+            window.set_window_title(&self.document.title);
             self.clamp_selection(window, cx);
             self.mark_dirty(cx);
         }
@@ -2353,6 +2386,30 @@ impl EditorShell {
 
     pub(crate) fn mark_dirty(&mut self, cx: &mut Context<Self>) {
         self.save_state = transition_save_state(self.save_state.clone(), SaveEvent::Edited);
+        let timer = cx.background_executor().timer(Duration::from_millis(600));
+        self.autosave = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let Ok(Some((revision, snapshot, vault))) = this.update(cx, |this, cx| {
+                let SaveState::Dirty { revision } = this.save_state else { return None };
+                this.save_state = SaveState::Saving { revision };
+                cx.notify();
+                Some((revision, this.document.clone(), this.vault.clone()))
+            }) else { return };
+            let prepared = cx.background_spawn(async move {
+                vault.ok_or_else(|| "Local vault unavailable".to_string())?
+                    .prepare_document(&snapshot).map_err(|e| e.to_string())
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.save_state == (SaveState::Saving { revision }) {
+                    let result = prepared.and_then(|p| p.commit().map_err(|e| e.to_string()));
+                    this.save_state = transition_save_state(this.save_state.clone(), match result {
+                        Ok(_) => SaveEvent::FlushSucceeded { flushed_revision: revision },
+                        Err(reason) => SaveEvent::FlushFailed { reason },
+                    });
+                    cx.notify();
+                }
+            });
+        }));
         cx.notify();
     }
 
@@ -2405,7 +2462,10 @@ impl EditorShell {
         cx: &mut Context<Self>,
     ) {
         self.history.record(self.document.clone());
-        self.document = Document::from_template(template);
+        let mut replacement = Document::from_template(template);
+        replacement.id.clone_from(&self.document.id);
+        self.document = replacement;
+        window.set_window_title(&self.document.title);
         let title = self.document.title.clone();
         self.title_field
             .update(cx, |tf, cx| tf.set_text(&title, window, cx));
@@ -2416,6 +2476,7 @@ impl EditorShell {
     }
 
     fn flush_save(&mut self, cx: &mut Context<Self>) {
+        self.autosave = None;
         let rev = match self.save_state {
             SaveState::Saved { revision }
             | SaveState::Dirty { revision }
@@ -2452,6 +2513,17 @@ impl EditorShell {
             ),
         };
         cx.notify();
+    }
+
+    fn can_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.save_state, SaveState::Saved { .. }) {
+            self.flush_save(cx);
+        }
+        if let SaveState::Failed { reason, .. } = &self.save_state {
+            menus::show_error("Couldn’t save before closing", format!("{reason}. Use File → Export Document to save a copy."), window, cx);
+            return false;
+        }
+        true
     }
 
     fn save_status_meta(&self) -> (u32, &'static str) {
@@ -2864,13 +2936,16 @@ impl EditorShell {
             cx,
         );
 
+        let close_window = cx.listener(|this, _: &ClickEvent, window, cx| {
+            if this.can_close(window, cx) { window.remove_window(); }
+        });
         let close_dot = window_dot(
             "tl-close",
             ChromeColors::TRAFFIC_CLOSE,
             "Close window",
             window,
             cx,
-            |_, window, _| window.remove_window(),
+            close_window,
         );
         let min_dot = window_dot(
             "tl-minimize",
@@ -3129,6 +3204,7 @@ impl Render for EditorShell {
             return div().child("Theme not initialized").into_any_element();
         };
 
+        let theme_background = theme.colors.background;
         let fg = theme.colors.foreground;
         let muted_fg = theme.colors.muted_foreground;
         let purple = theme.colors.primary;
@@ -3555,6 +3631,17 @@ impl Render for EditorShell {
         // Global editor shortcuts
         .on_action(cx.listener(|this, _: &Undo, window, cx| this.undo(window, cx)))
         .on_action(cx.listener(|this, _: &Redo, window, cx| this.redo(window, cx)))
+        .on_action(cx.listener(|this, _: &OpenDocumentCopy, window, cx| menus::pick_document(this.vault.clone(), window, cx)))
+        .on_action(cx.listener(|this, _: &ExportDocument, window, cx| this.export(menus::ExportFormat::Document, window, cx)))
+        .on_action(cx.listener(|this, _: &ExportText, window, cx| this.export(menus::ExportFormat::PlainText, window, cx)))
+        .on_action(cx.listener(|this, _: &ShowVault, window, cx| match &this.vault {
+            Some(vault) => cx.reveal_path(&vault.root().join("documents")),
+            None => menus::show_error("Document vault unavailable", "The vault directory could not be opened.".into(), window, cx),
+        }))
+        .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| { this.inspector_open = !this.inspector_open; cx.notify(); }))
+        .on_action(cx.listener(|_, _: &FullScreen, window, _| window.toggle_fullscreen()))
+        .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| window.minimize_window()))
+        .on_action(cx.listener(|_, _: &ZoomWindow, window, _| window.zoom_window()))
         .on_action(cx.listener(|this, _: &SaveDocument, _, cx| this.flush_save(cx)))
         .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
             if !this.document.blocks.is_empty() {
@@ -3693,7 +3780,10 @@ impl Render for EditorShell {
             .relative()
             .size_full()
             .p(csd_inset)
-            .child(inner_shell)
+            .child(continuous(div(), shell_radius).size_full().overflow_hidden().bg(theme_background)
+                .flex().flex_col()
+                .child(div().flex_none().px(px(Grid::CHROME_MARGIN)).child(parallax_native_ui::AppMenuBar::new()))
+                .child(div().relative().flex_1().min_h_0().child(inner_shell)))
             .when_some(resize_edges, |frame, tiled| {
                 use parallax::gpui::{CursorStyle as Cursor, ResizeEdge as Edge};
                 // Place corners last so they win where horizontal and vertical strips meet.
@@ -3829,6 +3919,7 @@ fn utf16_range_to_utf8(s: &str, range: Range<usize>) -> Range<usize> {
 /// Initializes Parallax widgets, custom Wubble WGSL shaders, keybindings, and `everyword`'s theme.
 pub fn launch(cx: &mut App) {
     parallax::widgets::init(cx);
+    menus::install(cx);
     register_shaders(cx);
 
     #[cfg(target_os = "macos")]
@@ -3837,6 +3928,9 @@ pub fn launch(cx: &mut App) {
         KeyBinding::new("cmd-shift-z", Redo, None),
         KeyBinding::new("cmd-y", Redo, None),
         KeyBinding::new("cmd-s", SaveDocument, None),
+        KeyBinding::new("cmd-n", NewDocument, None),
+        KeyBinding::new("cmd-o", OpenDocumentCopy, None),
+        KeyBinding::new("cmd-shift-s", ExportDocument, None),
         KeyBinding::new("cmd-a", SelectAll, None),
         KeyBinding::new("cmd-c", CopySelection, None),
         KeyBinding::new("cmd-x", CutSelection, None),
@@ -3857,6 +3951,9 @@ pub fn launch(cx: &mut App) {
         KeyBinding::new("ctrl-shift-z", Redo, None),
         KeyBinding::new("ctrl-y", Redo, None),
         KeyBinding::new("ctrl-s", SaveDocument, None),
+        KeyBinding::new("ctrl-n", NewDocument, None),
+        KeyBinding::new("ctrl-o", OpenDocumentCopy, None),
+        KeyBinding::new("ctrl-shift-s", ExportDocument, None),
         KeyBinding::new("ctrl-a", SelectAll, None),
         KeyBinding::new("ctrl-c", CopySelection, None),
         KeyBinding::new("ctrl-x", CutSelection, None),
@@ -3977,22 +4074,18 @@ pub fn showcase_document() -> Document {
 /// Opens the primary `everyword` window wrapped in [`Root`] with frosted blurred background.
 pub fn open_window(cx: &mut App) {
     let scene = std::env::var("EVERYWORD_SCENE").unwrap_or_default();
-    let bounds = Bounds::centered(None, size(px(1280.), px(900.)), cx);
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        is_resizable: true,
-        titlebar: Some(TitlebarOptions {
-            title: Some("everyword".into()),
-            appears_transparent: true,
-            traffic_light_position: None,
-        }),
-        window_decorations: Some(WindowDecorations::Client),
-        window_background: WindowBackgroundAppearance::Transparent,
-        ..Default::default()
+    let vault = Vault::open(Vault::default_root());
+    let restored = match &vault {
+        Ok(storage) if scene.is_empty() => storage.latest_document().map_err(|e| e.to_string()),
+        Err(error) => Err(error.to_string()),
+        _ => Ok(None),
     };
-    let opened = cx.open_window(options, move |window, cx| {
-        let shell = cx.new(|cx| {
-            let mut doc = match scene.as_str() {
+    let (document, error) = match restored {
+        Ok(doc) => (doc, None),
+        Err(message) => (None, Some(message)),
+    };
+    let doc = document.unwrap_or_else(|| {
+        let mut doc = match scene.as_str() {
                 "rich" | "staging" => showcase_document(),
                 "multipage" => {
                     let mut d = showcase_document();
@@ -4014,22 +4107,68 @@ pub fn open_window(cx: &mut App) {
                 }
                 _ => Document::from_template(TemplateKind::Essay),
             };
-            if scene == "default" {
-                doc.title = "On Structured Writing".to_string();
-            }
-            let mut s = EditorShell::new_with_document(doc, window, cx);
+        if !scene.is_empty() || error.is_some() {
+            doc.id = uuid::Uuid::new_v4().to_string();
+        }
+        if scene == "default" {
+            doc.title = "On Structured Writing".to_owned();
+        }
+        doc
+    });
+    open_document_window(doc, vault.ok(), &scene, error, cx);
+}
+
+fn open_document_window(
+    document: Document,
+    vault: Option<Vault>,
+    scene: &str,
+    error: Option<String>,
+    cx: &mut App,
+) -> Option<Entity<EditorShell>> {
+    let bounds = Bounds::centered(None, size(px(1280.), px(900.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        is_resizable: true,
+        titlebar: Some(TitlebarOptions {
+            title: Some("everyword".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        window_decorations: Some(WindowDecorations::Client),
+        window_background: WindowBackgroundAppearance::Transparent,
+        ..Default::default()
+    };
+    let mut editor = None;
+    let opened = cx.open_window(options, |window, cx| {
+        let shell = cx.new(|cx| {
+            let mut s = EditorShell::with_vault(document, vault, window, cx);
             if scene == "staging" {
                 s.open_image_staging_for_test(ImageVisualKind::CircuitSchematic, window, cx);
             }
             if scene == "multipage" {
                 s.zoom_percent = 75;
-                s.zoom_select.update(cx, |zs, cx| zs.set_selected_index(Some(0), cx));
+                s.zoom_select
+                    .update(cx, |zs, cx| zs.set_selected_index(Some(0), cx));
             }
             s
         });
+        editor = Some(shell.clone());
+        window.activate_window();
+        let view = shell.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            view.update(cx, |this, cx| this.can_close(window, cx))
+                .unwrap_or(true)
+        });
+        if let Some(message) = error {
+            window.defer(cx, move |window, cx| {
+                menus::show_error("Couldn’t restore the last document", message, window, cx)
+            });
+        }
         cx.new(|cx| Root::new(shell, window, cx))
     });
     if let Err(error) = opened {
         log::error!("cannot open everyword window: {error:#}");
+        return None;
     }
+    editor
 }

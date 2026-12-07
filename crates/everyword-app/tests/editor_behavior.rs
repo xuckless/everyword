@@ -33,7 +33,7 @@ fn setup_editor(
     });
     let mut shell_slot: Option<Entity<EditorShell>> = None;
     let (_, vcx) = cx.add_window_view(|window, cx| {
-        let shell = cx.new(|cx| EditorShell::new_with_document(doc, window, cx));
+        let shell = cx.new(|cx| EditorShell::with_vault(doc, None, window, cx));
         shell_slot = Some(shell.clone());
         Root::new(shell, window, cx)
     });
@@ -262,4 +262,44 @@ fn bullet_lists_table_cells_headers_and_image_staging_end_to_end(cx: &mut TestAp
         assert_eq!(s.image_staging(), &ImageStagingState::Closed);
         assert_eq!(s.document().blocks.len(), blocks_before + 1);
     });
+}
+
+#[parallax::gpui::test]
+fn file_commands_export_the_active_document_and_cancel_open(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("temporary export directory");
+    let doc = Document::sample_assignment();
+    let (_, vcx) = setup_editor(cx, doc.clone());
+
+    vcx.dispatch_action(everyword_app::ExportDocument);
+    let document_path = dir.path().join("assignment.ewd.json");
+    vcx.simulate_new_path_selection(|_| Some(document_path.clone()));
+    vcx.run_until_parked();
+    let bytes = std::fs::read(&document_path).expect("exported document");
+    assert_eq!(
+        everyword_store::Vault::decode_document(&bytes).expect("typed document"),
+        doc
+    );
+
+    vcx.dispatch_action(everyword_app::ExportText);
+    let text_path = dir.path().join("assignment.txt");
+    vcx.simulate_new_path_selection(|_| Some(text_path.clone()));
+    vcx.run_until_parked();
+    let text = std::fs::read_to_string(text_path).expect("exported text");
+    assert_eq!(
+        text,
+        doc.blocks
+            .iter()
+            .map(|b| b.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    );
+
+    vcx.dispatch_action(everyword_app::OpenDocumentCopy);
+    vcx.simulate_path_prompt_response(|_| None);
+    vcx.run_until_parked();
+    vcx.update(|_, cx| assert_eq!(cx.windows().len(), 1));
+    vcx.dispatch_action(everyword_app::OpenDocumentCopy);
+    vcx.simulate_path_prompt_response(|_| Some(vec![document_path]));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| assert_eq!(cx.windows().len(), 2));
 }
