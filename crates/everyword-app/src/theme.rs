@@ -292,62 +292,24 @@ pub fn apply_stage_backdrop<S: Styled>(
 
 /// Elevated glass drop shadow (`CreatorStudio` floating panel elevation).
 pub fn floating_panel_shadows() -> Vec<BoxShadow> {
-    vec![
-        BoxShadow {
-            color: Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.0,
-                a: 0.46,
-            },
-            offset: point(px(0.), px(14.)),
-            blur_radius: px(36.),
-            spread_radius: px(-4.),
-            inset: false,
-        },
-        BoxShadow {
-            color: Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.0,
-                a: 0.28,
-            },
-            offset: point(px(0.), px(2.)),
-            blur_radius: px(8.),
-            spread_radius: px(0.),
-            inset: false,
-        },
-    ]
+    vec![BoxShadow {
+        color: rgb(0x000000).opacity(0.18).into(),
+        offset: point(px(0.), px(2.)),
+        blur_radius: px(4.),
+        spread_radius: px(0.),
+        inset: false,
+    }]
 }
 
-/// Dual-layer physical paper sheet shadows (crisp contact shadow + deep soft desk shadow).
-pub fn paper_sheet_shadows() -> [BoxShadow; 2] {
-    [
-        BoxShadow {
-            color: Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.0,
-                a: 0.34,
-            },
-            offset: point(px(0.), px(2.)),
-            blur_radius: px(6.),
-            spread_radius: px(0.),
-            inset: false,
-        },
-        BoxShadow {
-            color: Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.0,
-                a: 0.56,
-            },
-            offset: point(px(0.), px(18.)),
-            blur_radius: px(44.),
-            spread_radius: px(-4.),
-            inset: false,
-        },
-    ]
+/// Short contact shadow keeps the paper edge distinct from the desk.
+pub fn paper_sheet_shadows() -> [BoxShadow; 1] {
+    [BoxShadow {
+        color: rgb(0x000000).opacity(0.2).into(),
+        offset: point(px(0.), px(1.)),
+        blur_radius: px(3.),
+        spread_radius: px(0.),
+        inset: false,
+    }]
 }
 
 /// Builds the unified `everyword` theme via Parallax tokens:
@@ -406,6 +368,7 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
     };
 
     // Strict 4px grid control sizes (`28px` Small, `32px` Medium, `36px` Large).
+    theme.size.list_max_height = px(224.);
     theme.size.min_touch_target = px(Grid::CONTROL_SM_H);
     theme.size.border_width = px(0.);
     theme.size.focus_ring_width = px(1.5);

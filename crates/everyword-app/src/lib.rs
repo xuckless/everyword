@@ -31,7 +31,7 @@ use parallax::widgets::color8::to_rgba8;
 use parallax::widgets::text_field::{TextField, TextFieldEvent, TextFieldPart};
 use parallax::widgets::{
     Button, ButtonVariant, ColorPickerEvent, ColorPickerState, ControlSize, Disclosure, Root,
-    ScrollView, Scrollbars, Select, SelectEvent, SelectItem, SelectState, SpinButtonEvent,
+    ScrollView, ScrollbarMode, Scrollbars, Select, SelectEvent, SelectItem, SelectState, SpinButtonEvent,
     SpinButtonState, Theme,
 };
 
@@ -47,7 +47,7 @@ use crate::motion::{
 };
 use crate::theme::{
     ChromeColors, Grid, RegisteredShaders, apply_frost_glass, apply_stage_backdrop, continuous,
-    everyword_theme, floating_panel_shadows, register_shaders,
+    everyword_theme, register_shaders,
 };
 
 parallax::gpui::actions!(
@@ -2444,8 +2444,11 @@ impl EditorShell {
         };
         self.save_state = transition_save_state(self.save_state.clone(), SaveEvent::FlushStarted);
         let outcome = match &self.vault {
-            Some(vault) => vault.save_document(&self.document).map(|_| ()),
-            None => Ok(()),
+            Some(vault) => vault
+                .save_document(&self.document)
+                .map(|_| ())
+                .map_err(|err| err.to_string()),
+            None => Err("Local vault unavailable".to_owned()),
         };
         self.save_state = match outcome {
             Ok(()) => {
@@ -2464,7 +2467,7 @@ impl EditorShell {
             Err(err) => transition_save_state(
                 self.save_state.clone(),
                 SaveEvent::FlushFailed {
-                    reason: err.to_string(),
+                    reason: err,
                 },
             ),
         };
@@ -2983,7 +2986,6 @@ impl Render for EditorShell {
             l: 1.0,
             a: 0.07,
         })
-        .shadow(floating_panel_shadows())
         .flex()
         .items_center()
         .justify_between()
@@ -3221,7 +3223,6 @@ impl Render for EditorShell {
             l: 1.0,
             a: 0.06,
         })
-        .shadow(floating_panel_shadows())
         .flex()
         .items_center()
         .gap(px(10.))
@@ -3388,14 +3389,13 @@ impl Render for EditorShell {
                             l: 1.0,
                             a: 0.07,
                         })
-                        .shadow(floating_panel_shadows())
                         .flex()
                         .flex_col()
                         .child(
                             ScrollView::new("inspector-scroll")
                                 .size_full()
                                 .track_scroll(&inspector_scroll)
-                                .scrollbar(Scrollbars::Auto)
+                                .scrollbar(Scrollbars::Mode(ScrollbarMode::Scrolling))
                                 .accessibility_label("Format and Document Inspector")
                                 .child(div().p(px(Grid::INSPECTOR_PAD)).child(body)),
                         ),
@@ -3460,7 +3460,6 @@ impl Render for EditorShell {
                     l: 1.0,
                     a: 0.07,
                 })
-                .shadow(floating_panel_shadows())
         })
         .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
             this.handle_mouse_move(event, window, cx);
@@ -3554,18 +3553,20 @@ impl Render for EditorShell {
         .on_action(cx.listener(|this, _: &EditorDocEnd, window, cx| {
             this.nav_line_edge(true, true, false, window, cx)
         }))
-        // Layer 0: Full-bleed Paginated Stage (`ScrollView` extends beneath both floating glass islands
-        //          so scrolling white pages genuinely refract through the Command Bar and Inspector!)
+        // Keep the canvas scrollbar inside the visible document area as the inspector resizes.
         .child(
             div()
                 .absolute()
                 .inset_0()
+                .right(canvas_right_inset + px(4.))
+                .top(px(4.))
+                .bottom(px(4.))
                 .overflow_hidden()
                 .child(
                     ScrollView::new("canvas-scroll")
                         .size_full()
                         .track_scroll(&self.canvas_scroll)
-                        .scrollbar(Scrollbars::Auto)
+                        .scrollbar(Scrollbars::Mode(ScrollbarMode::Scrolling))
                         .accessibility_label("Paginated document canvas")
                         .child(
                             div()
@@ -3591,7 +3592,7 @@ impl Render for EditorShell {
                                     document: self.document.clone(),
                                     fonts: self.fonts.clone(),
                                     zoom_percent: self.zoom_percent,
-                                    right_inset: canvas_right_inset,
+                                    right_inset: px(0.),
                                     hidden_flight_block,
                                     edit_target: self.edit_target,
                                     band_caret: self.band_caret,

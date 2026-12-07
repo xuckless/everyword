@@ -21,15 +21,15 @@ use parallax::motion::{
     AnimateExt as _, Chain as _, ImplicitExt as _, LayoutExt as _, Presence, Timing,
 };
 use parallax::widgets::{
-    Button, ButtonVariant, Checkbox, CheckboxState, ColorPicker, ControlSize, Disclosure, Popover,
+    ActiveTheme as _, Button, ButtonVariant, Checkbox, CheckboxState, ColorPicker, ControlSize, Disclosure, Popover,
     SegmentItem, SegmentedControl, Select, SpinButton, Switch,
 };
 
 use crate::editor::map_weight;
 use crate::icons::{IconGlyph, vector_icon};
 use crate::motion::{
-    EASE_IN_OUT, EASE_OUT, MOVE_MS, PRESS_IN_MS, PRESS_OUT_MS, PRESS_SCALE, knob_stretch_at,
-     move_transition, overlap_enter_effects, overlap_exit_effects, staggered_row_effects,
+    EASE_OUT, PRESS_IN_MS, PRESS_OUT_MS, PRESS_SCALE,
+    move_transition, overlap_enter_effects, overlap_exit_effects, staggered_row_effects,
 };
 use crate::theme::{
     ChromeColors, Grid, apply_frost_glass, concentric_radius, continuous, floating_panel_shadows,
@@ -197,7 +197,7 @@ pub(crate) fn action_strip<const N: usize>(
     row
 }
 
-/// Shared-indicator single-choice rail (Law #5 `12%` mid-flight stretch + Law #9 `Ease-in-out` + Law #20 shared indicator).
+/// Keep the highlight on a fixed horizontal rail, including during interrupted transitions.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sliding_rail<const N: usize>(
     rail_id: &'static str,
@@ -219,16 +219,9 @@ pub(crate) fn sliding_rail<const N: usize>(
     let anim_pos = window.animated(
         SharedString::from(format!("{rail_id}-pos")),
         target_pos,
-        Timing::new(Duration::from_millis(MOVE_MS), EASE_IN_OUT),
+        cx.theme().motion.indicator.clone(),
         cx,
     );
-    let frac = (anim_pos - anim_pos.floor()).abs();
-    let stretch = knob_stretch_at(frac);
-    let thumb_w = seg_w * stretch;
-    let thumb_x = inset + anim_pos * seg_w - (thumb_w - seg_w) * 0.5;
-    let thumb_h = seg_h / stretch.sqrt();
-    let thumb_y = inset + (seg_h - thumb_h) * 0.5;
-
     let mut container = div()
         .relative()
         .w(px(total_width_px))
@@ -245,10 +238,10 @@ pub(crate) fn sliding_rail<const N: usize>(
             div()
                 .id(SharedString::from(format!("{rail_id}-shared-ind")))
                 .absolute()
-                .left(px(thumb_x.clamp(inset, inset + inner_w - seg_w * 0.5)))
-                .top(px(thumb_y))
-                .w(px(thumb_w.min(inner_w)))
-                .h(px(thumb_h))
+                .left(px(inset + anim_pos * seg_w))
+                .top(px(inset))
+                .w(px(seg_w))
+                .h(px(seg_h))
                 .rounded(px(inner_r))
                 .bg(rgb(ChromeColors::PURPLE_SURFACE))
                 .border_1()
@@ -537,7 +530,6 @@ fn render_format_inspector(
                 .child(vector_icon(IconGlyph::ChevronDown, 16., muted_fg)),
         );
 
-    let drawer_w = inner_width_px.max(256.0);
     let style_drawer = Popover::new("paragraph-style-popover")
         .w_full()
         .anchor(Anchor::TopLeft)
@@ -551,7 +543,7 @@ fn render_format_inspector(
             let pop_del = pop_entity.clone();
 
             div()
-                .w(px(drawer_w))
+                .w(px(inner_width_px))
                 .p(px(4.))
                 .flex()
                 .flex_col()
@@ -605,60 +597,62 @@ fn render_format_inspector(
                                 }),
                         ),
                 )
-                // Law #3 (`Stagger list rows by 30ms`): each style row rises in 30ms after the previous!
-                .children(all_styles.into_iter().enumerate().map(|(row_idx, st)| {
-                    let id = st.id.clone();
-                    let is_cur = id == selected_id;
-                    let fam = fonts.family_for(&st.font_family);
-                    let wt = map_weight(st.font_weight);
-                    let sz = px(st.font_size_pt.clamp(12.0, 17.0));
-                    let view_pick = view_drawer.clone();
-                    let pop_pick = pop_entity.clone();
-                    let row_id = SharedString::from(format!("drawer-style-{}", id.as_str()));
-                    let anim_id = SharedString::from(format!("drawer-stagger-{}", id.as_str()));
-
+                .child(
                     div()
-                        .id(row_id)
-                        .h(px(36.))
-                        .px(px(12.))
-                        .rounded(px(Grid::CONTROL_RADIUS))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .when(is_cur, |d| {
-                            d.bg(rgb(ChromeColors::PURPLE_SURFACE))
-                                .border_1()
-                                .border_color(rgb(ChromeColors::PURPLE))
-                        })
-                        .when(!is_cur, |d| {
-                            d.hover(|s| s.bg(rgb(ChromeColors::CONTROL_BG)))
-                        })
-                        .on_click(move |_: &ClickEvent, window, cx| {
-                            view_pick.update(cx, |s, cx| {
-                                s.select_and_apply_style(id.clone(), window, cx);
-                            });
-                            pop_pick.update(cx, |p, cx| p.dismiss(window, cx));
-                        })
-                        .child(
+                        .id("paragraph-style-list")
+                        .max_h(px(252.))
+                        .overflow_y_scroll()
+                        .children(all_styles.into_iter().map(|st| {
+                            let id = st.id.clone();
+                            let is_cur = id == selected_id;
+                            let fam = fonts.family_for(&st.font_family);
+                            let wt = map_weight(st.font_weight);
+                            let sz = px(st.font_size_pt.clamp(12.0, 17.0));
+                            let view_pick = view_drawer.clone();
+                            let pop_pick = pop_entity.clone();
+                            let row_id = SharedString::from(format!("drawer-style-{}", id.as_str()));
+
                             div()
-                                .font_family(fam)
-                                .font_weight(wt)
-                                .when(st.italic, |d| d.italic())
-                                .text_size(sz)
-                                .text_color(fg)
-                                .child(st.name),
-                        )
-                        .when(is_cur, |d| {
-                            d.child(vector_icon(
-                                IconGlyph::Check,
-                                14.,
-                                rgb(ChromeColors::PURPLE).into(),
-                            ))
-                        })
-                        .animate(anim_id)
-                        .add_effects(staggered_row_effects(row_idx))
-                }))
+                                .id(row_id)
+                                .h(px(36.))
+                                .px(px(12.))
+                                .rounded(px(Grid::CONTROL_RADIUS))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .when(is_cur, |d| {
+                                    d.bg(rgb(ChromeColors::PURPLE_SURFACE))
+                                        .border_1()
+                                        .border_color(rgb(ChromeColors::PURPLE))
+                                })
+                                .when(!is_cur, |d| {
+                                    d.hover(|s| s.bg(rgb(ChromeColors::CONTROL_BG)))
+                                })
+                                .on_click(move |_: &ClickEvent, window, cx| {
+                                    view_pick.update(cx, |s, cx| {
+                                        s.select_and_apply_style(id.clone(), window, cx);
+                                    });
+                                    pop_pick.update(cx, |p, cx| p.dismiss(window, cx));
+                                })
+                                .child(
+                                    div()
+                                        .font_family(fam)
+                                        .font_weight(wt)
+                                        .when(st.italic, |d| d.italic())
+                                        .text_size(sz)
+                                        .text_color(fg)
+                                        .child(st.name),
+                                )
+                                .when(is_cur, |d| {
+                                    d.child(vector_icon(
+                                        IconGlyph::Check,
+                                        14.,
+                                        rgb(ChromeColors::PURPLE).into(),
+                                    ))
+                                })
+                        })),
+                )
         });
 
     let tab_key = match tab {
@@ -1095,9 +1089,7 @@ fn render_style_tab(
                 .gap(px(Grid::INSPECTOR_ROW_GAP))
                 .child(section_label("Alignment", fg))
                 .child(align_rail)
-                .child(indent_strip)
-                .animate("sec-align")
-                .add_effects(staggered_row_effects(1)),
+                .child(indent_strip),
         )
         // ── Section 3: Spacing (Law #17 Clipped Mask Reveal, stagger 60ms) ─
         .child(

@@ -82,26 +82,17 @@ impl FontCatalog {
         let mut choices = vec![
             ("Serif".to_string(), "Serif".to_string()),
             ("Sans".to_string(), "Sans".to_string()),
+            ("Monospace".to_string(), "Monospace".to_string()),
         ];
 
-        for extra in [
-            "Times New Roman",
-            "Georgia",
-            "Inter",
-            "Noto Serif",
-            "Noto Sans",
-            "Liberation Serif",
-            "Liberation Sans",
-            "DejaVu Serif",
-            "DejaVu Sans",
-            "Ubuntu",
-        ] {
-            if installed.iter().any(|f| f == extra)
-                && !choices.iter().any(|(k, _)| k == extra)
-            {
-                choices.push((extra.to_string(), extra.to_string()));
-            }
-        }
+        let mut families = installed;
+        families.sort_unstable();
+        families.dedup();
+        choices.extend(
+            families.into_iter()
+                .filter(|name| !matches!(name.as_str(), "Serif" | "Sans" | "Monospace" | "System"))
+                .map(|name| (name.clone(), name)),
+        );
 
         Self {
             serif,
@@ -726,7 +717,7 @@ impl Element for DocumentCanvas {
         let purple: Hsla = rgb(ChromeColors::PURPLE).into();
         let shadows = paper_sheet_shadows();
 
-        // 1. Paint archival warm paper sheets with dual-layer contact + studio shadows
+        // 1. Paint archival warm paper sheets with short contact shadows
         for (page, (hdr_shaped, ftr_shaped)) in
             prepaint.layout.pages.iter().zip(&prepaint.band_lines)
         {
