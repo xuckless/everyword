@@ -12,7 +12,7 @@ use parallax::platform::behaviour::Behaviour;
 use parallax::widgets::text_field::TextFieldPart;
 use parallax::widgets::{
     Appearance, ButtonGroupPart, ButtonPart, ButtonVariant, ControlSize, GlassTokens, Material,
-    MaterialTokens, MenuOpen, MenuPart, PopoverPart, RingTokens, SegmentedPart, SelectPart,
+    MaterialTokens, MenuOpen, MenuPart, PopoverPart, RingTokens, ScrollbarPart, SegmentedPart, SelectPart,
     ShadowTokens, SpinButtonPart, State, StyleSheet, Theme, TogglePart,
 };
 
@@ -527,6 +527,9 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
         });
 
     // Select dropdowns: borderless `#1F2027` trigger (`32px`, `R=8`), `#1B1C23` floating menu (`R=12` continuous, `4px` pad -> `R=8` rows).
+    // The scrollbar overlays the menu as a sibling of its rounded surface.
+    // Let that surface paint the gutter so the track cannot square off its corners.
+    theme.styles.scrollbar = theme.styles.scrollbar.part(ScrollbarPart::Track, move |s| s.bg(none));
     let menu_pad = theme.size.overlay_padding;
     let scroll_track = theme.lists.scrollbar_thumb_active + theme.lists.scrollbar_inset * 2.;
     theme.styles.select = StyleSheet::default()
