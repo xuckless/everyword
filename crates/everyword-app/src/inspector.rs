@@ -1174,6 +1174,7 @@ fn render_style_tab(
                     muted_fg,
                     Select::new("inspector-list-kind", &list_kind_select)
                         .w_full()
+                        .menu_width(px(200.))
                         .size(ControlSize::Medium)
                         .label("Bullets and Lists")
                         .accessibility_id("inspector-list-kind")

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use parallax::gpui::{
     App, BackdropMaterial, BoxShadow, CornerShape, CustomMaterial, FontWeight, Global, Hsla,
-    Pixels, Point, ShaderId, Styled, point, px, rgb, size, transparent_black,
+    Pixels, Point, ShaderId, Styled, point, px, relative, rgb, size, transparent_black,
 };
 use parallax::motion::Timing;
 use parallax::platform::behaviour::Behaviour;
@@ -527,6 +527,8 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
         });
 
     // Select dropdowns: borderless `#1F2027` trigger (`32px`, `R=8`), `#1B1C23` floating menu (`R=12` continuous, `4px` pad -> `R=8` rows).
+    let menu_pad = theme.size.overlay_padding;
+    let scroll_track = theme.lists.scrollbar_thumb_active + theme.lists.scrollbar_inset * 2.;
     theme.styles.select = StyleSheet::default()
         .part(SelectPart::Trigger, move |s| {
             s.bg(raised)
@@ -537,8 +539,21 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
         .part_state(SelectPart::Trigger, State::Hovered, move |s| {
             s.bg(raised_hover)
         })
+        .part(SelectPart::Value, |s| s.line_height(relative(1.5)))
+        .part(SelectPart::Option, |s| {
+            s.w_full().line_height(relative(1.5))
+        })
+        // Parallax marks the hovered or keyboard-active row Selected, and the saved choice Checked.
+        .part_state(SelectPart::Option, State::Selected, move |s| {
+            s.bg(violet_btn.opacity(0.18)).text_color(ink)
+        })
+        .part_state(SelectPart::Option, State::Checked, move |s| {
+            s.bg(violet_btn).text_color(rgb(0xffffff))
+        })
         .part(SelectPart::Surface, move |s| {
             continuous(s, Grid::MENU_RADIUS)
+                .p(menu_pad)
+                .pr(menu_pad + scroll_track)
                 .bg(menu_bg)
                 .border_1()
                 .border_color(border_rim)
