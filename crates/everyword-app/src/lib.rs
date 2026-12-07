@@ -47,7 +47,7 @@ use crate::motion::{
     popover_exit_effects, rubber_clamp,
 };
 use crate::theme::{
-    ChromeColors, Grid, RegisteredShaders, apply_frost_glass, apply_stage_backdrop, continuous,
+    ChromeColors, Grid, apply_frost_glass, apply_stage_backdrop, continuous,
     everyword_theme, register_shaders,
 };
 
@@ -197,7 +197,6 @@ pub struct EditorShell {
     pub(crate) inspector_width: f32,
     inspector_width_anim: Implicit<f32>,
     seam_state: InspectorSeamState,
-    pointer_pos: Point<Pixels>,
     save_feedback: SaveFeedback,
     figure_flight: Option<FigureFlight>,
     pub(crate) spacing_disclosure: Disclosure,
@@ -215,18 +214,19 @@ pub struct EditorShell {
     preferred_x: Option<Pixels>,
     marked_range: Option<Range<usize>>,
     is_dragging: bool,
-    caret_visible: bool,
+
     editing_title: bool,
     doc_focus: FocusHandle,
     pub(crate) fonts: FontCatalog,
     pub(crate) doc_layout: Rc<DocumentLayout>,
     layout_source: Option<(Rc<Document>, f32)>,
+    document_counts: (usize, usize),
     pub(crate) image_staging: ImageStagingState,
     vault: Option<Vault>,
     pub(crate) saved_style_sets: Vec<String>,
     pub(crate) status_note: Option<String>,
     canvas_scroll: ScrollHandle,
-    inspector_scroll: ScrollHandle,
+    inspector_content: Entity<InspectorContent>,
 
     // Stateful Parallax widget entities
     title_field: Entity<TextField>,
@@ -701,28 +701,18 @@ impl EditorShell {
         let doc_focus = cx.focus_handle();
         window.focus(&doc_focus, cx);
 
-        // Blink the caret every 530ms unless reduced motion is active in deterministic tests.
-        if !cx.reduce_motion() {
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(530))
-                        .await;
-                    let keep_going = this
-                        .update(cx, |shell, cx| {
-                            shell.caret_visible = !shell.caret_visible;
-                            cx.notify();
-                        })
-                        .is_ok();
-                    if !keep_going {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
+        let owner = cx.entity();
+        let inspector_content = cx.new(|cx| {
+            cx.observe(&owner, |_, _, cx| cx.notify()).detach();
+            InspectorContent {
+                owner: owner.downgrade(),
+                scroll: ScrollHandle::new(),
+                width: Grid::INSPECTOR_DEFAULT_W,
+            }
+        });
 
         let mut shell = Self {
+            document_counts: document.word_and_char_count(),
             document,
             history: EditHistory::new(120),
             save_state: SaveState::Saved { revision: 1 },
@@ -732,7 +722,6 @@ impl EditorShell {
             inspector_width: Grid::INSPECTOR_DEFAULT_W,
             inspector_width_anim: Implicit::new(Grid::INSPECTOR_DEFAULT_W),
             seam_state: InspectorSeamState::Idle,
-            pointer_pos: point(px(640.), px(220.)),
             save_feedback: SaveFeedback::Idle,
             figure_flight: None,
             spacing_disclosure: Disclosure::Expanded,
@@ -747,7 +736,6 @@ impl EditorShell {
             preferred_x: None,
             marked_range: None,
             is_dragging: false,
-            caret_visible: true,
             editing_title: false,
             doc_focus,
             fonts,
@@ -758,7 +746,7 @@ impl EditorShell {
             saved_style_sets,
             status_note: None,
             canvas_scroll: ScrollHandle::new(),
-            inspector_scroll: ScrollHandle::new(),
+            inspector_content,
             title_field,
             zoom_select,
             font_family_select,
@@ -1023,7 +1011,7 @@ impl EditorShell {
         self.pending_format = None;
         self.preferred_x = None;
         self.marked_range = None;
-        self.caret_visible = true;
+
         self.sync_selected_style_and_widgets(window, cx);
     }
 
@@ -1045,7 +1033,7 @@ impl EditorShell {
         self.pending_format = None;
         self.preferred_x = keep_preferred_x;
         self.marked_range = None;
-        self.caret_visible = true;
+
         self.sync_selected_style_and_widgets(window, cx);
     }
 
@@ -1127,7 +1115,7 @@ impl EditorShell {
             self.edit_target = EditTarget::Band { page_idx, slot };
             self.band_caret = self.band_text(slot).len();
             self.is_dragging = false;
-            self.caret_visible = true;
+
             cx.notify();
             return;
         }
@@ -1138,7 +1126,7 @@ impl EditorShell {
         self.marked_range = None;
         self.pending_format = None;
         self.preferred_x = None;
-        self.caret_visible = true;
+
 
         if event.click_count >= 3 {
             let text = self
@@ -1179,7 +1167,6 @@ impl EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pointer_pos = event.position;
 
         // Law #14 (`Don't tween while held`) + Law #19 (`Rubber band past bounds`):
         // direct 1:1 tracking with hyperbolic rubber-band past `[276, 400]` while dragging the Inspector seam.
@@ -1206,16 +1193,6 @@ impl EditorShell {
         if hovered != self.hovered_band {
             self.hovered_band = hovered;
             needs_redraw = true;
-        }
-
-        if !cx.reduce_motion() {
-            let shaders = cx
-                .try_global::<RegisteredShaders>()
-                .copied()
-                .unwrap_or_default();
-            if shaders.frost.is_some() || shaders.stage.is_some() {
-                needs_redraw = true;
-            }
         }
 
         if self.is_dragging && self.edit_target == EditTarget::Body {
@@ -2686,132 +2663,79 @@ impl EntityInputHandler for EditorShell {
     }
 }
 
-impl Render for EditorShell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+struct InspectorContent {
+    owner: parallax::gpui::WeakEntity<EditorShell>,
+    scroll: ScrollHandle,
+    width: f32,
+}
+
+impl Render for InspectorContent {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(owner) = self.owner.upgrade() else {
+            return div().into_any_element();
+        };
         let Ok(theme) = Theme::try_global(cx) else {
-            return div().child("Theme not initialized").into_any_element();
+            return div().into_any_element();
         };
-
-        let fg = theme.colors.foreground;
-        let muted_fg = theme.colors.muted_foreground;
-        let dim_fg: Hsla = rgb(ChromeColors::DIM_FG).into();
-        let border = theme.colors.border;
-        let purple = theme.colors.primary;
-        let purple_soft: Hsla = rgb(ChromeColors::PURPLE_SOFT).into();
-
-        // 1. Sync Wayland/CSD client inset + corner radii so OS blur/shadow matches our R=20 continuous shell
-        //    with zero faint square window facade!
-        let (csd_inset, win_radii, framed_csd) = match window.window_decorations() {
-            Decorations::Client { tiling } if !window.is_maximized() => {
-                let r = px(Grid::WINDOW_RADIUS);
-                let z = px(0.);
-                let is_tiled = tiling.top || tiling.bottom || tiling.left || tiling.right;
-                let radii = Corners {
-                    top_left: if tiling.top || tiling.left { z } else { r },
-                    top_right: if tiling.top || tiling.right { z } else { r },
-                    bottom_right: if tiling.bottom || tiling.right { z } else { r },
-                    bottom_left: if tiling.bottom || tiling.left { z } else { r },
-                };
-                let inset = if is_tiled { z } else { px(Grid::CSD_INSET) };
-                (inset, radii, !is_tiled)
-            }
-            _ => (px(0.), Corners::all(px(0.)), false),
-        };
-        window.set_client_inset(csd_inset);
-        window.set_client_corner_radii(win_radii);
-
-        // 2. Advance implicit physics:
-        //    - Inspector seam width (`1:1` direct while held, spring on release)
-        let shown_inspector_w = if matches!(self.seam_state, InspectorSeamState::Dragging { .. }) {
-            self.inspector_width
-        } else {
-            self.inspector_width_anim
-                .animate(self.inspector_width, move_transition(), window, cx)
-        };
-        let target_right_inset = if self.inspector_open {
-            shown_inspector_w + Grid::CHROME_MARGIN * 2.0
-        } else {
-            0.0
-        };
-        let canvas_right_inset = window.animated(
-            "canvas-right-inset",
-            px(target_right_inset),
-            move_transition(),
-            cx,
+        let body = inspector::render_inspector_sidebar(
+            owner.read(cx).inspector_mode,
+            owner.clone(),
+            (self.width - Grid::INSPECTOR_PAD * 2.).max(240.),
+            theme.colors.border, theme.colors.muted_foreground, theme.colors.foreground,
         );
+        ScrollView::new("inspector-scroll")
+            .size_full()
+            .track_scroll(&self.scroll)
+            .scrollbar(Scrollbars::Mode(ScrollbarMode::Scrolling))
+            .accessibility_label("Format and Document Inspector")
+            .child(div().p(px(Grid::INSPECTOR_PAD)).child(body))
+            .into_any_element()
+    }
+}
 
-        //    - Save confirmation pulse (`PULSE_MS = 650ms` Mint `#5ED6A2` ring + `SaveArrow ↔ Check` crossfade)
-        let (save_confirmed, pulse_progress) = match &mut self.save_feedback {
-            SaveFeedback::Idle => (false, None),
-            SaveFeedback::Confirming { ring } => {
-                let p = ring.animate(
-                    1.0,
-                    Timing::new(Duration::from_millis(PULSE_MS), EASE_OUT),
-                    window,
-                    cx,
-                );
-                if ring.phase() == Phase::Ended {
-                    self.save_feedback = SaveFeedback::Idle;
-                    (false, None)
-                } else {
-                    (true, Some(p))
-                }
-            }
-        };
+#[derive(Clone, PartialEq)]
+struct ToolbarState {
+    title: String,
+    editing_title: bool,
+    mode: Option<InspectorMode>,
+    staging_open: bool,
+    can_undo: bool,
+    can_redo: bool,
+    status: (u32, &'static str),
+    pulse: Option<f32>,
+    fg: Hsla,
+}
 
-        //    - Staged figure curved arc-flight (`ARC_FLIGHT_MS = 300ms` via `MaterialRectArcTween`)
-        let active_flight = if let Some(flight) = &mut self.figure_flight {
-            let p = flight
-                .progress
-                .animate(1.0, entrance_transition(ARC_FLIGHT_MS), window, cx);
-            if flight.progress.phase() == Phase::Ended {
-                self.figure_flight = None;
-                None
-            } else {
-                let target_bounds = self
-                    .doc_layout
-                    .rows
-                    .iter()
-                    .find_map(|r| match (&r.kind, r.block_idx == flight.block_idx) {
-                        (VisualRowKind::Image { image_bounds, .. }, true) => Some(*image_bounds),
-                        _ => None,
-                    });
-                Some((flight.block_idx, flight.visual, flight.from_bounds, target_bounds, p))
-            }
-        } else {
-            None
-        };
-        let hidden_flight_block = active_flight.and_then(|(b_idx, _, _, tgt, _)| tgt.map(|_| b_idx));
+struct Toolbar {
+    owner: Entity<EditorShell>,
+    state: ToolbarState,
+}
 
-        let is_doc_focused = self.doc_focus.is_focused(window);
-        let (sel_start, sel_end) = self.ordered_selection();
-        let staging_open = matches!(self.image_staging, ImageStagingState::Staging { .. });
-        let (status_hex, status_label) = self.save_status_meta();
-        let cached_source = self.layout_source.as_ref().filter(|(doc, dpi)| {
-            **doc == self.document && *dpi == window.scale_factor()
-        });
-        let canvas_document = cached_source
-            .map(|(doc, _)| doc.clone())
-            .unwrap_or_else(|| Rc::new(self.document.clone()));
-        let cached_layout = cached_source
-            .filter(|_| self.doc_layout.scale == (f32::from(self.zoom_percent) / 100.).clamp(0.5, 2.5))
-            .map(|_| self.doc_layout.clone());
-        let page_count = self.doc_layout.pages.len().max(1);
-        let (word_count, _) = self.document.word_and_char_count();
+impl Render for Toolbar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.owner.update(cx, |shell, cx| shell.render_toolbar(&self.state, window, cx))
+    }
+}
 
+impl EditorShell {
+    fn render_toolbar(
+        &self,
+        state: &ToolbarState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> parallax::gpui::AnyElement {
+        let (status_hex, status_label) = state.status;
+        let fg = state.fg;
+        let dim_fg: Hsla = rgb(ChromeColors::DIM_FG).into();
+        let purple_soft: Hsla = rgb(ChromeColors::PURPLE_SOFT).into();
         let view_ins_grp = cx.entity().clone();
         let view_obj_grp = cx.entity().clone();
         let view_hist_grp = cx.entity().clone();
         let view_mode_grp = cx.entity().clone();
-        let selected_mode_idx = if !self.inspector_open {
-            None
-        } else {
-            Some(match self.inspector_mode {
-                InspectorMode::Format => 0,
-                InspectorMode::Document => 1,
-            })
-        };
-
+        let selected_mode_idx = state.mode.map(|mode| match mode {
+            InspectorMode::Format => 0,
+            InspectorMode::Document => 1,
+        });
         // Build toolbar segments using concentric borderless `action_strip` + `sliding_rail`
         let add_strip = inspector::action_strip(
             "tb-add-capsule",
@@ -2867,8 +2791,8 @@ impl Render for EditorShell {
             },
         );
 
-        let can_undo = self.history.can_undo();
-        let can_redo = self.history.can_redo();
+        let can_undo = state.can_undo;
+        let can_redo = state.can_redo;
         let undo_tint = if can_undo { fg } else { dim_fg };
         let redo_tint = if can_redo { fg } else { dim_fg };
         let history_strip = inspector::action_strip(
@@ -2923,7 +2847,7 @@ impl Render for EditorShell {
 
         let media_icon = crossfade_icon(
             "tb-media-icon-swap",
-            staging_open,
+            state.staging_open,
             (IconGlyph::Image, purple_soft),
             (IconGlyph::Close, rgb(0xffffff).into()),
             15.0,
@@ -2932,7 +2856,7 @@ impl Render for EditorShell {
         );
         let save_icon = crossfade_icon(
             "tb-save-icon-swap",
-            save_confirmed,
+            state.pulse.is_some(),
             (IconGlyph::SaveArrow, fg),
             (IconGlyph::Check, rgb(ChromeColors::MINT).into()),
             15.0,
@@ -2965,31 +2889,16 @@ impl Render for EditorShell {
             |_, window, _| window.zoom_window(),
         );
 
-        // Pointer coordinates converted into local panel coordinates for Wubble directional glass light
-        let inset_px = csd_inset.as_f32();
-        let ptr_shell = point(
-            px((self.pointer_pos.x.as_f32() - inset_px).max(0.)),
-            px((self.pointer_pos.y.as_f32() - inset_px).max(0.)),
-        );
-        let ptr_bar = point(
-            px(ptr_shell.x.as_f32() - Grid::CHROME_MARGIN),
-            px(ptr_shell.y.as_f32() - Grid::CHROME_MARGIN),
-        );
-        let scroll_y = -self.canvas_scroll.offset().y.as_f32();
+
 
         // Layer 1: Floating Coloured-Frost Command Bar (`top: 12, left: 12, right: 12, h: 48, R: 16`)
-        let command_bar = apply_frost_glass(
+        apply_frost_glass(
             continuous(div(), Grid::BAR_RADIUS),
             cx,
-            ptr_bar,
             28.0,
             0.35,
         )
-        .absolute()
-        .top(px(Grid::CHROME_MARGIN))
-        .left(px(Grid::CHROME_MARGIN))
-        .right(px(Grid::CHROME_MARGIN))
-        .h(px(Grid::BAR_HEIGHT))
+        .size_full()
         .p(px(8.))
         .border_1()
         .border_color(Hsla {
@@ -3053,7 +2962,7 @@ impl Render for EditorShell {
                                 window.start_window_move();
                             }
                         })
-                        .child(if self.editing_title {
+                        .child(if state.editing_title {
                             div()
                                 .w(px(208.))
                                 .child(self.title_field.clone())
@@ -3082,7 +2991,7 @@ impl Render for EditorShell {
                                         .text_size(px(13.))
                                         .font_weight(GpuiFontWeight::MEDIUM)
                                         .text_color(fg)
-                                        .child(self.document.title.clone()),
+                                        .child(state.title.clone()),
                                 )
                                 .child(
                                     Presence::new("save-status-presence", div().relative().flex().items_center())
@@ -3135,7 +3044,7 @@ impl Render for EditorShell {
                     Button::new("tb-media-stage-btn")
                         .w(px(Grid::CONTROL_H))
                         .h(px(Grid::CONTROL_H))
-                        .variant(if staging_open {
+                        .variant(if state.staging_open {
                             ButtonVariant::Primary
                         } else {
                             ButtonVariant::Secondary
@@ -3181,7 +3090,7 @@ impl Render for EditorShell {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .when_some(pulse_progress, |wrap, p| {
+                        .when_some(state.pulse, |wrap, p| {
                             let expand = 7.0 * p;
                             let alpha = (1.0 - p).clamp(0.0, 1.0) * 0.65;
                             wrap.child(
@@ -3209,16 +3118,192 @@ impl Render for EditorShell {
                         ),
                 )
                 .child(mode_rail),
+        )
+        .into_any_element()
+    }
+}
+
+impl Render for EditorShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Ok(theme) = Theme::try_global(cx) else {
+            return div().child("Theme not initialized").into_any_element();
+        };
+
+        let fg = theme.colors.foreground;
+        let muted_fg = theme.colors.muted_foreground;
+        let purple = theme.colors.primary;
+
+        // 1. Sync Wayland/CSD client inset + corner radii so OS blur/shadow matches our R=20 continuous shell
+        //    with zero faint square window facade!
+        let (csd_inset, win_radii, framed_csd) = match window.window_decorations() {
+            Decorations::Client { tiling } if !window.is_maximized() => {
+                let r = px(Grid::WINDOW_RADIUS);
+                let z = px(0.);
+                let is_tiled = tiling.top || tiling.bottom || tiling.left || tiling.right;
+                let radii = Corners {
+                    top_left: if tiling.top || tiling.left { z } else { r },
+                    top_right: if tiling.top || tiling.right { z } else { r },
+                    bottom_right: if tiling.bottom || tiling.right { z } else { r },
+                    bottom_left: if tiling.bottom || tiling.left { z } else { r },
+                };
+                let inset = if is_tiled { z } else { px(Grid::CSD_INSET) };
+                (inset, radii, !is_tiled)
+            }
+            _ => (px(0.), Corners::all(px(0.)), false),
+        };
+        if window.client_inset() != Some(csd_inset) {
+            window.set_client_inset(csd_inset);
+        }
+        window.set_client_corner_radii(win_radii);
+
+        // 2. Advance implicit physics:
+        //    - Inspector seam width (`1:1` direct while held, spring on release)
+        let shown_inspector_w = if matches!(self.seam_state, InspectorSeamState::Dragging { .. }) {
+            self.inspector_width
+        } else {
+            self.inspector_width_anim
+                .animate(self.inspector_width, move_transition(), window, cx)
+        };
+        let target_right_inset = if self.inspector_open {
+            shown_inspector_w + Grid::CHROME_MARGIN * 2.0
+        } else {
+            0.0
+        };
+        let canvas_right_inset = window.animated(
+            "canvas-right-inset",
+            px(target_right_inset),
+            move_transition(),
+            cx,
         );
+
+        //    - Save confirmation pulse (`PULSE_MS = 650ms` Mint `#5ED6A2` ring + `SaveArrow ↔ Check` crossfade)
+        let pulse_progress = match &mut self.save_feedback {
+            SaveFeedback::Idle => None,
+            SaveFeedback::Confirming { ring } => {
+                let p = ring.animate(
+                    1.0,
+                    Timing::new(Duration::from_millis(PULSE_MS), EASE_OUT),
+                    window,
+                    cx,
+                );
+                if ring.phase() == Phase::Ended {
+                    self.save_feedback = SaveFeedback::Idle;
+                    None
+                } else {
+                    Some(p)
+                }
+            }
+        };
+
+        //    - Staged figure curved arc-flight (`ARC_FLIGHT_MS = 300ms` via `MaterialRectArcTween`)
+        let active_flight = if let Some(flight) = &mut self.figure_flight {
+            let p = flight
+                .progress
+                .animate(1.0, entrance_transition(ARC_FLIGHT_MS), window, cx);
+            if flight.progress.phase() == Phase::Ended {
+                self.figure_flight = None;
+                None
+            } else {
+                let target_bounds = self
+                    .doc_layout
+                    .rows
+                    .iter()
+                    .find_map(|r| match (&r.kind, r.block_idx == flight.block_idx) {
+                        (VisualRowKind::Image { image_bounds, .. }, true) => Some(*image_bounds),
+                        _ => None,
+                    });
+                Some((flight.block_idx, flight.visual, flight.from_bounds, target_bounds, p))
+            }
+        } else {
+            None
+        };
+        let hidden_flight_block = active_flight.and_then(|(b_idx, _, _, tgt, _)| tgt.map(|_| b_idx));
+
+        let is_doc_focused = self.doc_focus.is_focused(window);
+        let (sel_start, sel_end) = self.ordered_selection();
+        let staging_open = matches!(self.image_staging, ImageStagingState::Staging { .. });
+        let cached_source = self.layout_source.as_ref().filter(|(doc, dpi)| {
+            **doc == self.document && *dpi == window.scale_factor()
+        });
+        if cached_source.is_none() {
+            self.document_counts = self.document.word_and_char_count();
+        }
+        let canvas_document = cached_source
+            .map(|(doc, _)| doc.clone())
+            .unwrap_or_else(|| Rc::new(self.document.clone()));
+        let cached_layout = cached_source
+            .filter(|_| self.doc_layout.scale == (f32::from(self.zoom_percent) / 100.).clamp(0.5, 2.5))
+            .map(|_| self.doc_layout.clone());
+        let paper_canvas = DocumentCanvas {
+            shell: cx.entity().clone(),
+            focus_handle: self.doc_focus.clone(),
+            document: canvas_document,
+            cached_layout: cached_layout.clone(),
+            fonts: self.fonts.clone(),
+            zoom_percent: self.zoom_percent,
+            hidden_flight_block,
+            edit_target: self.edit_target,
+            band_caret: self.band_caret,
+            hovered_band: self.hovered_band,
+            show_caret: is_doc_focused,
+            sel_start,
+            sel_end,
+            selection_color: purple.opacity(0.24),
+            caret_color: purple,
+        };
+        let paper_view = window.use_keyed_state("cached-document-paper", cx, |_, _| {
+            editor::PaperView(paper_canvas.clone())
+        });
+        let changed = !paper_view.read(cx).0.same_paint_inputs(&paper_canvas);
+        paper_view.update(cx, |view, cx| {
+            view.0 = paper_canvas;
+            if changed {
+                cx.notify();
+            }
+        });
+        let paper = if let Some((layout, page)) = cached_layout.as_ref()
+            .and_then(|layout| layout.pages.last().map(|page| (layout, page)))
+        {
+            let height = page.sheet_bounds.bottom() - layout.bounds.top() + px(64.);
+            paper_view.cached(parallax::gpui::StyleRefinement::default()
+                .w_full().min_w(page.sheet_bounds.size.width + px(48.)).h(height))
+                .into_any_element()
+        } else {
+            paper_view.into_any_element()
+        };
+        let page_count = self.doc_layout.pages.len().max(1);
+        let (word_count, _) = self.document_counts;
+
+        let toolbar_state = ToolbarState {
+            title: self.document.title.clone(),
+            editing_title: self.editing_title,
+            mode: self.inspector_open.then_some(self.inspector_mode),
+            staging_open,
+            can_undo: self.history.can_undo(),
+            can_redo: self.history.can_redo(),
+            status: self.save_status_meta(),
+            pulse: pulse_progress,
+            fg,
+        };
+        let owner = cx.entity();
+        let toolbar = window.use_keyed_state("command-bar-view", cx, |_, _| Toolbar {
+            owner, state: toolbar_state.clone(),
+        });
+        if toolbar.read(cx).state != toolbar_state {
+            toolbar.update(cx, |toolbar, cx| {
+                toolbar.state = toolbar_state;
+                cx.notify();
+            });
+        }
+        let command_bar = toolbar.cached(parallax::gpui::StyleRefinement::default()
+            .absolute().top(px(Grid::CHROME_MARGIN)).left(px(Grid::CHROME_MARGIN))
+            .right(px(Grid::CHROME_MARGIN)).h(px(Grid::BAR_HEIGHT)));
+        let scroll_y = -self.canvas_scroll.offset().y.as_f32();
 
         // Layer 2: Bottom-left quiet floating Zoom & Document count bar (`bottom: 12, left: 12, h: 36, R: 12`)
         let bottom_hud = apply_frost_glass(
             continuous(div(), Grid::MENU_RADIUS),
             cx,
-            point(
-                px(ptr_shell.x.as_f32() - Grid::CHROME_MARGIN),
-                px(36.0),
-            ),
             24.0,
             0.35,
         )
@@ -3273,7 +3358,7 @@ impl Render for EditorShell {
             .move_x(Some(px(0.)), Some(px(shown_inspector_w + 20.0)));
 
         let view_drawer_host = cx.entity().clone();
-        let inspector_scroll = self.inspector_scroll.clone();
+        let inspector_content = self.inspector_content.clone();
         let seam_active = matches!(
             self.seam_state,
             InspectorSeamState::Hovered | InspectorSeamState::Dragging { .. }
@@ -3291,12 +3376,12 @@ impl Render for EditorShell {
         .exiting(drawer_exit);
 
         if self.inspector_open {
-            let vw = window.viewport_size().width.as_f32().max(640.0);
-            let ptr_drawer = point(
-                px((ptr_shell.x.as_f32() - (vw - shown_inspector_w - Grid::CHROME_MARGIN)).max(0.)),
-                px((ptr_shell.y.as_f32() - Grid::INSPECTOR_TOP).max(0.)),
-            );
-            let inner_w = (shown_inspector_w - Grid::INSPECTOR_PAD * 2.0).max(240.0);
+            if inspector_content.read(cx).width != shown_inspector_w {
+                inspector_content.update(cx, |content, cx| {
+                    content.width = shown_inspector_w;
+                    cx.notify();
+                });
+            }
             inspector_presence = inspector_presence.child("inspector-drawer", move |win, cx_app| {
                 let handle_h = win.animated(
                     "inspector-seam-pill-h",
@@ -3325,16 +3410,6 @@ impl Render for EditorShell {
 
                 let v_seam_down = view_drawer_host.clone();
                 let v_seam_move = view_drawer_host.clone();
-                let cur_mode = view_drawer_host.read(cx_app).inspector_mode;
-                let body = inspector::render_inspector_sidebar(
-                    cur_mode,
-                    view_drawer_host.clone(),
-                    inner_w,
-                    border,
-                    muted_fg,
-                    fg,
-                );
-
                 div()
                     .relative()
                     .h_full()
@@ -3388,7 +3463,6 @@ impl Render for EditorShell {
                         apply_frost_glass(
                             continuous(div(), Grid::INSPECTOR_RADIUS),
                             cx_app,
-                            ptr_drawer,
                             34.0,
                             1.0,
                         )
@@ -3405,12 +3479,7 @@ impl Render for EditorShell {
                         .flex()
                         .flex_col()
                         .child(
-                            ScrollView::new("inspector-scroll")
-                                .size_full()
-                                .track_scroll(&inspector_scroll)
-                                .scrollbar(Scrollbars::Mode(ScrollbarMode::Scrolling))
-                                .accessibility_label("Format and Document Inspector")
-                                .child(div().p(px(Grid::INSPECTOR_PAD)).child(body)),
+                            inspector_content.clone().cached(parallax::gpui::StyleRefinement::default().size_full()),
                         ),
                     )
                     .into_any_element()
@@ -3434,16 +3503,10 @@ impl Render for EditorShell {
         if staging_open {
             let staged_snapshot = self.image_staging.clone();
             let view_stage_host = cx.entity().clone();
-            let vw = window.viewport_size().width.as_f32().max(640.0);
-            let ptr_stage = point(
-                px((ptr_shell.x.as_f32() - (vw - 336.0) * 0.5).max(0.)),
-                px((ptr_shell.y.as_f32() - 68.0).max(0.)),
-            );
             staging_presence = staging_presence.child("staging-sheet", move |win, cx_app| {
                 inspector::render_image_staging_panel(
                     &staged_snapshot,
                     view_stage_host.clone(),
-                    ptr_stage,
                     muted_fg,
                     fg,
                     win,
@@ -3457,7 +3520,6 @@ impl Render for EditorShell {
         let inner_shell = apply_stage_backdrop(
             continuous(div(), shell_radius),
             cx,
-            ptr_shell,
             scroll_y,
         )
         .relative()
@@ -3599,23 +3661,7 @@ impl Render for EditorShell {
                                         this.handle_canvas_mouse_down(event, window, cx);
                                     }),
                                 )
-                                .child(DocumentCanvas {
-                                    shell: cx.entity().clone(),
-                                    focus_handle: self.doc_focus.clone(),
-                                    document: canvas_document,
-                                    cached_layout,
-                                    fonts: self.fonts.clone(),
-                                    zoom_percent: self.zoom_percent,
-                                    hidden_flight_block,
-                                    edit_target: self.edit_target,
-                                    band_caret: self.band_caret,
-                                    hovered_band: self.hovered_band,
-                                    show_caret: is_doc_focused && self.caret_visible,
-                                    sel_start,
-                                    sel_end,
-                                    selection_color: purple.opacity(0.24),
-                                    caret_color: purple,
-                                }),
+                                .child(paper),
                         ),
                 ),
         )

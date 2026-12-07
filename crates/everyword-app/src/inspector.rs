@@ -14,7 +14,7 @@ use everyword_core::{
 };
 use parallax::gpui::{
     Anchor, AnyElement, App, ClickEvent, FontWeight as GpuiFontWeight, Hsla, MouseButton,
-    MouseDownEvent, MouseUpEvent, Pixels, Point, SharedString, Window, div, prelude::*, px, rgb,
+    MouseDownEvent, MouseUpEvent, SharedString, Window, div, prelude::*, px, rgb,
 };
 use parallax::motion::{
     AnimateExt as _, Chain as _, ImplicitExt as _, LayoutExt as _, Presence,
@@ -1731,7 +1731,7 @@ fn render_document_inspector(
         let shell = view.read(cx);
         let is_letter =
             (shell.document.page_setup.width_pt - PageSetup::US_LETTER.width_pt).abs() < 1.0;
-        let (words, chars) = shell.document.word_and_char_count();
+        let (words, chars) = shell.document_counts;
         let pages = shell.doc_layout.page_count();
         (
             is_letter,
@@ -1885,7 +1885,6 @@ fn render_document_inspector(
 pub fn render_image_staging_panel(
     staging: &ImageStagingState,
     view: parallax::gpui::Entity<EditorShell>,
-    pointer_local: Point<Pixels>,
     muted_fg: Hsla,
     fg: Hsla,
     window: &mut Window,
@@ -1995,7 +1994,6 @@ pub fn render_image_staging_panel(
     let card = apply_frost_glass(
         continuous(div(), Grid::INSPECTOR_RADIUS),
         cx,
-        pointer_local,
         36.0,
         1.0,
     )

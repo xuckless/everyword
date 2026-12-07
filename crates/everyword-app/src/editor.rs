@@ -574,6 +574,7 @@ impl DocumentLayout {
 }
 
 /// Multi-page GPUI `Element` rendering all pages, 3-column headers/footers, and body content.
+#[derive(Clone)]
 pub struct DocumentCanvas {
     pub shell: Entity<EditorShell>,
     pub focus_handle: FocusHandle,
@@ -590,6 +591,29 @@ pub struct DocumentCanvas {
     pub sel_end: DocPos,
     pub selection_color: Hsla,
     pub caret_color: Hsla,
+}
+
+/// A retained GPUI paint boundary for the paper, independent of the surrounding controls.
+pub(crate) struct PaperView(pub DocumentCanvas);
+
+impl parallax::gpui::Render for PaperView {
+    fn render(&mut self, _: &mut Window, _: &mut parallax::gpui::Context<Self>) -> impl parallax::gpui::IntoElement {
+        self.0.clone()
+    }
+}
+
+impl DocumentCanvas {
+    pub(crate) fn same_paint_inputs(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.document, &other.document)
+            && self.zoom_percent == other.zoom_percent
+            && self.hidden_flight_block == other.hidden_flight_block
+            && self.edit_target == other.edit_target
+            && self.band_caret == other.band_caret
+            && self.hovered_band == other.hovered_band
+            && self.show_caret == other.show_caret
+            && self.sel_start == other.sel_start && self.sel_end == other.sel_end
+            && self.selection_color == other.selection_color && self.caret_color == other.caret_color
+    }
 }
 
 type ShapedBandPair = ([Arc<ShapedLine>; 3], [Arc<ShapedLine>; 3]);
@@ -716,11 +740,15 @@ impl Element for DocumentCanvas {
         let paper_bg: Hsla = rgb(ChromeColors::PAPER_BG).into();
         let purple: Hsla = rgb(ChromeColors::PURPLE).into();
         let shadows = paper_sheet_shadows();
+        let viewport = window.content_mask().bounds;
 
         // 1. Paint archival warm paper sheets with short contact shadows
         for (page, (hdr_shaped, ftr_shaped)) in
             prepaint.layout.pages.iter().zip(&prepaint.band_lines)
         {
+            if !viewport.intersects(&page.sheet_bounds.dilate(px(6.))) {
+                continue;
+            }
             window.paint_drop_shadows(
                 page.sheet_bounds,
                 Corners::all(px(3.)),
@@ -779,6 +807,9 @@ impl Element for DocumentCanvas {
 
         // 2. Paint clean tagless block decorations (continuous corners, zero badge clutter)
         for deco in &prepaint.layout.decorations {
+            if !viewport.intersects(&deco.bounds) {
+                continue;
+            }
             if let Some(bg_hex) = deco.background_rgb {
                 window.paint_quad(
                     quad(
@@ -831,6 +862,9 @@ impl Element for DocumentCanvas {
         // 3. Paint continuous selection highlights, justified/aligned text runs, tables, images, dividers
         let has_selection = self.edit_target == EditTarget::Body && self.sel_start < self.sel_end;
         for row in &prepaint.layout.rows {
+            if !viewport.intersects(&row.row_bounds.dilate(row.line_height)) {
+                continue;
+            }
             if has_selection {
                 paint_row_selection(
                     row,

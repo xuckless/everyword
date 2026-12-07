@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use parallax::gpui::{
     App, BackdropMaterial, BoxShadow, CornerShape, CustomMaterial, FontWeight, Global, Hsla,
-    Pixels, Point, ShaderId, Styled, point, px, relative, rgb, size, transparent_black,
+    ShaderId, Styled, point, px, relative, rgb, size, transparent_black,
 };
 use parallax::motion::Timing;
 use parallax::platform::behaviour::Behaviour;
@@ -147,10 +147,10 @@ impl Global for RegisteredShaders {}
 
 /// Ported directly from `wubble/slint/shaders/glass.wgsl` (`FROST = vec3(0.115, 0.85, 2.7)`):
 /// Two deep blur pyramid taps, dark obsidian frosted floor with lifted background chroma,
-/// pointer-tracking broad soft light (`params[0].xy`), and a `1px` soft inner material rim.
+/// fixed broad soft light, and a `1px` soft inner material rim.
 const WUBBLE_FROST_WGSL: &str = "// material prelude 1
 fn material(i: MaterialInput) -> vec4<f32> {
-    let lp = i.params[0].xy;
+    let lp = i.size * vec2<f32>(0.35, 0.15);
     let blur_px = max(i.params[0].z, 18.0);
     let tier = clamp(i.params[0].w, 0.0, 2.0);
     let tint = i.params[1].xyz;
@@ -190,20 +190,15 @@ fn material(i: MaterialInput) -> vec4<f32> {
 ";
 
 /// Obsidian architectural stage shader (`CreatorStudio` `#0B0C0F` ground + `24px` anti-aliased
-/// micro-grid + subtle top-center studio spotlight & pointer ambient warmth).
+/// micro-grid + subtle top-center studio spotlight).
 const STUDIO_STAGE_WGSL: &str = "// material prelude 1
 fn material(i: MaterialInput) -> vec4<f32> {
-    let ptr = i.params[0].xy;
     let scroll_y = i.params[0].z;
 
     let base = vec3<f32>(0.0431, 0.0471, 0.0588);
     let top_center = vec2<f32>(i.size.x * 0.5, i.size.y * 0.18);
     let dc = (i.local - top_center) / max(i.size, vec2<f32>(1.0));
     let vignette = exp(-dot(dc, dc) * 2.6) * 0.026;
-
-    let dp = i.local - ptr;
-    let ptr_glow = exp(-dot(dp, dp) / (2.0 * 340.0 * 340.0)) * 0.016;
-    let violet_tint = vec3<f32>(0.545, 0.424, 1.0);
 
     let grid_step = 24.0;
     let gp = vec2<f32>(i.local.x, i.local.y + scroll_y);
@@ -213,7 +208,7 @@ fn material(i: MaterialInput) -> vec4<f32> {
     let dot_mask = 1.0 - smoothstep(1.05 - aa, 1.05 + aa, dist);
     let dot_col = vec3<f32>(0.118, 0.125, 0.160);
 
-    var col = base + vec3<f32>(vignette) + violet_tint * ptr_glow;
+    var col = base + vec3<f32>(vignette);
     col = mix(col, dot_col, dot_mask * 0.65);
 
     let grain = (fract(sin(dot(i.local * i.scale, vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
@@ -241,11 +236,10 @@ pub fn register_shaders(cx: &mut App) {
 }
 
 /// Applies Wubble's coloured-frost glass material to `el` (`tier`: `0.0` command bar, `1.0` drawer/sheet),
-/// tracking `pointer_local` for subtle directional edge & surface light, with clean fallback to `BackdropMaterial::glass()`.
+/// with a fixed directional edge and surface light, with clean fallback to `BackdropMaterial::glass()`.
 pub fn apply_frost_glass<S: Styled>(
     el: S,
     cx: &App,
-    pointer_local: Point<Pixels>,
     blur_px: f32,
     tier: f32,
 ) -> S {
@@ -257,8 +251,8 @@ pub fn apply_frost_glass<S: Styled>(
             .param(
                 0,
                 [
-                    pointer_local.x.as_f32(),
-                    pointer_local.y.as_f32(),
+                    0.,
+                    0.,
                     blur_px,
                     tier,
                 ],
@@ -274,7 +268,6 @@ pub fn apply_frost_glass<S: Styled>(
 pub fn apply_stage_backdrop<S: Styled>(
     el: S,
     cx: &App,
-    pointer_window: Point<Pixels>,
     scroll_y: f32,
 ) -> S {
     let fallback: Hsla = rgb(ChromeColors::WORKSPACE_BG).into();
@@ -282,7 +275,7 @@ pub fn apply_stage_backdrop<S: Styled>(
     if let Some(shader_id) = shaders.stage {
         let custom = CustomMaterial::new(shader_id, fallback).param(
             0,
-            [pointer_window.x.as_f32(), pointer_window.y.as_f32(), scroll_y, 0.0],
+            [0., 0., scroll_y, 0.],
         );
         el.backdrop(custom)
     } else {
