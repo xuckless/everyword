@@ -1579,7 +1579,7 @@ impl EditorShell {
 
     /// Applies a character-format change to the selection, or to the pending typing format at a
     /// collapsed caret (so `Ctrl+B` never bolds a whole paragraph).
-    fn apply_char_format(
+    pub(crate) fn apply_char_format(
         &mut self,
         group: EditGroup,
         window: &mut Window,

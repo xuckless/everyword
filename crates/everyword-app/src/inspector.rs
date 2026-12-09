@@ -9,7 +9,7 @@
 
 
 use everyword_core::{
-    AutoNumbering, BlockKind, EditGroup, FitOutcome, ImageStagingEvent, ImageStagingState, ImageVisualKind,
+    AutoNumbering, BAND_FIELDS, BlockKind, EditGroup, FitOutcome, ImageStagingEvent, ImageStagingState, ImageVisualKind,
     NumberingFormat, PageSetup, StyleDef, StyleId, TemplateKind, TextAlign, check_image_fit,
 };
 use parallax::gpui::{
@@ -46,6 +46,10 @@ const TEXT_COLOR_SWATCHES: [u32; 8] = [
     0xbe123c, // Carmine
     0x15803d, // Pine
 ];
+
+/// Text highlight choices in the Typography section: none, then marker colours readable under ink.
+const HIGHLIGHT_SWATCHES: [Option<u32>; 5] =
+    [None, Some(0xfef08a), Some(0xbbf7d0), Some(0xbfdbfe), Some(0xfbcfe8)];
 
 const PREFIX_PRESETS: [(&str, &str); 4] = [
     ("Q", ". "),
@@ -1100,6 +1104,37 @@ fn render_style_tab(
                         .into_any_element(),
                 ))
                 .child(grid_control_row("Color", muted_fg, color_popover.into_any_element()))
+                .child(grid_control_row(
+                    "Highlight",
+                    muted_fg,
+                    div()
+                        .flex()
+                        .gap(px(4.))
+                        .children(HIGHLIGHT_SWATCHES.into_iter().enumerate().map(|(i, swatch)| {
+                            let view = view.clone();
+                            let on = active_fmt.highlight_rgb == swatch;
+                            Button::new(("highlight-swatch", i))
+                                .w(px(20.))
+                                .h(px(20.))
+                                .variant(if on { ButtonVariant::Primary } else { ButtonVariant::Secondary })
+                                .accessibility_label(match swatch {
+                                    None => "No highlight",
+                                    Some(_) => "Highlight color",
+                                })
+                                .child(match swatch {
+                                    Some(hex) => div().size(px(12.)).rounded(px(3.)).bg(rgb(hex)),
+                                    None => div().text_size(px(11.)).text_color(fg).child("∅"),
+                                })
+                                .on_click(move |_: &ClickEvent, window, cx| {
+                                    view.update(cx, |s, cx| {
+                                        s.apply_char_format(EditGroup::Discrete, window, cx, |f| {
+                                            f.highlight_rgb = swatch;
+                                        });
+                                    });
+                                })
+                        }))
+                        .into_any_element(),
+                ))
                 .animate("sec-typo")
                 .add_effects(staggered_row_effects(0)),
         )
@@ -1574,6 +1609,22 @@ fn render_more_tab(
                         .accessibility_id("inspector-next-style")
                         .into_any_element(),
                 ))
+                .child(grid_control_row(
+                    "Keep with next",
+                    muted_fg,
+                    Switch::new("more-keep-with-next")
+                        .checked(active_style.keep_with_next)
+                        .accessibility_label("Keep with next paragraph on the same page")
+                        .on_change({
+                            let (view, id) = (view.clone(), style_id.clone());
+                            move |on, _, window, cx| {
+                                view.update(cx, |s, cx| {
+                                    s.mutate_style(&id, window, cx, |def| def.keep_with_next = on);
+                                });
+                            }
+                        })
+                        .into_any_element(),
+                ))
                 .child(
                     div()
                         .h(px(Grid::CONTROL_H))
@@ -1828,6 +1879,29 @@ fn render_document_inspector(
                 ))
                 .animate("doc-margins")
                 .add_effects(staggered_row_effects(1)),
+        )
+        // Header & footer fields: click a page's header or footer to edit it; these tokens fill in.
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(section_label("Headers & footers", fg))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(muted_fg)
+                        .child("Click a header or footer on the page to edit it. Fields:"),
+                )
+                .children(BAND_FIELDS.iter().map(|(token, meaning)| {
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .text_size(px(12.))
+                        .child(div().w(px(56.)).text_color(fg).child(*token))
+                        .child(div().text_color(muted_fg).child(*meaning))
+                })),
         )
         // 3. Templates (staggered 12ms apart)
         .child(

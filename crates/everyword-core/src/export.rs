@@ -315,13 +315,14 @@ fn html(doc: &Document) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FormatFlag, StyleSet};
+    use crate::{DocPos, FormatFlag, StyleSet};
 
     fn doc() -> Result<Document, crate::CoreError> {
         let mut d = Document::new("x", "Spec <1>", StyleSet::assignment_qa_preset());
         d.push_paragraph("title", "Report")?;
         let p = d.push_paragraph("body", "plain bold *star*")?;
         d.toggle_inline_format(p, 6..10, FormatFlag::Bold)?;
+        d.mutate_format_doc_range(DocPos::at(1, 0), DocPos::at(1, 5), |f| f.highlight_rgb = Some(0xfef08a));
         let _ = d.push_paragraph("question", "Why?");
         let _ = d.push_paragraph("body", "first");
         let _ = d.push_paragraph("body", "second");
@@ -363,7 +364,7 @@ mod tests {
                 &[
                     "<title>Spec &lt;1&gt;</title>",
                     "<h1 class=\"ew-title\"",
-                    "plain <strong>bold</strong> *star*</p>",
+                    "<span style=\"background:#fef08a\">plain</span> <strong>bold</strong> *star*</p>",
                     "<span class=\"ew-marker\">Q1. </span>Why?",
                     "<pre><code class=\"language-rust\">fn a() {}</code></pre>",
                     "<tr><th>Column 1</th><th>Column 2</th></tr><tr><td>a|b</td><td></td></tr>",
