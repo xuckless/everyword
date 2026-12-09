@@ -17,7 +17,7 @@ use everyword_app::{
     showcase_document,
 };
 use everyword_core::{
-    DocPos, Document, FitOutcome, ImageStagingEvent, ImageStagingState, ImageVisualKind, ListKind,
+    DocPos, Document, ExportFormat, FitOutcome, ImageStagingEvent, ImageStagingState, ImageVisualKind, ListKind,
     StyleSet, TemplateKind,
 };
 use parallax::gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, point, px, size};
@@ -280,19 +280,19 @@ fn file_commands_export_the_active_document_and_cancel_open(cx: &mut TestAppCont
         doc
     );
 
-    vcx.dispatch_action(everyword_app::ExportText);
-    let text_path = dir.path().join("assignment.txt");
-    vcx.simulate_new_path_selection(|_| Some(text_path.clone()));
-    vcx.run_until_parked();
-    let text = std::fs::read_to_string(text_path).expect("exported text");
-    assert_eq!(
-        text,
-        doc.blocks
-            .iter()
-            .map(|b| b.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    );
+    let rendered: [(Box<dyn parallax::gpui::Action>, ExportFormat); 3] = [
+        (Box::new(everyword_app::ExportText), ExportFormat::PlainText),
+        (Box::new(everyword_app::ExportMarkdown), ExportFormat::Markdown),
+        (Box::new(everyword_app::ExportHtml), ExportFormat::Html),
+    ];
+    for (action, format) in rendered {
+        vcx.update(|window, cx| window.dispatch_action(action, cx));
+        let path = dir.path().join(format!("assignment.{}", format.extension()));
+        vcx.simulate_new_path_selection(|_| Some(path.clone()));
+        vcx.run_until_parked();
+        let text = std::fs::read_to_string(&path).expect("exported file");
+        assert_eq!(text, format.render(&doc), "{}", format.label());
+    }
 
     vcx.dispatch_action(everyword_app::OpenDocumentCopy);
     vcx.simulate_path_prompt_response(|_| None);

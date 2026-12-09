@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use everyword_core::{
     BlockKind, CharacterStyle, CodeBlock, DeleteUnit, DocPos, Document, EditGroup, EditHistory,
+    ExportFormat,
     FitOutcome, FontWeight, FormatFlag, ImageBlock, ImageStagingEvent, ImageStagingState,
     ImageVisualKind, ListKind, StyleDef, StyleId, TableBlock, TemplateKind, TextAlign, TextFormat,
     check_image_fit, next_char_boundary, next_word_boundary, prev_char_boundary,
@@ -63,6 +64,8 @@ parallax::gpui::actions!(
         OpenDocumentCopy,
         ExportDocument,
         ExportText,
+        ExportMarkdown,
+        ExportHtml,
         ShowVault,
         ToggleInspector,
         FullScreen,
@@ -3238,8 +3241,10 @@ impl Render for EditorShell {
         .on_action(cx.listener(|this, _: &Undo, window, cx| this.undo(window, cx)))
         .on_action(cx.listener(|this, _: &Redo, window, cx| this.redo(window, cx)))
         .on_action(cx.listener(|this, _: &OpenDocumentCopy, window, cx| menus::pick_document(this.vault.clone(), window, cx)))
-        .on_action(cx.listener(|this, _: &ExportDocument, window, cx| this.export(menus::ExportFormat::Document, window, cx)))
-        .on_action(cx.listener(|this, _: &ExportText, window, cx| this.export(menus::ExportFormat::PlainText, window, cx)))
+        .on_action(cx.listener(|this, _: &ExportDocument, window, cx| this.export(menus::Export::Document, window, cx)))
+        .on_action(cx.listener(|this, _: &ExportText, window, cx| this.export(menus::Export::Rendered(ExportFormat::PlainText), window, cx)))
+        .on_action(cx.listener(|this, _: &ExportMarkdown, window, cx| this.export(menus::Export::Rendered(ExportFormat::Markdown), window, cx)))
+        .on_action(cx.listener(|this, _: &ExportHtml, window, cx| this.export(menus::Export::Rendered(ExportFormat::Html), window, cx)))
         .on_action(cx.listener(|this, _: &ShowVault, window, cx| match &this.vault {
             Some(vault) => cx.reveal_path(&vault.root().join("documents")),
             None => menus::show_error("Document vault unavailable", "The vault directory could not be opened.".into(), window, cx),

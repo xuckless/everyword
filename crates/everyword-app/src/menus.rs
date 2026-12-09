@@ -14,6 +14,8 @@ pub(super) fn install(cx: &mut App) {
             MenuItem::action("Save to Vault", SaveDocument),
             MenuItem::action("Export Document…", ExportDocument),
             MenuItem::action("Export Plain Text…", ExportText),
+            MenuItem::action("Export Markdown…", ExportMarkdown),
+            MenuItem::action("Export Web Page…", ExportHtml),
             MenuItem::action("Show Document Vault", ShowVault),
         ]),
         Menu::new("Edit").items([
@@ -121,35 +123,30 @@ pub(super) fn pick_document(vault: Option<Vault>, window: &mut Window, cx: &mut 
         .detach();
 }
 
-pub(super) enum ExportFormat {
+/// What a File ▸ Export command writes: the lossless everyword document, or a rendered format.
+pub(super) enum Export {
     Document,
-    PlainText,
+    Rendered(everyword_core::ExportFormat),
 }
 
 impl EditorShell {
-    pub(super) fn export(&self, format: ExportFormat, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn export(&self, export: Export, window: &mut Window, cx: &mut Context<Self>) {
         let title = self
             .document
             .title
             .replace(|c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c), "-");
-        let file = match format {
-            ExportFormat::Document => match Vault::document_bytes(&self.document) {
+        let file = match export {
+            Export::Document => match Vault::document_bytes(&self.document) {
                 Ok(bytes) => native::SaveFile::new(format!("{title}.ewd.json"), bytes)
                     .filter(document_filter()),
                 Err(error) => {
                     return show_error("Couldn’t export document", error.to_string(), window, cx);
                 }
             },
-            ExportFormat::PlainText => {
-                let text = self
-                    .document
-                    .blocks
-                    .iter()
-                    .map(|block| block.plain_text())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                native::SaveFile::new(format!("{title}.txt"), text.into_bytes())
-                    .filter(PathFilter::new("Plain text").extensions(["txt"]))
+            Export::Rendered(format) => {
+                let ext = format.extension();
+                native::SaveFile::new(format!("{title}.{ext}"), format.render(&self.document).into_bytes())
+                    .filter(PathFilter::new(format.label()).extensions([ext]))
             }
         };
         let dialog = native::save_file(window, cx, file);
