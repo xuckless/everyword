@@ -44,7 +44,11 @@ Follow `.agents/skills/caveman-code/SKILL.md` on every change:
 ### Parallax 0.7 Rules & Design Strategy
 - **Read the local Parallax docs first:** The Parallax 0.7 guide lives in `docs/parallax/` (start at `.agents/skills/parallax/SKILL.md`, `docs/parallax/README.md`, `docs/parallax/glass.md`). Reference pages this app relies on (generic widgets, fluid sizing, layout stacks, icons, the 0.7 migration) are vendored in `docs/parallax/reference/`. The skill's `../../docs/*.md` links point into the Parallax repo: read them at `https://github.com/xuckless/parallax/tree/v0.7.0/docs`.
 - **One unified look across all platforms:** `everyword` has one consistent brand look everywhere — do **not** adopt OS-specific looks (`Doors11`, `Donux`, `LaptopLiquid27`). The only exception is calling OS-native dialogs/pickers/functions (file open/save, image pickers, alerts, share) via `parallax-native-ui`.
-- **Generic widgets transformed by data:** Build from Parallax's generic widget library (`Theme::neutral` customized via data in `theme.parts`, `.metrics(..)`, `.tuning(..)`, migrating to `Elastic*` widgets as published Parallax releases ship them) rather than hand-rolled `div()` chrome or OS-look forks.
+- **Generic widgets transformed by data:** Build from Parallax's widgets restyled by data, never hand-rolled `div()` chrome or OS-look forks:
+  - **Toggles are the generic value-in builders** (`parallax::widgets::generic::{Switch, Checkbox}`): pass the document's value each render, apply the change in `on_change`, and give each a visible `.label(..)` (it is also the accessible name). Their sizes derive in `theme.rs` from Parallax's bases with `Grid::CONTROL_H` as the touch target (`theme.parts.elastic_switch` / `elastic_checkbox`).
+  - **Selects, spin buttons, segmented tabs and the colour picker stay on the themed widgets** (`Theme::neutral` restyled in `theme.styles`/`theme.parts`). The generic `Select` is a two-row floating-label field that does not fit the inspector's 32px label-left rows, the generic `SpinButton` is `i32`-only (font size and line height are fractional), the generic `Segmented` paints its track in the ring colour on our dark chrome, and the colour picker has no generic binding yet.
+  - **Colour roles meet WCAG non-text contrast:** the generic widgets pick the first colour role with 3:1 on `colors.surface` (`secondary`, `input`, `ring`, `muted_foreground`). `colors.input` is `ChromeColors::CONTROL_EDGE` for that reason; keep it at 3:1 when retuning the chrome.
+- **Icons:** name icons by role in `icons::IconGlyph`; its table maps each role to a Lucide icon from `parallax::icons` (2,500 names; see `docs/parallax/reference/icons.md`). Never draw icon paths by hand.
 - **Frosted glass everywhere:** Every floating chrome container (toolbar, inspector drawer, bottom bar, find bar, staging panel) uses `theme::apply_frost_glass` (Parallax frosted backdrop with a solid `ChromeColors` fallback). The window uses client-side decorations and a `Transparent` background; the app paints its own stage backdrop (`apply_stage_backdrop`) behind the floating chrome.
 - **Depend on `parallax` (and `parallax-native-ui` when needed) only.** Never depend directly on `gpui`, `parallax-gpui*`, `parallax-widgets`, `parallax-motion`, or `parallax-platform`. Import GPUI via `parallax::gpui` and common UI types via `parallax::prelude`.
 - **Startup:** Call `parallax::widgets::init(cx)` once, then install `everyword_theme(&behaviour).set(cx)`. The chrome theme is dark-only today; a light appearance synced via `Theme::sync_system_appearance` is a Roadmap item. Never hard-code raw UI chrome colors outside `ChromeColors` tokens. (Document content colors come from `StyleDef` data.)
@@ -103,7 +107,7 @@ cargo run -p everyword-app
 # or (requires cargo-parallax ^0.7):
 (cd crates/everyword-app && cargo parallax run)
 
-# Render real GPU screenshots of the app scenes (default, rich, multipage, staging, find) in an
+# Render real GPU screenshots of the app scenes (default, rich, multipage, staging, find, more) in an
 # off-screen compositor (needs mutter, xprop, ImageMagick); PNGs land in target/visual-tests/
 scripts/visual_capture.sh
 ```

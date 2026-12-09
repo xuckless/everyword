@@ -229,7 +229,7 @@ pub struct EditorShell {
     pub(crate) history: EditHistory,
     pub(crate) save_state: SaveState,
     pub(crate) inspector_mode: InspectorMode,
-    pub(crate) format_tab: FormatTab,
+    pub format_tab: FormatTab,
     pub(crate) inspector_open: bool,
     pub(crate) inspector_width: f32,
     inspector_width_anim: Implicit<f32>,
@@ -3780,7 +3780,7 @@ pub fn open_window(cx: &mut App) {
     };
     let doc = document.unwrap_or_else(|| {
         let mut doc = match scene.as_str() {
-                "rich" | "staging" | "find" => showcase_document(),
+                "rich" | "staging" | "find" | "more" => showcase_document(),
                 "multipage" => {
                     let mut d = showcase_document();
                     for section in 2..=5 {
@@ -3818,6 +3818,7 @@ pub fn open_window(cx: &mut App) {
                 s.find_field.update(cx, |f, cx| f.set_text("the", window, cx));
                 s.open_find(window, cx);
             }
+            "more" => s.format_tab = FormatTab::More,
             "multipage" => {
                 s.zoom_percent = 75;
                 s.zoom_select.update(cx, |zs, cx| zs.set_selected_index(Some(0), cx));

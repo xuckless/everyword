@@ -131,11 +131,14 @@ fn accessibility_tree_exposes_pages_toolbar_and_inspector_controls(cx: &mut Test
         launch(cx);
         cx.set_reduce_motion(true);
     });
+    let mut shell_slot = None;
     let (_, vcx) = cx.add_window_view(|window, cx| {
         let doc = Document::from_template(TemplateKind::Essay);
         let shell = cx.new(|cx| EditorShell::with_vault(doc, None, window, cx));
+        shell_slot = Some(shell.clone());
         Root::new(shell, window, cx)
     });
+    let shell = shell_slot.expect("editor opened");
     vcx.simulate_resize(size(px(1280.), px(900.)));
     vcx.simulate_accessibility_activation();
     vcx.update(|window, cx| window.draw(cx).clear(cx));
@@ -156,7 +159,6 @@ fn accessibility_tree_exposes_pages_toolbar_and_inspector_controls(cx: &mut Test
         "Format inspector tabs",
         "Font size in points",
         "Paragraph alignment",
-        "Drop Cap",
     ] {
         assert!(
             all_labels.iter().any(|l| l.contains(expected)),
@@ -169,6 +171,25 @@ fn accessibility_tree_exposes_pages_toolbar_and_inspector_controls(cx: &mut Test
         .flat_map(|u| u.nodes.iter())
         .any(|(_, n)| n.role() == Role::SpinButton);
     assert!(has_spinbutton, "Expected Parallax SpinButton nodes in accessibility tree");
+
+    // Generic (elastic) toggles are named by their visible labels: each is a node of its role.
+    let named = |vcx: &mut parallax::gpui::VisualTestContext, role: Role, label: &str| {
+        vcx.a11y_tree_updates()
+            .iter()
+            .flat_map(|u| u.nodes.iter())
+            .any(|(_, n)| n.role() == role && n.label().is_some_and(|l| l.contains(label)))
+    };
+    assert!(named(vcx, Role::CheckBox, "Drop Cap"), "Drop Cap is a named checkbox");
+    vcx.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.format_tab = everyword_app::FormatTab::More;
+            cx.notify();
+        })
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    for label in ["Keep with next", "Auto-numbering", "Left accent bar", "Tinted surface", "Outline"] {
+        assert!(named(vcx, Role::Switch, label), "'{label}' is a named switch on the More tab");
+    }
 }
 
 #[test]

@@ -9,6 +9,9 @@ use parallax::gpui::{
 };
 use parallax::motion::Timing;
 use parallax::platform::behaviour::Behaviour;
+use parallax::widgets::checkbox::elastic::{CheckboxMetrics, CheckboxTuning, ElasticCheckboxTokens};
+use parallax::widgets::choice_kit::ChoiceBase;
+use parallax::widgets::switch::elastic::{ElasticSwitchTokens, SwitchBase, SwitchMetrics, SwitchTuning};
 use parallax::widgets::text_field::TextFieldPart;
 use parallax::widgets::{
     Appearance, ButtonGroupPart, ButtonPart, ButtonVariant, ControlSize, GlassTokens, Material,
@@ -39,6 +42,10 @@ impl ChromeColors {
     pub const CONTROL_HOVER: u32 = 0x282a33;
     /// Subtle structural hairline (`rgba(255,255,255,0.06)` solid equivalent `#23252E`).
     pub const BORDER: u32 = 0x23252e;
+    /// Off-state of controls that must read against the chrome (checkbox box, switch track):
+    /// 3.2:1 on `MENU_BG` (the theme's surface) and on `PANEL_BG`, WCAG 1.4.11 non-text
+    /// contrast. Parallax's generic widgets pick the first colour role that reaches 3:1.
+    pub const CONTROL_EDGE: u32 = 0x686a76;
     /// Primary chrome ink (`--ink: #ECECF1`).
     pub const FOREGROUND: u32 = 0xececf1;
     /// Secondary label ink (`--ink-2: #A0A1AC`).
@@ -93,6 +100,8 @@ impl Grid {
     pub const BAR_RADIUS: f32 = 16.0;
     /// Uniform interactive control height across Command Bar and Inspector (`32px = 8u`).
     pub const CONTROL_H: f32 = 32.0;
+    /// Inspector row label size, px (also the generic switch and checkbox labels).
+    pub const LABEL_FONT: f32 = 13.0;
     /// Compact secondary control height (`28px = 7u`).
     pub const CONTROL_SM_H: f32 = 28.0;
     /// Small control border radius (`8px = 2u`, concentric inside `16px` bar with `8px` pad).
@@ -338,7 +347,7 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
     theme.colors.muted = raised;
     theme.colors.muted_foreground = ink_2;
     theme.colors.border = border_rim;
-    theme.colors.input = none;
+    theme.colors.input = rgb(ChromeColors::CONTROL_EDGE).into();
     theme.colors.foreground = ink;
     theme.colors.primary = violet_btn;
     theme.colors.primary_hover = violet_hover;
@@ -624,6 +633,27 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
             .shadow(floating_panel_shadows())
     });
 
+    // Generic (elastic) switch and checkbox: derived from Parallax's bases with the inspector's
+    // control height as the touch target and its label size, so every size and spring follows.
+    let switch_metrics = SwitchMetrics::derive(SwitchBase {
+        target: Grid::CONTROL_H,
+        font: Grid::LABEL_FONT,
+        ..SwitchBase::DEFAULT
+    });
+    theme.parts.elastic_switch = ElasticSwitchTokens {
+        metrics: switch_metrics,
+        tuning: SwitchTuning::derive(&switch_metrics),
+    };
+    let choice = ChoiceBase {
+        target: Grid::CONTROL_H,
+        font: Grid::LABEL_FONT,
+        ..ChoiceBase::DEFAULT
+    };
+    let checkbox_metrics = CheckboxMetrics::derive(choice);
+    theme.parts.elastic_checkbox = ElasticCheckboxTokens {
+        metrics: checkbox_metrics,
+        tuning: CheckboxTuning::derive(&checkbox_metrics),
+    };
     theme
 }
 

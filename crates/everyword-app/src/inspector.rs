@@ -20,8 +20,8 @@ use parallax::motion::{
     AnimateExt as _, Chain as _, ImplicitExt as _, LayoutExt as _, Presence,
 };
 use parallax::widgets::{
-    ActiveTheme as _, Button, ButtonVariant, Checkbox, CheckboxState, ColorPicker, ControlSize, Disclosure, Popover,
-    ScrollView, ScrollbarMode, Scrollbars, SegmentItem, SegmentedControl, Select, SpinButton, Switch,
+    ActiveTheme as _, Button, ButtonVariant, ColorPicker, ControlSize, Disclosure, Popover, ScrollView,
+    ScrollbarMode, Scrollbars, SegmentItem, SegmentedControl, Select, SpinButton, Width, generic,
 };
 
 use crate::editor::map_weight;
@@ -1307,34 +1307,15 @@ fn render_style_tab(
                             ),
                     )
                 })
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(Grid::CONTROL_H))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(px(13.)).text_color(muted_fg).child("Drop Cap"))
-                        .child(
-                            Checkbox::new("inspector-drop-cap")
-                                .state(if active_style.drop_cap {
-                                    CheckboxState::Checked
-                                } else {
-                                    CheckboxState::Unchecked
-                                })
-                                .accessibility_label("Drop Cap")
-                                .on_change({
-                                    let id = active_style.id.clone();
-                                    move |next, _, window, cx| {
-                                        view_dropcap.update(cx, |s, cx| {
-                                            s.mutate_style(&id, window, cx, |def| {
-                                                def.drop_cap = next == CheckboxState::Checked;
-                                            });
-                                        });
-                                    }
-                                }),
-                        ),
-                )
+                .child(generic::Checkbox::new("inspector-drop-cap", active_style.drop_cap).label("Drop Cap").on_change({
+                    let id = active_style.id.clone();
+                    move |on: &bool, window, cx| {
+                        let on = *on;
+                        view_dropcap.update(cx, |s, cx| {
+                            s.mutate_style(&id, window, cx, |def| def.drop_cap = on);
+                        });
+                    }
+                }))
                 .animate("sec-lists")
                 .add_effects(staggered_row_effects(3)),
         )
@@ -1435,23 +1416,12 @@ fn render_layout_tab(
                         .gap(px(Grid::INSPECTOR_ROW_GAP))
                         .child(section_label(&format!("Table · {} × {}", tbl.rows, tbl.cols), fg))
                         .child(strip)
-                        .child(
-                            div()
-                                .h(px(Grid::CONTROL_H))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_size(px(13.)).text_color(muted_fg).child("Header row"))
-                                .child(
-                                    Switch::new("tbl-header-switch")
-                                        .checked(tbl.header_row)
-                                        .on_change(move |on, _, _, cx| {
-                                            view_hdr.update(cx, |s, cx| {
-                                                s.mutate_active_table(cx, |t| t.header_row = on);
-                                            });
-                                        }),
-                                ),
-                        )
+                        .child(generic::Switch::new("tbl-header-switch", tbl.header_row).label("Header row").on_change(
+                            move |on: &bool, _, cx| {
+                                let on = *on;
+                                view_hdr.update(cx, |s, cx| s.mutate_active_table(cx, |t| t.header_row = on));
+                            },
+                        ))
                         .animate("lay-table")
                         .add_effects(staggered_row_effects(1)),
                 )
@@ -1471,30 +1441,12 @@ fn render_layout_tab(
                         .flex_col()
                         .gap(px(Grid::INSPECTOR_ROW_GAP))
                         .child(section_label("Code block", fg))
-                        .child(
-                            div()
-                                .h(px(Grid::CONTROL_H))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .text_color(muted_fg)
-                                        .child("Line numbers"),
-                                )
-                                .child(
-                                    Switch::new("code-line-numbers-switch")
-                                        .checked(code.show_line_numbers)
-                                        .on_change(move |on, _, _, cx| {
-                                            view_ln.update(cx, |s, cx| {
-                                                s.mutate_active_code(cx, |c| {
-                                                    c.show_line_numbers = on;
-                                                });
-                                            });
-                                        }),
-                                ),
-                        )
+                        .child(generic::Switch::new("code-line-numbers-switch", code.show_line_numbers).label("Line numbers").on_change(
+                            move |on: &bool, _, cx| {
+                                let on = *on;
+                                view_ln.update(cx, |s, cx| s.mutate_active_code(cx, |c| c.show_line_numbers = on));
+                            },
+                        ))
                         .animate("lay-code")
                         .add_effects(staggered_row_effects(1)),
                 )
@@ -1614,56 +1566,35 @@ fn render_more_tab(
                         .accessibility_id("inspector-next-style")
                         .into_any_element(),
                 ))
-                .child(grid_control_row(
+                .child(toggle_row(
                     "Keep with next",
-                    muted_fg,
-                    Switch::new("more-keep-with-next")
-                        .checked(active_style.keep_with_next)
-                        .accessibility_label("Keep with next paragraph on the same page")
-                        .on_change({
-                            let (view, id) = (view.clone(), style_id.clone());
-                            move |on, _, window, cx| {
-                                view.update(cx, |s, cx| {
-                                    s.mutate_style(&id, window, cx, |def| def.keep_with_next = on);
-                                });
-                            }
-                        })
-                        .into_any_element(),
+                    "more-keep-with-next",
+                    active_style.keep_with_next,
+                    style_id.clone(),
+                    view.clone(),
+                    |def, on| def.keep_with_next = on,
                 ))
-                .child(
-                    div()
-                        .h(px(Grid::CONTROL_H))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(muted_fg)
-                                .child("Auto-numbering"),
-                        )
-                        .child(Switch::new("more-auto-num-switch").checked(has_auto_num).on_change({
-                            let id = style_id.clone();
-                            move |on, _, window, cx| {
-                                view_num.update(cx, |s, cx| {
-                                    s.mutate_style(&id, window, cx, |def| {
-                                        def.numbering = on.then(|| AutoNumbering {
-                                            counter: def.id.as_str().to_string(),
-                                            prefix: "Q".to_string(),
-                                            suffix: ". ".to_string(),
-                                            format: NumberingFormat::Decimal,
-                                            reset_on: Some(StyleId::new("heading-1")),
-                                        });
-                                        def.list_kind = if on {
-                                            everyword_core::ListKind::CustomStyle
-                                        } else {
-                                            everyword_core::ListKind::None
-                                        };
-                                    });
-                                });
-                            }
-                        })),
-                )
+                .child(toggle_row(
+                    "Auto-numbering",
+                    "more-auto-num-switch",
+                    has_auto_num,
+                    style_id.clone(),
+                    view_num,
+                    |def, on| {
+                        def.numbering = on.then(|| AutoNumbering {
+                            counter: def.id.as_str().to_string(),
+                            prefix: "Q".to_string(),
+                            suffix: ". ".to_string(),
+                            format: NumberingFormat::Decimal,
+                            reset_on: Some(StyleId::new("heading-1")),
+                        });
+                        def.list_kind = if on {
+                            everyword_core::ListKind::CustomStyle
+                        } else {
+                            everyword_core::ListKind::None
+                        };
+                    },
+                ))
                 .animate("more-flow")
                 .add_effects(staggered_row_effects(0)),
         )
@@ -2142,23 +2073,15 @@ pub fn render_image_staging_panel(
             .items_center()
             .justify_between()
             .child(
-                Checkbox::new("stage-lock-aspect")
-                    .state(if lock_aspect {
-                        CheckboxState::Checked
-                    } else {
-                        CheckboxState::Unchecked
-                    })
-                    .accessibility_label("Constrain proportions")
-                    .on_change(move |next, _, window, cx| {
+                generic::Checkbox::new("stage-lock-aspect", lock_aspect)
+                    .label("Lock ratio")
+                    .sizing(Width::Hug)
+                    .on_change(move |on: &bool, window, cx| {
+                        let on = *on;
                         view_lock.update(cx, |s, cx| {
-                            s.dispatch_image_staging(
-                                ImageStagingEvent::SetLockAspect(next == CheckboxState::Checked),
-                                window,
-                                cx,
-                            );
+                            s.dispatch_image_staging(ImageStagingEvent::SetLockAspect(on), window, cx);
                         });
-                    })
-                    .child(div().text_size(px(12.)).text_color(muted_fg).child("Lock ratio")),
+                    }),
             )
             .child(align_rail),
     )
@@ -2354,26 +2277,13 @@ fn toggle_row(
     style_id: StyleId,
     view: parallax::gpui::Entity<EditorShell>,
     apply: fn(&mut StyleDef, bool),
-) -> parallax::gpui::Div {
-    div()
-        .w_full()
-        .h(px(Grid::CONTROL_H))
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .text_size(px(13.))
-                .text_color(rgb(ChromeColors::MUTED_FG))
-                .child(label),
-        )
-        .child(Switch::new(switch_id).checked(checked).on_change(
-            move |on, _, window, cx| {
-                view.update(cx, |this, cx| {
-                    this.mutate_style(&style_id, window, cx, |def| apply(def, on));
-                });
-            },
-        ))
+) -> generic::Switch {
+    generic::Switch::new(switch_id, checked).label(label).on_change(move |on: &bool, window, cx| {
+        let on = *on;
+        view.update(cx, |this, cx| {
+            this.mutate_style(&style_id, window, cx, |def| apply(def, on));
+        });
+    })
 }
 
 fn sync_padding(def: &mut StyleDef) {
