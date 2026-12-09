@@ -304,3 +304,51 @@ fn catalog_families_render_bold_with_a_bold_face() {
         }
     });
 }
+
+/// Pagination rules hold wherever the page break lands: sweeping the amount of filler before a
+/// heading and a five-line paragraph moves the break across every line of both, and on every
+/// layout no page holds a single line of a multi-line paragraph (no widows or orphans) and the
+/// heading always shares a page with the first line of the paragraph after it.
+#[test]
+fn pagination_keeps_headings_with_next_and_prevents_widows_and_orphans() {
+    use everyword_app::editor::{FontCatalog, build_document_layout};
+    use parallax::gpui::{Bounds, Empty};
+    let platform =
+        parallax::platform::current_platform(true).expect("headless platform available");
+    let mut hcx = HeadlessAppContext::new(platform.text_system());
+    let win = hcx
+        .open_window(size(px(1280.), px(900.)), |_, cx| cx.new(|_| Empty))
+        .expect("headless window opened");
+    let long = "Pagination must never strand a single line of this paragraph at the foot or the head of a page, so it is long enough to wrap onto five lines of the page body at the default size. ".repeat(2);
+    let mut checked_breaks = 0;
+    for filler in 0..60 {
+        let mut doc = Document::new("p", "Pagination", StyleSet::default_presets());
+        for i in 0..filler {
+            let _ = doc.push_paragraph("body", format!("Filler line {i}."));
+        }
+        let heading = doc.blocks.len();
+        let _ = doc.push_paragraph("heading-1", "Section heading");
+        let _ = doc.push_paragraph("body", long.trim_end());
+        let _ = doc.push_paragraph("body", long.trim_end());
+
+        let _ = hcx.update_window(win.into(), |_, window, cx| {
+            let fonts = FontCatalog::resolve(cx);
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(900.)));
+            let layout = build_document_layout(&doc, &fonts, 1.0, px(0.), bounds, window);
+            let rows_of = |block: usize| layout.rows.iter().filter(move |r| r.block_idx == block);
+            for block in heading + 1..doc.blocks.len() {
+                let pages: Vec<usize> = rows_of(block).map(|r| r.page_idx).collect();
+                assert!(pages.len() >= 3, "test paragraph must wrap to several lines");
+                let mut runs = pages.chunk_by(|a, b| a == b);
+                if pages.first() != pages.last() {
+                    checked_breaks += 1;
+                    assert!(runs.all(|run| run.len() >= 2), "filler {filler}: block {block} left a widow or orphan: {pages:?}");
+                }
+            }
+            let heading_page = rows_of(heading).next_back().map(|r| r.page_idx);
+            let next_page = rows_of(heading + 1).next().map(|r| r.page_idx);
+            assert_eq!(heading_page, next_page, "filler {filler}: heading separated from its paragraph");
+        });
+    }
+    assert!(checked_breaks >= 4, "the sweep must break inside the paragraphs ({checked_breaks})");
+}

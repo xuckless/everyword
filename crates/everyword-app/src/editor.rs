@@ -1297,7 +1297,30 @@ fn shape_all_band_lines(
     out
 }
 
-fn build_document_layout(
+/// A point in the block flow to rewind to: emitted rows and decorations, page and write position.
+#[derive(Clone, Copy)]
+struct FlowMark {
+    rows: usize,
+    decorations: usize,
+    page: usize,
+    y: Pixels,
+}
+
+/// The visual line a paragraph must break before so no page holds only its first line (an orphan)
+/// or only its last line (a widow); `None` when its natural page breaks are fine.
+fn widow_orphan_break(rows: &[VisualRow]) -> Option<usize> {
+    let n = rows.len();
+    let mut breaks = (1..n).filter(|&i| rows[i].page_idx != rows[i - 1].page_idx);
+    let first = breaks.next()?;
+    let last = breaks.next_back().unwrap_or(first);
+    match (first, last) {
+        (1, _) => Some(0),
+        (_, last) if last == n - 1 => Some(if n - 2 == 1 { 0 } else { n - 2 }),
+        _ => None,
+    }
+}
+
+pub fn build_document_layout(
     doc: &Document,
     fonts: &FontCatalog,
     scale: f32,
@@ -1365,7 +1388,17 @@ fn build_document_layout(
     let prefixes = doc.resolved_prefixes();
     let fallback_style = StyleDef::body();
 
-    for (block_idx, (block, prefix)) in doc.blocks.iter().zip(prefixes).enumerate() {
+    // Pagination rules lay a block out, check it, and when a rule fails rewind to a `FlowMark` and
+    // lay it out once more with the fix (a forced break, or the keep-with-next run on a new page).
+    let mark = |rows: &Vec<VisualRow>, decorations: &Vec<BlockSliceDecoration>, page: usize, y: Pixels| {
+        FlowMark { rows: rows.len(), decorations: decorations.len(), page, y }
+    };
+    let mut keep_run: Option<(usize, FlowMark)> = None;
+    let mut keep_run_moved = false;
+    let mut forced_break: Option<usize> = None;
+    let mut block_idx = 0;
+    while let Some((block, prefix)) = doc.blocks.get(block_idx).zip(prefixes.get(block_idx)) {
+        let block_mark = mark(&rows, &decorations, cur_page, cursor_y);
         let style = doc
             .styles
             .get(&block.style)
@@ -1403,6 +1436,7 @@ fn build_document_layout(
                     &advance_page,
                     &mut rows,
                     &mut decorations,
+                    forced_break,
                     window,
                 );
             }
@@ -1422,6 +1456,7 @@ fn build_document_layout(
                     &advance_page,
                     &mut rows,
                     &mut decorations,
+                    None,
                     window,
                 );
             }
@@ -1597,7 +1632,49 @@ fn build_document_layout(
         }
 
         cursor_y += px(style.space_after_pt * scale);
+
+        let rewind = |m: FlowMark, rows: &mut Vec<VisualRow>, decorations: &mut Vec<BlockSliceDecoration>, page: &mut usize, y: &mut Pixels| {
+            rows.truncate(m.rows);
+            decorations.truncate(m.decorations);
+            *page = m.page;
+            *y = m.y;
+        };
+        // Widows and orphans: re-lay a paragraph once with an earlier page break.
+        if forced_break.is_none()
+            && matches!(block.kind, BlockKind::Paragraph { .. })
+            && let Some(line) = widow_orphan_break(&rows[block_mark.rows..])
+        {
+            rewind(block_mark, &mut rows, &mut decorations, &mut cur_page, &mut cursor_y);
+            forced_break = Some(line);
+            continue;
+        }
+        forced_break = None;
+
+        // Keep with next: a run of keep-with-next blocks starts on the page where the block after
+        // it starts, unless the run already starts a page or a page break separates them on purpose.
+        let breaks_page = matches!(block.kind, BlockKind::Paragraph { page_break_before: true, .. });
+        match keep_run {
+            None if style.keep_with_next => keep_run = Some((block_idx, block_mark)),
+            Some(_) if style.keep_with_next => {}
+            Some((start, run_mark)) => {
+                keep_run = None;
+                let run_page = rows.get(run_mark.rows).map(|r| r.page_idx);
+                let next_page = rows.get(block_mark.rows).map(|r| r.page_idx);
+                let run_at_top = (run_mark.y - pages[run_mark.page].body_bounds.origin.y).abs() < px(1.);
+                if !std::mem::take(&mut keep_run_moved) && !breaks_page && !run_at_top && run_page != next_page {
+                    rewind(run_mark, &mut rows, &mut decorations, &mut cur_page, &mut cursor_y);
+                    advance_page(&mut pages, &mut cur_page, &mut cursor_y);
+                    keep_run_moved = true;
+                    block_idx = start;
+                    continue;
+                }
+            }
+            None => {}
+        }
+        block_idx += 1;
     }
+    // Rewinds can leave pages created for content that moved; keep only pages in use.
+    pages.truncate(cur_page + 1);
 
     DocumentLayout {
         bounds,
@@ -1624,9 +1701,11 @@ fn layout_paragraph_or_code(
     advance_page: &impl Fn(&mut Vec<PageVisual>, &mut usize, &mut Pixels),
     rows: &mut Vec<VisualRow>,
     decorations: &mut Vec<BlockSliceDecoration>,
+    forced_break: Option<usize>,
     window: &mut Window,
 ) {
     let is_code = matches!(block.kind, BlockKind::Code(_));
+    let first_row = rows.len();
     let show_line_nums = matches!(&block.kind, BlockKind::Code(c) if c.show_line_numbers);
 
     let pad = px(style.decoration.padding_pt * scale);
@@ -1841,7 +1920,9 @@ fn layout_paragraph_or_code(
 
             let page_bot =
                 pages[*cur_page].body_bounds.origin.y + pages[*cur_page].body_bounds.size.height;
-            if *cursor_y + line_height > page_bot && *cursor_y > pages[*cur_page].body_bounds.origin.y
+            let forced = forced_break == Some(rows.len() - first_row);
+            if (forced || *cursor_y + line_height > page_bot)
+                && *cursor_y > pages[*cur_page].body_bounds.origin.y
             {
                 flush_deco(decorations, pages, slice_page, slice_top, slice_bot);
                 advance_page(pages, cur_page, cursor_y);
