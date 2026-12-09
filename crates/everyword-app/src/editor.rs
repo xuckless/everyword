@@ -665,6 +665,8 @@ pub struct DocumentCanvas {
     pub sel_end: DocPos,
     pub selection_color: Hsla,
     pub caret_color: Hsla,
+    /// Find & Replace matches in reading order, and the selected one.
+    pub find_matches: (Rc<[everyword_core::FindMatch]>, Option<usize>),
 }
 
 /// A retained GPUI paint boundary for the paper, independent of the surrounding controls.
@@ -687,6 +689,8 @@ impl DocumentCanvas {
             && self.show_caret == other.show_caret
             && self.sel_start == other.sel_start && self.sel_end == other.sel_end
             && self.selection_color == other.selection_color && self.caret_color == other.caret_color
+            && Rc::ptr_eq(&self.find_matches.0, &other.find_matches.0)
+            && self.find_matches.1 == other.find_matches.1
     }
 }
 
@@ -958,6 +962,13 @@ impl Element for DocumentCanvas {
         for row in &prepaint.layout.rows {
             if !viewport.intersects(&row.row_bounds.dilate(row.line_height)) {
                 continue;
+            }
+            // Find matches overlapping this row (matches are in reading order).
+            let (matches, current) = &self.find_matches;
+            let first = matches.partition_point(|m| m.end.block_idx < row.block_idx);
+            for (i, m) in matches.iter().enumerate().skip(first).take_while(|(_, m)| m.start.block_idx <= row.block_idx) {
+                let strength = if Some(i) == *current { 0.8 } else { 0.35 };
+                paint_row_selection(row, m.start, m.end, rgb(ChromeColors::AMBER).opacity(strength).into(), window);
             }
             if has_selection {
                 paint_row_selection(

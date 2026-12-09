@@ -397,3 +397,52 @@ fn ime_composition_in_table_cell(cx: &mut TestAppContext) {
     vcx.dispatch_action(Undo);
     shell.read_with(vcx, |s, _| assert_eq!(s.document().blocks[1].cell_text(3), ""));
 }
+
+/// Find & Replace: typing a query selects the first match at the caret, Enter/Find Next cycle with
+/// wrap-around, Replace rewrites one match, Replace All the rest, and Escape returns to the page.
+#[parallax::gpui::test]
+fn find_and_replace_workflow(cx: &mut TestAppContext) {
+    let mut doc = Document::new("f", "Find", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "cat sat on the cat mat");
+    let _ = doc.push_paragraph("body", "Cat nap");
+    let (shell, vcx) = setup_editor(cx, doc);
+    vcx.update(|window, cx| shell.update(cx, |s, cx| s.set_caret_for_test(DocPos::at(0, 0), window, cx)));
+    let selection = |vcx: &mut VisualTestContext| shell.read_with(vcx, |s, _| s.selection());
+    let texts = |vcx: &mut VisualTestContext| {
+        shell.read_with(vcx, |s, _| s.document().blocks.iter().map(|b| b.plain_text()).collect::<Vec<_>>())
+    };
+
+    vcx.dispatch_action(everyword_app::Find);
+    vcx.simulate_input("cat");
+    let steps = [
+        ("typing selects the first match", None, (DocPos::at(0, 0), DocPos::at(0, 3))),
+        ("enter goes to the next match", Some("enter"), (DocPos::at(0, 15), DocPos::at(0, 18))),
+        ("matching ignores case by default", Some("enter"), (DocPos::at(1, 0), DocPos::at(1, 3))),
+        ("next wraps to the first match", Some("enter"), (DocPos::at(0, 0), DocPos::at(0, 3))),
+        ("previous wraps to the last match", Some("shift-f3"), (DocPos::at(1, 0), DocPos::at(1, 3))),
+    ];
+    for (name, keys, expected) in steps {
+        if let Some(keys) = keys {
+            vcx.simulate_keystrokes(keys);
+        }
+        assert_eq!(selection(vcx), expected, "{name}");
+    }
+
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let (_, replace) = s.find_fields();
+            replace.update(cx, |f, cx| f.set_text("dog", window, cx));
+            s.replace_current_match(window, cx);
+        });
+    });
+    assert_eq!(texts(vcx), ["cat sat on the cat mat", "dog nap"], "replace rewrites the selected match");
+    vcx.update(|window, cx| shell.update(cx, |s, cx| s.replace_all_matches(window, cx)));
+    assert_eq!(texts(vcx), ["dog sat on the dog mat", "dog nap"], "replace all rewrites the rest");
+    vcx.dispatch_action(Undo);
+    assert_eq!(texts(vcx), ["cat sat on the cat mat", "dog nap"], "replace all is one undo step");
+
+    vcx.simulate_keystrokes("escape");
+    vcx.update(|window, cx| shell.update(cx, |s, cx| s.set_caret_for_test(DocPos::at(1, 7), window, cx)));
+    vcx.simulate_input("!");
+    assert_eq!(texts(vcx)[1], "dog nap!", "after Escape typing goes to the page");
+}

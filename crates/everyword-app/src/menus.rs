@@ -26,6 +26,10 @@ pub(super) fn install(cx: &mut App) {
             MenuItem::action("Copy", CopySelection),
             MenuItem::action("Paste", PasteClipboard),
             MenuItem::action("Select All", SelectAll),
+            Separator,
+            MenuItem::action("Find & Replace…", Find),
+            MenuItem::action("Find Next", FindNext),
+            MenuItem::action("Find Previous", FindPrevious),
         ]),
         Menu::new("Format").items([
             MenuItem::action("Bold", ToggleBold),

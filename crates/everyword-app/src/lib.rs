@@ -2,6 +2,7 @@
 //! built on `xuckless/parallax` 0.6 with the `EveryAI CreatorStudio` + `Wubble` design & 20-law motion system.
 
 pub mod editor;
+mod find;
 mod icons;
 mod inspector;
 mod menus;
@@ -14,8 +15,7 @@ use std::time::Duration;
 
 use everyword_core::{
     BlockKind, CharacterStyle, CodeBlock, DeleteUnit, DocPos, Document, EditGroup, EditHistory,
-    ExportFormat,
-    FitOutcome, FontWeight, FormatFlag, ImageBlock, ImageStagingEvent, ImageStagingState,
+    ExportFormat, FindOptions, FitOutcome, FontWeight, FormatFlag, ImageBlock, ImageStagingEvent, ImageStagingState,
     ImageVisualKind, ListKind, StyleDef, StyleId, TableBlock, TemplateKind, TextAlign, TextFormat,
     check_image_fit, next_char_boundary, next_word_boundary, prev_char_boundary,
     prev_word_boundary, transition_image_staging,
@@ -42,6 +42,7 @@ use parallax::widgets::{
 use crate::editor::{
     DocumentCanvas, DocumentLayout, FontCatalog, VisualRowKind, paint_vector_figure, word_range_at,
 };
+use crate::find::FindState;
 use crate::icons::{IconGlyph, crossfade_icon, vector_icon};
 use crate::motion::{
     ARC_FLIGHT_MS, EASE_IN, EASE_OUT, PANEL_IN_MS, PANEL_OUT_MS, PRESS_IN_MS, PRESS_OUT_MS,
@@ -66,6 +67,9 @@ parallax::gpui::actions!(
         ExportText,
         ExportMarkdown,
         ExportHtml,
+        Find,
+        FindNext,
+        FindPrevious,
         ShowVault,
         ToggleInspector,
         FullScreen,
@@ -238,6 +242,12 @@ pub struct EditorShell {
     marked_range: Option<Range<usize>>,
     /// Whether the canvas should scroll the caret into view at its next prepaint.
     pub(crate) caret_reveal: CaretReveal,
+    pub(crate) find: FindState,
+    pub(crate) find_options: FindOptions,
+    /// The find field's text, mirrored so matches can be recomputed on every document edit.
+    pub(crate) find_query: String,
+    pub(crate) find_field: Entity<TextField>,
+    pub(crate) replace_field: Entity<TextField>,
     is_dragging: bool,
 
     editing_title: bool,
@@ -332,6 +342,21 @@ impl EditorShell {
         // Title inline TextField (32px height, concentric 8px radius, borderless control + violet ring)
         let initial_title = document.title.clone();
         window.set_window_title(&initial_title);
+        let find_field = find::new_field("find-query-field", "Find", cx);
+        let replace_field = find::new_field("find-replace-field", "Replace with", cx);
+        subs.push(cx.subscribe_in(
+            &find_field,
+            window,
+            |this, field, event: &TextFieldEvent, window, cx| match event {
+                TextFieldEvent::Change => {
+                    this.find_query = field.read(cx).text().to_string();
+                    this.refresh_find();
+                    this.select_current_match(window, cx);
+                }
+                TextFieldEvent::Submit => this.step_find(true, window, cx),
+                _ => {}
+            },
+        ));
         let title_field = cx.new(|cx| {
             let mut tf = TextField::new("doc-title-field", cx)
                 .placeholder("Document title")
@@ -791,6 +816,11 @@ impl EditorShell {
             status_note: None,
             canvas_scroll: ScrollHandle::new(),
             caret_reveal: CaretReveal::Idle,
+            find: FindState::Closed,
+            find_options: FindOptions::default(),
+            find_query: String::new(),
+            find_field,
+            replace_field,
             inspector_content,
             title_field,
             zoom_select,
@@ -841,6 +871,11 @@ impl EditorShell {
 
     pub fn image_staging(&self) -> &ImageStagingState {
         &self.image_staging
+    }
+
+    /// The Find & Replace query and replacement fields.
+    pub fn find_fields(&self) -> (Entity<TextField>, Entity<TextField>) {
+        (self.find_field.clone(), self.replace_field.clone())
     }
 
     pub fn set_caret_for_test(&mut self, pos: DocPos, window: &mut Window, cx: &mut Context<Self>) {
@@ -1378,6 +1413,9 @@ impl EditorShell {
             "delete" => {
                 let caret = self.edit(EditGroup::Deleting, cx, |d| d.delete_forward(start, end, unit));
                 self.set_caret(caret, window, cx);
+            }
+            "escape" if !matches!(self.find, FindState::Closed) => {
+                self.close_find(window, cx);
             }
             "tab" => {
                 if let Some((rows, cols)) = table_dims {
@@ -2022,22 +2060,21 @@ impl EditorShell {
         self.caret_reveal = CaretReveal::Pending;
     }
 
-    fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(prev) = self.history.undo(self.document.clone()) {
-            self.document = prev;
-            window.set_window_title(&self.document.title);
-            self.clamp_selection(window, cx);
-            self.mark_dirty(cx);
-        }
-    }
-
-    fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(next) = self.history.redo(self.document.clone()) {
-            self.document = next;
-            window.set_window_title(&self.document.title);
-            self.clamp_selection(window, cx);
-            self.mark_dirty(cx);
-        }
+    /// Undo (`undo == true`) or redo one step, restoring the selection, title and find matches.
+    fn step_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.document.clone();
+        let restored = if undo { self.history.undo(current) } else { self.history.redo(current) };
+        let Some(document) = restored else {
+            return;
+        };
+        self.document = document;
+        window.set_window_title(&self.document.title);
+        let title = self.document.title.clone();
+        self.title_field.update(cx, |f, cx| f.set_text(&title, window, cx));
+        self.clamp_selection(window, cx);
+        self.refresh_find();
+        self.caret_reveal = CaretReveal::Pending;
+        self.mark_dirty(cx);
     }
 
     /// The single path for document mutations: applies `change`, records one undo entry (merged
@@ -2053,6 +2090,7 @@ impl EditorShell {
         let out = change(&mut self.document);
         if self.document != before {
             self.history.record(before, group);
+            self.refresh_find();
             self.mark_dirty(cx);
         }
         out
@@ -2487,9 +2525,9 @@ impl EditorShell {
             move |idx, window, cx| {
                 view_hist_grp.update(cx, |s, cx| {
                     if idx == 0 {
-                        s.undo(window, cx);
+                        s.step_history(true, window, cx);
                     } else {
-                        s.redo(window, cx);
+                        s.step_history(false, window, cx);
                     }
                 });
             },
@@ -2933,6 +2971,10 @@ impl Render for EditorShell {
             sel_end,
             selection_color: purple.opacity(0.24),
             caret_color: purple,
+            find_matches: match &self.find {
+                FindState::Open { matches, current } => (matches.clone(), *current),
+                FindState::Closed => (Rc::from([]), None),
+            },
         };
         let paper_view = window.use_keyed_state("cached-document-paper", cx, |_, _| {
             editor::PaperView(paper_canvas.clone())
@@ -2958,6 +3000,8 @@ impl Render for EditorShell {
         };
         let page_count = self.doc_layout.pages.len().max(1);
         let (word_count, _) = self.document_counts;
+        let selected_words = (sel_start < sel_end)
+            .then(|| self.document.extract_doc_range(sel_start, sel_end).split_whitespace().count());
 
         let toolbar_state = ToolbarState {
             title: self.document.title.clone(),
@@ -3022,9 +3066,13 @@ impl Render for EditorShell {
                 .text_size(px(12.))
                 .text_color(muted_fg)
                 .child(format!(
-                    "{page_count} {} · {word_count} {}",
+                    "{page_count} {} · {}",
                     if page_count == 1 { "page" } else { "pages" },
-                    if word_count == 1 { "word" } else { "words" },
+                    match selected_words {
+                        Some(n) => format!("{n} of {word_count} words selected"),
+                        None if word_count == 1 => "1 word".to_string(),
+                        None => format!("{word_count} words"),
+                    },
                 )),
         );
 
@@ -3238,8 +3286,11 @@ impl Render for EditorShell {
             }),
         )
         // Global editor shortcuts
-        .on_action(cx.listener(|this, _: &Undo, window, cx| this.undo(window, cx)))
-        .on_action(cx.listener(|this, _: &Redo, window, cx| this.redo(window, cx)))
+        .on_action(cx.listener(|this, _: &Find, window, cx| this.open_find(window, cx)))
+        .on_action(cx.listener(|this, _: &FindNext, window, cx| this.step_find(true, window, cx)))
+        .on_action(cx.listener(|this, _: &FindPrevious, window, cx| this.step_find(false, window, cx)))
+        .on_action(cx.listener(|this, _: &Undo, window, cx| this.step_history(true, window, cx)))
+        .on_action(cx.listener(|this, _: &Redo, window, cx| this.step_history(false, window, cx)))
         .on_action(cx.listener(|this, _: &OpenDocumentCopy, window, cx| menus::pick_document(this.vault.clone(), window, cx)))
         .on_action(cx.listener(|this, _: &ExportDocument, window, cx| this.export(menus::Export::Document, window, cx)))
         .on_action(cx.listener(|this, _: &ExportText, window, cx| this.export(menus::Export::Rendered(ExportFormat::PlainText), window, cx)))
@@ -3366,6 +3417,11 @@ impl Render for EditorShell {
         // Layer 1..4: Floating glass chrome islands
         .child(command_bar)
         .child(bottom_hud)
+        .children(self.render_find_bar(cx).map(|bar| {
+            bar.absolute()
+                .top(px(Grid::CHROME_MARGIN + Grid::BAR_HEIGHT + 8.))
+                .right(canvas_right_inset + px(Grid::CHROME_MARGIN))
+        }))
         .child(inspector_presence)
         .child(staging_presence)
         // Layer 5: Law #7 & #20 curved arc-flight overlay when placing a staged figure onto the sheet
@@ -3530,6 +3586,9 @@ pub fn launch(cx: &mut App) {
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-z", Undo, None),
+        KeyBinding::new("cmd-f", Find, None),
+        KeyBinding::new("cmd-g", FindNext, None),
+        KeyBinding::new("cmd-shift-g", FindPrevious, None),
         KeyBinding::new("cmd-shift-z", Redo, None),
         KeyBinding::new("cmd-y", Redo, None),
         KeyBinding::new("cmd-s", SaveDocument, None),
@@ -3553,6 +3612,11 @@ pub fn launch(cx: &mut App) {
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
         KeyBinding::new("ctrl-z", Undo, None),
+        KeyBinding::new("ctrl-f", Find, None),
+        KeyBinding::new("ctrl-g", FindNext, None),
+        KeyBinding::new("ctrl-shift-g", FindPrevious, None),
+        KeyBinding::new("f3", FindNext, None),
+        KeyBinding::new("shift-f3", FindPrevious, None),
         KeyBinding::new("ctrl-shift-z", Redo, None),
         KeyBinding::new("ctrl-y", Redo, None),
         KeyBinding::new("ctrl-s", SaveDocument, None),
