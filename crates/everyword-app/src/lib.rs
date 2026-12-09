@@ -205,6 +205,16 @@ const FONT_FACES: [(&str, FontWeight, bool); 6] = [
     ("Bold Italic", FontWeight::Bold, true),
 ];
 
+/// Everything the stateful inspector widgets display, compared to skip redundant syncs.
+#[derive(PartialEq)]
+struct InspectorInputs {
+    style: StyleDef,
+    format: TextFormat,
+    list: ListKind,
+    styles: Vec<(StyleId, String)>,
+    margins: everyword_core::Margins,
+}
+
 /// Caret auto-scroll lifecycle: a caret move or edit marks it `Pending`; the canvas prepaint scrolls
 /// the caret into view and returns it to `Idle`, so free scrolling never snaps back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +253,8 @@ pub struct EditorShell {
     /// Whether the canvas should scroll the caret into view at its next prepaint.
     pub(crate) caret_reveal: CaretReveal,
     pub(crate) find: FindState,
+    /// What the inspector widgets last showed; see [`EditorShell::sync_inspector_widgets`].
+    inspector_synced: Option<InspectorInputs>,
     pub(crate) find_options: FindOptions,
     /// The find field's text, mirrored so matches can be recomputed on every document edit.
     pub(crate) find_query: String,
@@ -817,6 +829,7 @@ impl EditorShell {
             canvas_scroll: ScrollHandle::new(),
             caret_reveal: CaretReveal::Idle,
             find: FindState::Closed,
+            inspector_synced: None,
             find_options: FindOptions::default(),
             find_query: String::new(),
             find_field,
@@ -957,6 +970,7 @@ impl EditorShell {
     }
 
     /// Synchronizes all stateful Parallax widgets in the Inspector without emitting change events.
+    /// Skipped when nothing they show changed, so plain caret moves cost no widget updates.
     fn sync_inspector_widgets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let style = self
             .document
@@ -965,6 +979,17 @@ impl EditorShell {
             .cloned()
             .unwrap_or_else(StyleDef::body);
         let fmt = self.effective_typing_format();
+        let inputs = InspectorInputs {
+            style: style.clone(),
+            format: fmt.clone(),
+            list: self.document.effective_list_kind(self.sel_head.block_idx),
+            styles: self.document.styles.ordered_styles().into_iter().map(|s| (s.id.clone(), s.name.clone())).collect(),
+            margins: self.document.page_setup.margins,
+        };
+        if self.inspector_synced.as_ref() == Some(&inputs) {
+            return;
+        }
+        self.inspector_synced = Some(inputs);
 
         // 1. Font Family
         let fam_key = fmt
