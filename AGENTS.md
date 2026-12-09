@@ -7,7 +7,7 @@
 ## 1. Product Pillars (Non-Negotiable)
 
 1. **Apple Pages-inspired chrome & page ergonomics**
-   - Clean, focused toolbar + collapsible right-side Inspector (Document / Style / Block).
+   - Clean, focused floating toolbar + collapsible right-side Inspector: **Format** (tabs Style / Layout / More) and **Document** (paper, margins, header/footer fields, templates).
    - Paginated Word Processing view with **3-column headers and footers** (Left, Center, Right) on top and bottom of every page.
 2. **Strictly typed document & style system**
    - No untyped rich-text soup. Every block has an explicit `BlockKind` and `StyleId`.
@@ -22,11 +22,11 @@
    - Do **not** build a generic dynamic plugin loader until core editing is mature.
 4. **Auto-save & persistent memory (local-first vault)**
    - Every edit is persisted automatically; no "Save" panic.
-   - Persistent undo/redo history and snapshots survive app restarts.
+   - Persistent undo/redo history and snapshots survive app restarts (goal; undo history is in-memory today — see `Roadmap.md`).
    - Global user style library and templates live alongside documents in the local vault, with single-file export.
 5. **Predictable image placement (no "two continents colliding")**
    - Images never silently explode page layout or teleport text across pages.
-   - Every image placement runs an explicit fit check against the available page/column space (`FitResult::Fits` vs `FitResult::TooLarge`).
+   - Every image placement runs an explicit fit check against the available page/column space (`check_image_fit` → `FitOutcome::Fits` vs `FitOutcome::NotEnoughSpace`).
    - If an image does not fit, the editor **loudly reports** insufficient space and/or routes the user through an explicit **Image Staging / Sizing panel** to resize/crop before placing it into the document.
 
 ---
@@ -38,19 +38,23 @@ Follow `.agents/skills/caveman-code/SKILL.md` on every change:
 1. **Declarative first.** Describe styles, flow transitions, auto-numbering formats, shortcuts, and layout tokens as data (tables, structs, maps) read by small pure engines.
 2. **Explicit state.** Every lifecycle (save status, image staging, selection mode, inspector tab) is a single `enum` with named transitions — never scattered booleans.
 3. **Simplest implementation** that preserves (1) and (2). No speculative abstractions, no single-use helpers, no duplication, no throwaway tests.
-4. **Pure core, thin shell.** Document edits, style resolution, auto-numbering, and image-fit math live in `everyword-core` as pure functions with zero UI or filesystem I/O.
+4. **Pure core, thin shell.** Document edits (including keyboard edits in `editing.rs`), style resolution, auto-numbering, search/replace, export rendering, and image-fit math live in `everyword-core` as pure functions with zero UI or filesystem I/O.
+5. **One mutation path in the app.** Every document change goes through `EditorShell::edit(group, cx, |doc| ..)`, which records undo only when the document changed (coalescing `EditGroup::Typing`/`Deleting`/`Adjusting` runs), refreshes find matches, and schedules autosave. Never write `self.document` directly or call `history.record` by hand.
 
 ### Parallax 0.6 Rules & Design Strategy
 - **Read the local Parallax docs first:** Full Parallax 0.6 guide lives in `docs/parallax/` (start at `docs/parallax/README.md`, `docs/parallax/glass.md`, `docs/parallax/widgets-hackable.md`, and `.agents/skills/parallax/SKILL.md`).
 - **One unified look across all platforms:** `everyword` has one consistent brand look everywhere — do **not** adopt OS-specific looks (`Doors11`, `Donux`, `LaptopLiquid27`). The only exception is calling OS-native dialogs/pickers/functions (file open/save, image pickers, alerts, share) via `parallax-native-ui`.
 - **Generic widgets transformed by data:** Build from Parallax's generic widget library (`Theme::neutral` customized via data in `theme.parts`, `.metrics(..)`, `.tuning(..)`, migrating to `Elastic*` widgets as published Parallax releases ship them) rather than hand-rolled `div()` chrome or OS-look forks.
-- **Frosted glass everywhere:** Apply Parallax's frosted glass `BackdropMaterial` (`.backdrop(BackdropMaterial::frosted(..))` / `BackdropMaterial::glass()`) to every chrome container (top bar, inspector sidebar, floating panels) and `WindowBackgroundAppearance::Blurred` to the window background, with clean solid fallbacks via `theme.colors` when `MaterialTier::Solid` is active.
+- **Frosted glass everywhere:** Every floating chrome container (toolbar, inspector drawer, bottom bar, find bar, staging panel) uses `theme::apply_frost_glass` (Parallax frosted backdrop with a solid `ChromeColors` fallback). The window uses client-side decorations and a `Transparent` background; the app paints its own stage backdrop (`apply_stage_backdrop`) behind the floating chrome.
 - **Depend on `parallax` (and `parallax-native-ui` when needed) only.** Never depend directly on `gpui`, `parallax-gpui*`, `parallax-widgets`, `parallax-motion`, or `parallax-platform`. Import GPUI via `parallax::gpui` and common UI types via `parallax::prelude`.
-- **Startup:** Call `parallax::widgets::init(cx)` once, then install `everyword_theme(appearance, &behaviour).set(cx)` (syncing light/dark appearance via `Theme::sync_system_appearance`). Never hard-code raw UI chrome colors outside theme tokens. (Document content colors come from `StyleDef` data.)
+- **Startup:** Call `parallax::widgets::init(cx)` once, then install `everyword_theme(&behaviour).set(cx)`. The chrome theme is dark-only today; a light appearance synced via `Theme::sync_system_appearance` is a Roadmap item. Never hard-code raw UI chrome colors outside `ChromeColors` tokens. (Document content colors come from `StyleDef` data.)
 - **Overlays:** Wrap the root window view in `Root` when using popovers, menus, dialogs, or sheets.
 - **Accessibility:** Give interactive controls `.accessibility_label(..)` and custom elements an id + `.role(..)`.
 - **Run with the CLI:** `cargo run -p everyword-app` (or `(cd crates/everyword-app && cargo parallax run)` with `cargo-parallax ^0.6`; config lives in `crates/everyword-app/parallax.toml`).
 - **Platform focus:** Desktop is primary; keep `everyword-core` platform-agnostic so Web remains viable via Parallax without extra complexity.
+- **Known Parallax 0.6 pitfalls (Linux text system and scrolling):**
+  - Variable fonts (e.g. `NotoSans[wght].ttf`, Adwaita Sans) render Bold as Regular: the cosmic-text system loads each face at its default instance. `FontCatalog::resolve` therefore prefers families whose Bold resolves to a different face; keep that check when adding font candidates.
+  - `ScrollHandle::set_offset` called during a child's prepaint is overwritten by the scroll container (it writes back the offset it read before prepainting children). To scroll something into view from prepaint, call `window.request_autoscroll(bounds)` instead.
 
 ### Rust & Error Handling
 - Edition 2024, Cargo resolver 3.
@@ -71,9 +75,9 @@ everyword/
 ├── Roadmap.md                  # Phased product & engineering roadmap
 ├── Cargo.toml                  # Workspace manifest & shared lints/dependencies
 └── crates/
-    ├── everyword-core/         # Pure domain model: Document, 3-col HeaderFooter, Styles, Flow, CodeBlock, Image fit
-    ├── everyword-store/        # Local-first vault: auto-save state machine, snapshots, global style library, JSON/file I/O
-    └── everyword-app/          # Parallax 0.6 UI shell (toolbar, paginated canvas, inspector, image staging)
+    ├── everyword-core/         # Pure domain model: Document, 3-col HeaderFooter, Styles, Flow, keyboard edits, undo history, search, export, Image fit
+    ├── everyword-store/        # Local-first vault: auto-save state machine, atomic writes, global style library, JSON/file I/O
+    └── everyword-app/          # Parallax 0.6 UI shell (toolbar, paginated canvas, inspector, find bar, image staging)
 ```
 
 ### Dependency Direction
@@ -88,7 +92,7 @@ everyword-app ──▶ everyword-store ──▶ everyword-core
 ## 4. Common Commands
 
 ```bash
-# Run all unit tests (core + store)
+# Run all tests: core + store unit tests and the app's headless GPUI behaviour/layout tests
 cargo test --workspace
 
 # Typecheck and lint everything
@@ -98,4 +102,8 @@ cargo clippy --workspace --all-targets
 cargo run -p everyword-app
 # or (requires cargo-parallax ^0.6):
 (cd crates/everyword-app && cargo parallax run)
+
+# Render real GPU screenshots of the app scenes (default, rich, multipage, staging, find) in an
+# off-screen compositor (needs mutter, xprop, ImageMagick); PNGs land in target/visual-tests/
+scripts/visual_capture.sh
 ```
