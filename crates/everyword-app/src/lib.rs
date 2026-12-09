@@ -3681,7 +3681,8 @@ pub fn launch(cx: &mut App) {
         KeyBinding::new("cmd-right", EditorEnd, Some("Editor")),
     ]);
 
-    match parallax::platform::behaviour::current_behaviour() {
+    // The behaviour row with the device's primary input (touch or pointer) probed once, for density.
+    match parallax::platform::behaviour::device_behaviour() {
         Ok(behaviour) => everyword_theme(&behaviour).set(cx),
         Err(error) => log::error!("cannot resolve platform behaviour: {error}"),
     }
