@@ -21,7 +21,7 @@ use parallax::gpui::{
 };
 
 use crate::theme::{ChromeColors, Grid, paper_sheet_shadows};
-use crate::{BandSlot, EditTarget, EditorShell};
+use crate::{BandSlot, CaretReveal, EditTarget, EditorShell};
 
 /// Installed system fonts resolved once at startup for zero-fallback shaping and Font `Select`.
 #[derive(Debug, Clone)]
@@ -272,6 +272,62 @@ pub struct DocumentLayout {
 }
 
 impl DocumentLayout {
+    /// The same layout moved by `delta`: scrolling only moves the canvas, so the shaped rows are
+    /// reused instead of re-laying-out the whole document every scroll frame.
+    pub fn translated(&self, delta: Point<Pixels>) -> Self {
+        let at = |p: Point<Pixels>| p + delta;
+        let rect = |b: Bounds<Pixels>| Bounds::new(b.origin + delta, b.size);
+        let line = |l: &Option<(Point<Pixels>, Arc<ShapedLine>)>| l.as_ref().map(|(p, s)| (at(*p), s.clone()));
+        let rows = self.rows.iter().map(|row| {
+            let kind = match &row.kind {
+                VisualRowKind::Text { text_origin, text_width, align, text_start, text_len, has_trailing_wrap_space, shaped, justified, marker, code_gutter_num } => VisualRowKind::Text {
+                    text_origin: at(*text_origin),
+                    text_width: *text_width,
+                    align: *align,
+                    text_start: *text_start,
+                    text_len: *text_len,
+                    has_trailing_wrap_space: *has_trailing_wrap_space,
+                    shaped: shaped.clone(),
+                    justified: justified.clone(),
+                    marker: line(marker),
+                    code_gutter_num: line(code_gutter_num),
+                },
+                VisualRowKind::TableRow { cols, is_header } => VisualRowKind::TableRow {
+                    cols: cols.iter().map(|c| TableCellVisual {
+                        cell_bounds: rect(c.cell_bounds),
+                        text_origin: at(c.text_origin),
+                        ..c.clone()
+                    }).collect(),
+                    is_header: *is_header,
+                },
+                VisualRowKind::Image { image_bounds, visual, caption } => VisualRowKind::Image {
+                    image_bounds: rect(*image_bounds),
+                    visual: *visual,
+                    caption: line(caption),
+                },
+                VisualRowKind::Divider { y_mid, x_start, width } => VisualRowKind::Divider {
+                    y_mid: *y_mid + delta.y,
+                    x_start: *x_start + delta.x,
+                    width: *width,
+                },
+            };
+            VisualRow { row_bounds: rect(row.row_bounds), kind, ..row.clone() }
+        }).collect();
+        Self {
+            bounds: rect(self.bounds),
+            scale: self.scale,
+            pages: self.pages.iter().map(|p| PageVisual {
+                page_idx: p.page_idx,
+                sheet_bounds: rect(p.sheet_bounds),
+                body_bounds: rect(p.body_bounds),
+                header_cells: p.header_cells.map(rect),
+                footer_cells: p.footer_cells.map(rect),
+            }).collect(),
+            rows,
+            decorations: self.decorations.iter().map(|d| BlockSliceDecoration { bounds: rect(d.bounds), ..d.clone() }).collect(),
+        }
+    }
+
     pub fn page_count(&self) -> usize {
         self.pages.len().max(1)
     }
@@ -714,10 +770,29 @@ impl Element for DocumentCanvas {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let scale = (f32::from(self.zoom_percent) / 100.0).clamp(0.5, 2.5);
-        let layout = self.cached_layout.as_ref().filter(|layout| layout.bounds == bounds)
-            .cloned().unwrap_or_else(|| Rc::new(build_document_layout(
-                &self.document, &self.fonts, scale, px(0.), bounds, window,
-            )));
+        let layout = match self.cached_layout.as_ref() {
+            Some(cached) if cached.bounds == bounds => cached.clone(),
+            Some(cached) if cached.bounds.size == bounds.size => {
+                Rc::new(cached.translated(bounds.origin - cached.bounds.origin))
+            }
+            _ => Rc::new(build_document_layout(&self.document, &self.fonts, scale, px(0.), bounds, window)),
+        };
+        // Ask the canvas scroll view to reveal a moved caret, padded to stay clear of the floating
+        // toolbar above and the bottom bar below (the scroll applies from the next frame).
+        let reveal = self.shell.update(cx, |shell, _| {
+            let pending = shell.caret_reveal == CaretReveal::Pending;
+            shell.caret_reveal = CaretReveal::Idle;
+            // Header/footer cells are only edited after clicking them, so they are already visible.
+            (pending && shell.edit_target == EditTarget::Body).then(|| layout.caret_bounds(shell.sel_head))
+        });
+        if let Some(caret) = reveal {
+            let above = px(Grid::CHROME_MARGIN + Grid::BAR_HEIGHT + 16.);
+            let below = px(Grid::CHROME_MARGIN + 36. + 16.);
+            window.request_autoscroll(Bounds::from_corners(
+                point(caret.left(), caret.top() - above),
+                point(caret.right(), caret.bottom() + below),
+            ));
+        }
         let total_pages = layout.page_count();
         let band_lines = shape_all_band_lines(
             &self.document.header_footer,

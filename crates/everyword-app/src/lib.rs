@@ -2934,7 +2934,9 @@ impl Render for EditorShell {
         let paper_view = window.use_keyed_state("cached-document-paper", cx, |_, _| {
             editor::PaperView(paper_canvas.clone())
         });
-        let changed = !paper_view.read(cx).0.same_paint_inputs(&paper_canvas);
+        // A pending caret reveal needs a prepaint even when nothing visible changed.
+        let changed = !paper_view.read(cx).0.same_paint_inputs(&paper_canvas)
+            || self.caret_reveal == CaretReveal::Pending;
         paper_view.update(cx, |view, cx| {
             view.0 = paper_canvas;
             if changed {

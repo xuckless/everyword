@@ -303,3 +303,97 @@ fn file_commands_export_the_active_document_and_cancel_open(cx: &mut TestAppCont
     vcx.run_until_parked();
     vcx.update(|_, cx| assert_eq!(cx.windows().len(), 2));
 }
+
+fn long_document(paragraphs: usize) -> Document {
+    let mut doc = Document::new("long", "Long", StyleSet::default_presets());
+    for i in 0..paragraphs {
+        let _ = doc.push_paragraph(
+            "body",
+            format!("Paragraph {i}: enough words to fill a line or two of the page body while testing scrolling."),
+        );
+    }
+    doc
+}
+
+/// Keyboard navigation and typing keep the caret on screen (clear of the floating bars).
+#[parallax::gpui::test]
+fn caret_scrolls_into_view_after_navigation_and_typing(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup_editor(cx, long_document(120));
+    let caret_visible = |vcx: &mut VisualTestContext| {
+        // Two frames: the test window only draws on request, and a reveal settles in one frame.
+        for _ in 0..2 {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+        }
+        shell.read_with(vcx, |s, _| {
+            let caret = s.doc_layout().caret_bounds(s.caret());
+            caret.top() >= px(0.) && caret.bottom() <= px(900.)
+        })
+    };
+    let steps: [(&str, &str); 4] = [
+        ("document end", "ctrl-end"),
+        ("document start", "ctrl-home"),
+        ("many lines down", "down down down down down down down down down down down down down down down down down down down down down down down down down down down down down down down down down down down down down down down down"),
+        ("typing new paragraphs at the end", "ctrl-end enter enter enter enter enter enter enter enter"),
+    ];
+    for (name, keys) in steps {
+        vcx.simulate_keystrokes(keys);
+        assert!(caret_visible(vcx), "caret off screen after: {name}");
+    }
+}
+
+/// Undo granularity: a typing run is one step, no-op keys add none, and Undo/Redo round-trip.
+#[parallax::gpui::test]
+fn undo_steps_follow_typing_runs_and_skip_no_ops(cx: &mut TestAppContext) {
+    let mut doc = Document::new("u", "Undo", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "start");
+    let (shell, vcx) = setup_editor(cx, doc);
+    let text = |vcx: &mut VisualTestContext| shell.read_with(vcx, |s, _| s.document().blocks[0].plain_text());
+    vcx.update(|window, cx| shell.update(cx, |s, cx| s.set_caret_for_test(DocPos::at(0, 0), window, cx)));
+
+    // Backspace at the document start changes nothing, so it must not create an undo step.
+    vcx.simulate_keystrokes("backspace");
+    for ch in ["a", "b", "c"] {
+        vcx.simulate_input(ch);
+    }
+    assert_eq!(text(vcx), "abcstart");
+    vcx.simulate_keystrokes("end");
+    vcx.simulate_input("!");
+    vcx.dispatch_action(Undo);
+    assert_eq!(text(vcx), "abcstart", "caret move ended the first run");
+    vcx.dispatch_action(Undo);
+    assert_eq!(text(vcx), "start", "the whole typing run undoes at once");
+    vcx.dispatch_action(Undo);
+    assert_eq!(text(vcx), "start", "nothing left to undo");
+    vcx.dispatch_action(Redo);
+    vcx.dispatch_action(Redo);
+    assert_eq!(text(vcx), "abcstart!");
+}
+
+/// IME composition edits the focused table cell (not the block's flattened text) and is undoable.
+#[parallax::gpui::test]
+fn ime_composition_in_table_cell(cx: &mut TestAppContext) {
+    use parallax::gpui::EntityInputHandler as _;
+    let mut doc = Document::new("ime", "IME", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "before");
+    doc.insert_table_after(0, 2, 2, false);
+    let (shell, vcx) = setup_editor(cx, doc);
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.set_caret_for_test(DocPos::cell(1, 3, 0), window, cx);
+            s.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            assert_eq!(s.document().blocks[1].cell_text(3), "ni");
+            s.replace_text_in_range(None, "你", window, cx);
+        });
+    });
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.document().blocks[1].cell_text(3), "你", "composition replaced, not appended");
+        assert_eq!(s.caret(), DocPos::cell(1, 3, "你".len()));
+        assert!((0..3).all(|c| s.document().blocks[1].cell_text(c).is_empty()), "other cells untouched");
+    });
+    vcx.dispatch_action(Undo);
+    shell.read_with(vcx, |s, _| assert_eq!(s.document().blocks[1].cell_text(3), ""));
+}
