@@ -146,10 +146,12 @@ impl EditorShell {
             (Some(i), n) => format!("{} of {n}", i + 1),
             (None, n) => format!("{n} matches"),
         };
+        // Glyph buttons are square; worded buttons size to their label.
         let small_button = |id: &'static str, label: &'static str, a11y: &'static str| {
             Button::new(id)
                 .h(px(Grid::CONTROL_H))
-                .px(px(8.))
+                .when(label.chars().count() <= 2, |b| b.w(px(Grid::CONTROL_H)))
+                .px(px(6.))
                 .variant(ButtonVariant::Secondary)
                 .accessibility_label(a11y)
                 .child(div().text_size(px(12.)).text_color(fg).child(label))
@@ -167,11 +169,11 @@ impl EditorShell {
                     this.select_current_match(window, cx);
                 }))
         });
-        let field_row = |field: &Entity<TextField>| div().flex_1().min_w_0().child(field.clone());
+        let field_row = |field: &Entity<TextField>| div().flex_1().min_w(px(160.)).child(field.clone());
         Some(
             apply_frost_glass(continuous(div(), Grid::MENU_RADIUS), cx, 24.0, 0.35)
                 .id("find-bar")
-                .w(px(460.))
+                .w(px(480.))
                 .p(px(8.))
                 .flex()
                 .flex_col()
@@ -188,9 +190,9 @@ impl EditorShell {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(4.))
                         .child(field_row(&self.find_field))
-                        .child(div().min_w(px(64.)).text_size(px(12.)).text_color(muted).child(count))
+                        .child(div().flex_shrink_0().text_size(px(12.)).text_color(muted).child(count))
                         .child(small_button("find-prev", "‹", "Previous match").on_click(cx.listener(
                             |this, _: &ClickEvent, window, cx| this.step_find(false, window, cx),
                         )))

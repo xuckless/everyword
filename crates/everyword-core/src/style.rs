@@ -78,10 +78,10 @@ impl ListKind {
     pub const ALL: [(Self, &'static str); 6] = [
         (Self::None, "None"),
         (Self::Bullet, "Bullet"),
-        (Self::Dash, "Dashed"),
-        (Self::Decimal, "Numbered (1, 2, 3)"),
-        (Self::LowerAlpha, "Lettered (a, b, c)"),
-        (Self::CustomStyle, "Style Auto-Number"),
+        (Self::Dash, "Dash"),
+        (Self::Decimal, "1. 2. 3."),
+        (Self::LowerAlpha, "a. b. c."),
+        (Self::CustomStyle, "From style"),
     ];
 
     /// Whether this kind draws its own bullet or counter marker (as opposed to none or a style rule).

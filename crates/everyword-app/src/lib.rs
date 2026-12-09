@@ -3755,7 +3755,7 @@ pub fn open_window(cx: &mut App) {
     };
     let doc = document.unwrap_or_else(|| {
         let mut doc = match scene.as_str() {
-                "rich" | "staging" => showcase_document(),
+                "rich" | "staging" | "find" => showcase_document(),
                 "multipage" => {
                     let mut d = showcase_document();
                     for section in 2..=5 {
@@ -3813,6 +3813,11 @@ fn open_document_window(
             let mut s = EditorShell::with_vault(document, vault, window, cx);
             if scene == "staging" {
                 s.open_image_staging_for_test(ImageVisualKind::CircuitSchematic, window, cx);
+            }
+            if scene == "find" {
+                s.find_query = "the".to_owned();
+                s.find_field.update(cx, |f, cx| f.set_text("the", window, cx));
+                s.open_find(window, cx);
             }
             if scene == "multipage" {
                 s.zoom_percent = 75;

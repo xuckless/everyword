@@ -1113,18 +1113,23 @@ fn render_style_tab(
                         .children(HIGHLIGHT_SWATCHES.into_iter().enumerate().map(|(i, swatch)| {
                             let view = view.clone();
                             let on = active_fmt.highlight_rgb == swatch;
-                            Button::new(("highlight-swatch", i))
-                                .w(px(20.))
-                                .h(px(20.))
-                                .variant(if on { ButtonVariant::Primary } else { ButtonVariant::Secondary })
-                                .accessibility_label(match swatch {
+                            div()
+                                .id(("highlight-swatch", i))
+                                .role(parallax::gpui::accesskit::Role::Button)
+                                .aria_label(match swatch {
                                     None => "No highlight",
                                     Some(_) => "Highlight color",
                                 })
-                                .child(match swatch {
-                                    Some(hex) => div().size(px(12.)).rounded(px(3.)).bg(rgb(hex)),
-                                    None => div().text_size(px(11.)).text_color(fg).child("∅"),
-                                })
+                                .size(px(16.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(if on { rgb(ChromeColors::PURPLE) } else { rgb(ChromeColors::BORDER) })
+                                .bg(rgb(swatch.unwrap_or(ChromeColors::CONTROL_BG)))
+                                .when(swatch.is_none(), |d| d.text_size(px(10.)).text_color(fg).child("∅"))
                                 .on_click(move |_: &ClickEvent, window, cx| {
                                     view.update(cx, |s, cx| {
                                         s.apply_char_format(EditGroup::Discrete, window, cx, |f| {
