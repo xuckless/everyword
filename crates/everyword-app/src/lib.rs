@@ -3809,16 +3809,34 @@ pub fn open_window(cx: &mut App) {
         }
         doc
     });
-    open_document_window(doc, vault.ok(), &scene, error, cx);
+    // Capture scenes (scripts/visual_capture.sh) open the editor in a staged state.
+    let setup = move |s: &mut EditorShell, window: &mut Window, cx: &mut Context<EditorShell>| {
+        match scene.as_str() {
+            "staging" => s.open_image_staging_for_test(ImageVisualKind::CircuitSchematic, window, cx),
+            "find" => {
+                s.find_query = "the".to_owned();
+                s.find_field.update(cx, |f, cx| f.set_text("the", window, cx));
+                s.open_find(window, cx);
+            }
+            "multipage" => {
+                s.zoom_percent = 75;
+                s.zoom_select.update(cx, |zs, cx| zs.set_selected_index(Some(0), cx));
+            }
+            _ => {}
+        }
+    };
+    open_document_window(doc, vault.ok(), error, setup, cx);
 }
 
+/// Opens an editor window on `document`; `setup` runs on the new editor before its first frame.
+/// The window opens asynchronously: a failure is logged when it lands.
 fn open_document_window(
     document: Document,
     vault: Option<Vault>,
-    scene: &str,
     error: Option<String>,
+    setup: impl FnOnce(&mut EditorShell, &mut Window, &mut Context<EditorShell>) + 'static,
     cx: &mut App,
-) -> Option<Entity<EditorShell>> {
+) {
     let bounds = Bounds::centered(None, size(px(1280.), px(900.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -3832,26 +3850,12 @@ fn open_document_window(
         window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
-    let mut editor = None;
-    let opened = cx.open_window(options, |window, cx| {
+    cx.open_window(options, move |window, cx| {
         let shell = cx.new(|cx| {
             let mut s = EditorShell::with_vault(document, vault, window, cx);
-            if scene == "staging" {
-                s.open_image_staging_for_test(ImageVisualKind::CircuitSchematic, window, cx);
-            }
-            if scene == "find" {
-                s.find_query = "the".to_owned();
-                s.find_field.update(cx, |f, cx| f.set_text("the", window, cx));
-                s.open_find(window, cx);
-            }
-            if scene == "multipage" {
-                s.zoom_percent = 75;
-                s.zoom_select
-                    .update(cx, |zs, cx| zs.set_selected_index(Some(0), cx));
-            }
+            setup(&mut s, window, cx);
             s
         });
-        editor = Some(shell.clone());
         window.activate_window();
         let view = shell.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -3864,10 +3868,6 @@ fn open_document_window(
             });
         }
         cx.new(|cx| Root::new(shell, window, cx))
-    });
-    if let Err(error) = opened {
-        log::error!("cannot open everyword window: {error:#}");
-        return None;
-    }
-    editor
+    })
+    .detach_and_log_err(cx);
 }

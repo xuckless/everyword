@@ -89,9 +89,8 @@ fn document_filter() -> PathFilter {
 
 fn open_working_copy(mut document: Document, vault: Option<Vault>, cx: &mut App) {
     document.id = uuid::Uuid::new_v4().to_string();
-    if let Some(shell) = open_document_window(document, vault, "", None, cx) {
-        shell.update(cx, |editor, cx| editor.mark_dirty(cx));
-    }
+    // A working copy is new to the vault: save it as soon as it opens.
+    open_document_window(document, vault, None, |editor, _, cx| editor.mark_dirty(cx), cx);
 }
 
 pub(super) fn pick_document(vault: Option<Vault>, window: &mut Window, cx: &mut App) {
