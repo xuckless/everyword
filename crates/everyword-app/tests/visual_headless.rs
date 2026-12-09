@@ -352,3 +352,67 @@ fn pagination_keeps_headings_with_next_and_prevents_widows_and_orphans() {
     }
     assert!(checked_breaks >= 4, "the sweep must break inside the paragraphs ({checked_breaks})");
 }
+
+/// A long table cell wraps inside its column: its row grows to fit every line, the other cells
+/// of the row keep the same height, and the caret walks the cell's lines with Up/Down and
+/// Home/End before leaving the row.
+#[test]
+fn table_cells_wrap_and_the_caret_walks_their_lines() {
+    use everyword_app::editor::{FontCatalog, build_document_layout};
+    use everyword_core::{BlockKind, TableBlock};
+    use parallax::gpui::{Bounds, Empty};
+    let platform =
+        parallax::platform::current_platform(true).expect("headless platform available");
+    let mut hcx = HeadlessAppContext::new(platform.text_system());
+    let win = hcx
+        .open_window(size(px(1280.), px(900.)), |_, cx| cx.new(|_| Empty))
+        .expect("headless window opened");
+    let mut doc = Document::new("t", "Tables", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "Above the table.");
+    let mut table = TableBlock::new(3, 3, true);
+    let long = "This cell holds a sentence long enough to wrap onto several lines inside its column.";
+    table.cells[1][1] = long.to_owned();
+    table.cells[2][1] = "short".to_owned();
+    let style = doc.blocks[0].style.clone();
+    let _ = doc.insert_block_after(0, style, BlockKind::Table(table));
+    let (tb, long_cell, below_cell) = (1, 4, 7);
+
+    let _ = hcx.update_window(win.into(), |_, window, cx| {
+        let fonts = FontCatalog::resolve(cx);
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(900.)));
+        let layout = build_document_layout(&doc, &fonts, 1.0, px(0.), bounds, window);
+        let rows: Vec<_> = layout.rows.iter().filter(|r| r.block_idx == tb).collect();
+        assert_eq!(rows.len(), 3, "one visual row per table row");
+        let cols = match &rows[1].kind {
+            VisualRowKind::TableRow { cols, .. } => cols,
+            _ => unreachable!("table rows lay out as TableRow"),
+        };
+        let cell = &cols[1];
+        assert!(cell.lines.len() >= 3, "the long cell wraps ({} lines)", cell.lines.len());
+        assert!(rows[1].row_bounds.size.height > rows[2].row_bounds.size.height * 2.0, "the row grows with its tallest cell");
+        assert!(cols.iter().all(|c| c.cell_bounds.size.height == rows[1].row_bounds.size.height), "every cell in a row shares its height");
+        let text: String = cell.lines.iter().map(|l| l.shaped.text.to_string()).collect();
+        assert_eq!(text, long, "wrapped lines cover the cell text exactly once");
+        for pair in cell.lines.windows(2) {
+            assert!(pair[1].origin.y > pair[0].origin.y, "lines stack downward");
+        }
+
+        let start = DocPos::cell(tb, long_cell, 0);
+        let (down, _) = layout.move_vertical(start, 1, None);
+        assert_eq!((down.block_idx, down.cell_idx), (tb, long_cell), "Down stays in the wrapped cell");
+        assert_eq!(cell.line_of(down.offset), 1, "Down reaches the cell's second line");
+        let (line_start, line_end) = layout.visual_line_endpoints(down);
+        assert_eq!(line_start.offset, cell.lines[1].start, "Home goes to the start of the visual line");
+        assert!(line_end.offset < cell.lines[2].start, "End stays on the visual line");
+        assert_eq!(layout.locate_caret(line_end).1.y, cell.lines[1].origin.y, "the line end draws on that line");
+
+        let last = DocPos::cell(tb, long_cell, long.len());
+        let (out, _) = layout.move_vertical(last, 1, None);
+        assert_eq!(out.cell_idx, below_cell, "Down from the last line leaves for the next row");
+        let (back, _) = layout.move_vertical(DocPos::cell(tb, below_cell, 0), -1, None);
+        assert_eq!(back.cell_idx, long_cell, "Up enters the wrapped cell");
+        assert_eq!(cell.line_of(back.offset), cell.lines.len() - 1, "Up enters on the cell's last line");
+        let (up, _) = layout.move_vertical(start, -1, None);
+        assert_eq!(up.cell_idx, 1, "Up from the first line reaches the header row");
+    });
+}

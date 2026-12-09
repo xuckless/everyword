@@ -151,15 +151,66 @@ pub struct PageVisual {
     pub footer_cells: [Bounds<Pixels>; 3],
 }
 
-/// One cell inside a rendered table row.
+/// One wrapped line of a table cell: its byte start in the cell text and where it is drawn.
+#[derive(Clone)]
+pub struct CellLine {
+    pub start: usize,
+    pub origin: Point<Pixels>,
+    pub shaped: Arc<ShapedLine>,
+}
+
+/// One cell inside a rendered table row; its text wraps onto as many lines as it needs.
 #[derive(Clone)]
 pub struct TableCellVisual {
     pub cell_idx: usize,
     pub cell_bounds: Bounds<Pixels>,
-    pub text_origin: Point<Pixels>,
     pub text_len: usize,
     pub line_height: Pixels,
-    pub shaped: Arc<ShapedLine>,
+    /// Wrapped lines in reading order; always at least one (possibly empty).
+    pub lines: Vec<CellLine>,
+}
+
+impl TableCellVisual {
+    /// The line holding `offset`; a soft-wrap boundary belongs to the line it starts.
+    pub fn line_of(&self, offset: usize) -> usize {
+        self.lines.iter().rposition(|l| l.start <= offset).unwrap_or(0)
+    }
+
+    /// Byte range a caret may take on line `i` (a wrapped line's trailing space is excluded so
+    /// its end stays on that line).
+    pub fn line_span(&self, i: usize) -> Range<usize> {
+        let Some(line) = self.lines.get(i) else {
+            return 0..0;
+        };
+        let end = match self.lines.get(i + 1) {
+            Some(_) => line.start + line.shaped.text.trim_end().len(),
+            None => self.text_len,
+        };
+        line.start..end
+    }
+
+    pub fn caret_point(&self, offset: usize) -> Point<Pixels> {
+        let i = self.line_of(offset);
+        self.lines.get(i).map_or(self.cell_bounds.origin, |line| {
+            let local = offset.clamp(line.start, self.line_span(i).end) - line.start;
+            point(line.origin.x + line.shaped.x_for_index(local), line.origin.y)
+        })
+    }
+
+    /// The offset nearest `x` on line `i`.
+    pub fn offset_on_line(&self, i: usize, x: Pixels) -> usize {
+        let span = self.line_span(i);
+        self.lines.get(i).map_or(0, |line| {
+            let local = line.shaped.closest_index_for_x((x - line.origin.x).max(px(0.)));
+            (line.start + local).min(span.end)
+        })
+    }
+
+    /// The offset nearest `p`, on the line under it.
+    pub fn offset_at(&self, p: Point<Pixels>) -> usize {
+        let i = self.lines.iter().rposition(|l| l.origin.y <= p.y).unwrap_or(0);
+        self.offset_on_line(i, p.x)
+    }
 }
 
 /// One word + trailing space slice positioned for true inter-word justification.
@@ -295,7 +346,7 @@ impl DocumentLayout {
                 VisualRowKind::TableRow { cols, is_header } => VisualRowKind::TableRow {
                     cols: cols.iter().map(|c| TableCellVisual {
                         cell_bounds: rect(c.cell_bounds),
-                        text_origin: at(c.text_origin),
+                        lines: c.lines.iter().map(|l| CellLine { origin: at(l.origin), ..l.clone() }).collect(),
                         ..c.clone()
                     }).collect(),
                     is_header: *is_header,
@@ -424,10 +475,11 @@ impl DocumentLayout {
             }
         }
 
-        Self::pos_in_row_at_x(&self.rows[best_idx], pt.x)
+        Self::pos_in_row_at(&self.rows[best_idx], pt)
     }
 
-    fn pos_in_row_at_x(row: &VisualRow, x: Pixels) -> DocPos {
+    fn pos_in_row_at(row: &VisualRow, pt: Point<Pixels>) -> DocPos {
+        let x = pt.x;
         match &row.kind {
             VisualRowKind::Text {
                 text_origin,
@@ -463,9 +515,7 @@ impl DocumentLayout {
                     .iter()
                     .find(|c| x <= c.cell_bounds.origin.x + c.cell_bounds.size.width)
                     .unwrap_or_else(|| cols.last().unwrap_or(first));
-                let rel_x = (x - cell.text_origin.x).max(px(0.));
-                let off = cell.shaped.closest_index_for_x(rel_x).min(cell.text_len);
-                DocPos::cell(row.block_idx, cell.cell_idx, off)
+                DocPos::cell(row.block_idx, cell.cell_idx, cell.offset_at(pt))
             }
             VisualRowKind::Image { image_bounds, .. } => {
                 let mid = image_bounds.origin.x + image_bounds.size.width * 0.5;
@@ -543,12 +593,7 @@ impl DocumentLayout {
                     .find(|c| c.cell_idx == pos.cell_idx)
                     .or_else(|| cols.first())
                 {
-                    let dx = cell.shaped.x_for_index(pos.offset.min(cell.text_len));
-                    (
-                        chosen_idx,
-                        point(cell.text_origin.x + dx, cell.text_origin.y),
-                        cell.line_height,
-                    )
+                    (chosen_idx, cell.caret_point(pos.offset), cell.line_height)
                 } else {
                     (chosen_idx, row.row_bounds.origin, row.line_height)
                 }
@@ -592,6 +637,16 @@ impl DocumentLayout {
         let (row_idx, caret_pt, _) = self.locate_caret(current);
         let target_x = preferred_x.unwrap_or(caret_pt.x);
 
+        // Inside a wrapped table cell, Up/Down first move between the cell's own lines.
+        if let VisualRowKind::TableRow { cols, .. } = &self.rows[row_idx].kind
+            && let Some(cell) = cols.iter().find(|c| c.cell_idx == current.cell_idx)
+            && let Some(line) = cell.line_of(current.offset).checked_add_signed(dir as isize)
+            && line < cell.lines.len()
+        {
+            let offset = cell.offset_on_line(line, target_x);
+            return (DocPos::cell(current.block_idx, cell.cell_idx, offset), target_x);
+        }
+
         let next_idx = if dir < 0 {
             if row_idx == 0 {
                 return (self.rows[0].doc_start, target_x);
@@ -604,7 +659,10 @@ impl DocumentLayout {
             row_idx + 1
         };
 
-        let next_pos = Self::pos_in_row_at_x(&self.rows[next_idx], target_x);
+        // Enter the next row on its nearest line: its top going down, its bottom going up.
+        let bounds = self.rows[next_idx].row_bounds;
+        let y = if dir < 0 { bounds.bottom() - px(1.) } else { bounds.top() };
+        let next_pos = Self::pos_in_row_at(&self.rows[next_idx], point(target_x, y));
         (next_pos, target_x)
     }
 
@@ -634,9 +692,10 @@ impl DocumentLayout {
             }
             VisualRowKind::TableRow { cols, .. } => {
                 if let Some(cell) = cols.iter().find(|c| c.cell_idx == pos.cell_idx) {
+                    let span = cell.line_span(cell.line_of(pos.offset));
                     (
-                        DocPos::cell(row.block_idx, cell.cell_idx, 0),
-                        DocPos::cell(row.block_idx, cell.cell_idx, cell.text_len),
+                        DocPos::cell(row.block_idx, cell.cell_idx, span.start),
+                        DocPos::cell(row.block_idx, cell.cell_idx, span.end),
                     )
                 } else {
                     (row.doc_start, row.doc_end)
@@ -1076,22 +1135,16 @@ impl Element for DocumentCanvas {
                             },
                             BorderStyle::Solid,
                         ));
-                        let align = if *is_header {
-                            TextAlign::Center
-                        } else {
-                            TextAlign::Left
-                        };
-                        let align_w = (*is_header).then_some(
-                            (cell.cell_bounds.size.width - px(12. * scale)).max(px(10.)),
-                        );
-                        let _ = cell.shaped.paint(
-                            cell.text_origin,
-                            cell.line_height,
-                            align,
-                            align_w,
-                            window,
-                            cx,
-                        );
+                        for line in &cell.lines {
+                            let _ = line.shaped.paint(
+                                line.origin,
+                                cell.line_height,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
                     }
                 }
                 VisualRowKind::Image {
@@ -1297,6 +1350,54 @@ fn shape_all_band_lines(
     out
 }
 
+/// One visual line from [`shape_wrapped`]: its byte range in the text and its shaped slice.
+type WrappedLine = (Range<usize>, Arc<ShapedLine>);
+
+/// Shapes `text` once and splits it at GPUI's soft-wrap boundaries for `wrap_width`: each visual
+/// line's byte range and its shaped slice (one empty line for empty text).
+fn shape_wrapped(
+    text: &str,
+    font_size: Pixels,
+    runs: &[TextRun],
+    wrap_width: Pixels,
+    window: &mut Window,
+) -> Vec<WrappedLine> {
+    let shared = SharedString::from(text.to_string());
+    let mut ends: Vec<usize> = if text.is_empty() {
+        Vec::new()
+    } else {
+        window
+            .text_system()
+            .shape_text(shared.clone(), font_size, runs, Some(wrap_width), None)
+            .ok()
+            .and_then(|mut v| v.pop())
+            .map(|wl| {
+                wl.wrap_boundaries
+                    .iter()
+                    .filter_map(|wb| {
+                        wl.unwrapped_layout
+                            .runs
+                            .get(wb.run_ix)
+                            .and_then(|r| r.glyphs.get(wb.glyph_ix))
+                            .map(|g| g.index)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    ends.push(text.len());
+    let full = window.text_system().shape_line(shared, font_size, runs, None);
+    let mut cursor = full.cursor();
+    let mut start = 0;
+    ends.into_iter()
+        .map(|end| {
+            let line = (start..end, Arc::new(cursor.take_until(end)));
+            start = end;
+            line
+        })
+        .collect()
+}
+
 /// A point in the block flow to rewind to: emitted rows and decorations, page and write position.
 #[derive(Clone, Copy)]
 struct FlowMark {
@@ -1463,40 +1564,22 @@ pub fn build_document_layout(
             BlockKind::Table(table) => {
                 let font_size = px(11.0 * scale);
                 let cell_lh = px((17.0 * scale).max(14.0));
-                let row_h = cell_lh + px(8.0 * scale);
-                let table_x = pages[cur_page].body_bounds.origin.x;
+                let (pad_x, pad_y) = (px(6.0 * scale), px(4.0 * scale));
                 let table_w = pages[cur_page].body_bounds.size.width;
                 let col_w = table_w / (table.cols.max(1) as f32);
 
                 for r in 0..table.rows {
-                    let page_bot =
-                        pages[cur_page].body_bounds.origin.y + pages[cur_page].body_bounds.size.height;
-                    if cursor_y + row_h > page_bot && cursor_y > pages[cur_page].body_bounds.origin.y {
-                        advance_page(&mut pages, &mut cur_page, &mut cursor_y);
-                    }
-                    let tx = pages[cur_page].body_bounds.origin.x;
                     let is_header = r == 0 && table.header_row;
-                    let mut cols_vis = Vec::with_capacity(table.cols);
-
-                    for c in 0..table.cols {
-                        let cell_idx = r * table.cols + c;
-                        let cell_str = table.cell_text(cell_idx);
-                        let cell_bounds = Bounds::new(
-                            point(tx + col_w * (c as f32), cursor_y),
-                            size(col_w, row_h),
-                        );
-                        let runs = if cell_str.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![TextRun {
-                                len: cell_str.len(),
+                    // Shape every cell of the row first: the row is as tall as its tallest cell.
+                    let cells: Vec<(usize, Vec<WrappedLine>)> = (0..table.cols)
+                        .map(|c| {
+                            let cell_idx = r * table.cols + c;
+                            let text = table.cell_text(cell_idx);
+                            let runs = [TextRun {
+                                len: text.len(),
                                 font: Font {
                                     family: fonts.serif.clone(),
-                                    weight: if is_header {
-                                        GpuiFontWeight::BOLD
-                                    } else {
-                                        GpuiFontWeight::NORMAL
-                                    },
+                                    weight: if is_header { GpuiFontWeight::BOLD } else { GpuiFontWeight::NORMAL },
                                     style: FontStyle::Normal,
                                     ..Default::default()
                                 },
@@ -1504,26 +1587,48 @@ pub fn build_document_layout(
                                 background_color: None,
                                 underline: None,
                                 strikethrough: None,
-                            }]
-                        };
-                        let shaped = Arc::new(window.text_system().shape_line(
-                            SharedString::from(cell_str.to_string()),
-                            font_size,
-                            &runs,
-                            None,
-                        ));
-                        cols_vis.push(TableCellVisual {
-                            cell_idx,
-                            cell_bounds,
-                            text_origin: point(
-                                cell_bounds.origin.x + px(6.0 * scale),
-                                cell_bounds.origin.y + px(4.0 * scale),
-                            ),
-                            text_len: cell_str.len(),
-                            line_height: cell_lh,
-                            shaped,
-                        });
+                            }];
+                            let runs = if text.is_empty() { &runs[..0] } else { &runs[..] };
+                            (cell_idx, shape_wrapped(text, font_size, runs, col_w - pad_x * 2.0, window))
+                        })
+                        .collect();
+                    let lines = cells.iter().map(|(_, l)| l.len()).max().unwrap_or(1).max(1);
+                    let row_h = cell_lh * (lines as f32) + pad_y * 2.0;
+
+                    let page_bot =
+                        pages[cur_page].body_bounds.origin.y + pages[cur_page].body_bounds.size.height;
+                    if cursor_y + row_h > page_bot && cursor_y > pages[cur_page].body_bounds.origin.y {
+                        advance_page(&mut pages, &mut cur_page, &mut cursor_y);
                     }
+                    let table_x = pages[cur_page].body_bounds.origin.x;
+                    let cols_vis = cells
+                        .into_iter()
+                        .enumerate()
+                        .map(|(c, (cell_idx, wrapped))| {
+                            let cell_bounds = Bounds::new(
+                                point(table_x + col_w * (c as f32), cursor_y),
+                                size(col_w, row_h),
+                            );
+                            let lines = wrapped
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (span, shaped))| {
+                                    // Header cells are centred, body cells start at the padding.
+                                    let slack = (col_w - pad_x * 2.0 - shaped.width).max(px(0.));
+                                    let x = cell_bounds.origin.x + pad_x + if is_header { slack * 0.5 } else { px(0.) };
+                                    let y = cursor_y + pad_y + cell_lh * (i as f32);
+                                    CellLine { start: span.start, origin: point(x, y), shaped }
+                                })
+                                .collect();
+                            TableCellVisual {
+                                cell_idx,
+                                cell_bounds,
+                                text_len: table.cell_text(cell_idx).len(),
+                                line_height: cell_lh,
+                                lines,
+                            }
+                        })
+                        .collect();
 
                     let first_cell = r * table.cols;
                     let last_cell = r * table.cols + table.cols.saturating_sub(1);
@@ -1869,49 +1974,17 @@ fn layout_paragraph_or_code(
             }
         }
 
-        let shared_line = SharedString::from((*raw_line).to_string());
         let row_font_size = if raw_line_idx == 0 && style.drop_cap && line_len > 0 {
             base_font_size * 1.12
         } else {
             base_font_size
         };
 
-        // Compute word-wrap split points via GPUI's wrapper, then split a crisp `ShapedLine` into individual visual rows!
-        let wrap_splits: Vec<usize> = if line_len == 0 {
-            Vec::new()
-        } else {
-            window
-                .text_system()
-                .shape_text(shared_line.clone(), row_font_size, &runs, Some(wrap_w), None)
-                .ok()
-                .and_then(|mut v| v.pop())
-                .map(|wl| {
-                    wl.wrap_boundaries
-                        .iter()
-                        .filter_map(|wb| {
-                            wl.unwrapped_layout
-                                .runs
-                                .get(wb.run_ix)
-                                .and_then(|r| r.glyphs.get(wb.glyph_ix))
-                                .map(|g| g.index)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-
-        let full_shaped =
-            window
-                .text_system()
-                .shape_line(shared_line, row_font_size, &runs, None);
-        let mut cursor = full_shaped.cursor();
-        let mut boundaries = wrap_splits;
-        boundaries.push(line_len);
-
-        let mut prev_split = 0usize;
-        for (sub_idx, &split_end) in boundaries.iter().enumerate() {
-            let sub_shaped = Arc::new(cursor.take_until(split_end));
-            let is_soft_wrapped = sub_idx + 1 < boundaries.len();
+        let wrapped = shape_wrapped(raw_line, row_font_size, &runs, wrap_w, window);
+        let line_count = wrapped.len();
+        for (sub_idx, (span, sub_shaped)) in wrapped.into_iter().enumerate() {
+            let (prev_split, split_end) = (span.start, span.end);
+            let is_soft_wrapped = sub_idx + 1 < line_count;
             let sub_len = split_end - prev_split;
             let has_trailing_wrap_space = is_soft_wrapped
                 && raw_line
@@ -2026,7 +2099,6 @@ fn layout_paragraph_or_code(
 
             *cursor_y += line_height;
             slice_bot = *cursor_y;
-            prev_split = split_end;
         }
 
         text_cursor += line_len + 1;
@@ -2296,16 +2368,17 @@ fn paint_row_selection(
                 } else {
                     cell.text_len
                 };
-                if ls < le {
-                    let x1 = cell.text_origin.x + cell.shaped.x_for_index(ls);
-                    let x2 = cell.text_origin.x + cell.shaped.x_for_index(le);
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(x1, cell.text_origin.y),
-                            size((x2 - x1).max(px(4.)), cell.line_height),
-                        ),
-                        color,
-                    ));
+                for (i, line) in cell.lines.iter().enumerate() {
+                    let span = cell.line_span(i);
+                    let (a, b) = (ls.max(span.start), le.min(span.end));
+                    if a < b {
+                        let x1 = line.origin.x + line.shaped.x_for_index(a - line.start);
+                        let x2 = line.origin.x + line.shaped.x_for_index(b - line.start);
+                        window.paint_quad(fill(
+                            Bounds::new(point(x1, line.origin.y), size((x2 - x1).max(px(4.)), cell.line_height)),
+                            color,
+                        ));
+                    }
                 }
             }
         }

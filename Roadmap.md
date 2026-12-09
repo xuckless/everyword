@@ -24,7 +24,7 @@ A strictly-typed, local-first document editor built with Rust and `xuckless/para
 - [x] Typing-run undo coalescing (one undo step per typed or deleted run; no-op edits add none).
 - [x] Find & Replace (`Ctrl/Cmd+F`): match case, whole words, highlighted matches, Replace / Replace All.
 - [x] Header/footer fields `{page}`, `{total}`, `{title}`.
-- [ ] Table cells that wrap text onto several lines (cells are single-line today).
+- [x] Table cells that wrap text onto several lines (rows grow to their tallest cell; Up/Down walk a cell's lines).
 - [ ] Light appearance (the chrome theme is dark-only today).
 
 ## Phase 2 — Custom Style Studio & Templates
