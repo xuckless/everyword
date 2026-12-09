@@ -281,3 +281,26 @@ fn custom_wgsl_frost_and_stage_shaders_compile_and_floating_stage_clears_islands
         assert!(saw_justified_wrap);
     });
 }
+
+/// Bold must look bold: every catalog family resolves Bold to a different face than Regular.
+/// (Variable fonts such as Noto Sans resolve both to one face on Linux, so the catalog avoids them.)
+#[test]
+fn catalog_families_render_bold_with_a_bold_face() {
+    use everyword_app::editor::FontCatalog;
+    use parallax::gpui::{Font, FontWeight};
+    let platform =
+        parallax::platform::current_platform(true).expect("headless platform available");
+    let mut hcx = HeadlessAppContext::new(platform.text_system());
+    hcx.update(|cx| {
+        let fonts = FontCatalog::resolve(cx);
+        for (role, family) in [("serif", &fonts.serif), ("sans", &fonts.sans), ("mono", &fonts.mono)] {
+            let regular = Font { family: family.clone(), ..Default::default() };
+            let bold = Font { weight: FontWeight::BOLD, ..regular.clone() };
+            assert_ne!(
+                cx.text_system().resolve_font(&regular),
+                cx.text_system().resolve_font(&bold),
+                "{role} family {family} has no distinct bold face"
+            );
+        }
+    });
+}
