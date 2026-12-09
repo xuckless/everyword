@@ -282,25 +282,38 @@ fn custom_wgsl_frost_and_stage_shaders_compile_and_floating_stage_clears_islands
     });
 }
 
-/// Bold must look bold: every catalog family resolves Bold to a different face than Regular.
-/// (Variable fonts such as Noto Sans resolve both to one face on Linux, so the catalog avoids them.)
+/// Bold must look bold: in every catalog family, and in the variable fonts (one file for every
+/// weight, such as Noto Sans and Adwaita Sans) that Linux desktops ship, bold text shapes wider
+/// than regular text. Families not installed on this machine are skipped.
 #[test]
-fn catalog_families_render_bold_with_a_bold_face() {
+fn bold_text_renders_bold_in_catalog_and_variable_fonts() {
     use everyword_app::editor::FontCatalog;
-    use parallax::gpui::{Font, FontWeight};
+    use parallax::gpui::{Empty, Font, FontWeight, SharedString, TextRun};
     let platform =
         parallax::platform::current_platform(true).expect("headless platform available");
     let mut hcx = HeadlessAppContext::new(platform.text_system());
-    hcx.update(|cx| {
+    let win = hcx
+        .open_window(size(px(800.), px(600.)), |_, cx| cx.new(|_| Empty))
+        .expect("headless window opened");
+    let _ = hcx.update_window(win.into(), |_, window, cx| {
         let fonts = FontCatalog::resolve(cx);
-        for (role, family) in [("serif", &fonts.serif), ("sans", &fonts.sans), ("mono", &fonts.mono)] {
-            let regular = Font { family: family.clone(), ..Default::default() };
-            let bold = Font { weight: FontWeight::BOLD, ..regular.clone() };
-            assert_ne!(
-                cx.text_system().resolve_font(&regular),
-                cx.text_system().resolve_font(&bold),
-                "{role} family {family} has no distinct bold face"
-            );
+        let installed = cx.text_system().all_font_names();
+        let variable = ["Noto Sans", "Noto Serif", "Adwaita Sans"]
+            .into_iter()
+            .filter(|name| installed.iter().any(|f| f == name))
+            .map(SharedString::from);
+        let text = "Heavy weights widen every glyph";
+        let width = |family: &SharedString, weight: FontWeight| {
+            let font = Font { family: family.clone(), weight, ..Default::default() };
+            let run = TextRun { len: text.len(), font, color: Default::default(), background_color: None, underline: None, strikethrough: None };
+            window.text_system().shape_line(text.into(), px(16.), &[run], None).width
+        };
+        for family in [fonts.serif.clone(), fonts.sans.clone(), fonts.mono.clone()].into_iter().chain(variable) {
+            let (regular, bold) = (width(&family, FontWeight::NORMAL), width(&family, FontWeight::BOLD));
+            // Monospace bold keeps the advance; it must still be a distinct face.
+            let distinct = cx.text_system().resolve_font(&Font { family: family.clone(), ..Default::default() })
+                != cx.text_system().resolve_font(&Font { family: family.clone(), weight: FontWeight::BOLD, ..Default::default() });
+            assert!(bold > regular || (family == fonts.mono && distinct), "{family}: bold ({bold:?}) is no wider than regular ({regular:?})");
         }
     });
 }

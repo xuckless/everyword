@@ -65,9 +65,9 @@ impl FontCatalog {
 
         let installed = cx.text_system().all_font_names();
         let text_system = cx.text_system();
-        // A family only qualifies when its Bold resolves to a different face than its Regular.
-        // Variable fonts (e.g. `NotoSans[wght].ttf`) fail this on Linux today: the text system
-        // loads them at their default instance, so bold text would silently render Regular.
+        // Prefer a family whose Bold resolves to a different face than its Regular, so bold text
+        // never silently renders Regular. A static Regular-only family fails this; a variable
+        // font passes (Parallax 0.7 gives each `wght` instance its own face).
         let has_real_bold = |name: &str| {
             let regular = Font {
                 family: SharedString::from(name.to_string()),

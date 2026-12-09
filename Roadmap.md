@@ -12,7 +12,7 @@ A strictly-typed, local-first document editor built with Rust and `xuckless/para
   - Auto-numbering & prefixes (e.g., `Q1.`, `Q2.`).
   - Block decorations (borders, callout backgrounds, left accent bars).
 - [x] Explicit image-fit validation (`check_image_fit`) that refuses silent layout explosions.
-- [x] Local-first vault foundation (`SaveState` machine + JSON persistence) and runnable Parallax 0.6 desktop shell showing the Apple Pages-inspired 3-column header/footer page canvas and style inspector.
+- [x] Local-first vault foundation (`SaveState` machine + JSON persistence) and runnable Parallax desktop shell showing the Apple Pages-inspired 3-column header/footer page canvas and style inspector.
 
 ## Phase 1 — Core Editing & Typography
 - [x] Interactive wrapped multi-line block editing (caret, selection, copy/paste, IME, Enter split/flow, Shift+Enter soft break, Backspace merge at column 0, Up/Down cross-block navigation, Undo/Redo).

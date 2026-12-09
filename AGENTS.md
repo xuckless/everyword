@@ -41,8 +41,8 @@ Follow `.agents/skills/caveman-code/SKILL.md` on every change:
 4. **Pure core, thin shell.** Document edits (including keyboard edits in `editing.rs`), style resolution, auto-numbering, search/replace, export rendering, and image-fit math live in `everyword-core` as pure functions with zero UI or filesystem I/O.
 5. **One mutation path in the app.** Every document change goes through `EditorShell::edit(group, cx, |doc| ..)`, which records undo only when the document changed (coalescing `EditGroup::Typing`/`Deleting`/`Adjusting` runs), refreshes find matches, and schedules autosave. Never write `self.document` directly or call `history.record` by hand.
 
-### Parallax 0.6 Rules & Design Strategy
-- **Read the local Parallax docs first:** Full Parallax 0.6 guide lives in `docs/parallax/` (start at `docs/parallax/README.md`, `docs/parallax/glass.md`, `docs/parallax/widgets-hackable.md`, and `.agents/skills/parallax/SKILL.md`).
+### Parallax 0.7 Rules & Design Strategy
+- **Read the local Parallax docs first:** The Parallax 0.7 guide lives in `docs/parallax/` (start at `.agents/skills/parallax/SKILL.md`, `docs/parallax/README.md`, `docs/parallax/glass.md`). Reference pages this app relies on (generic widgets, fluid sizing, layout stacks, icons, the 0.7 migration) are vendored in `docs/parallax/reference/`. The skill's `../../docs/*.md` links point into the Parallax repo: read them at `https://github.com/xuckless/parallax/tree/v0.7.0/docs`.
 - **One unified look across all platforms:** `everyword` has one consistent brand look everywhere — do **not** adopt OS-specific looks (`Doors11`, `Donux`, `LaptopLiquid27`). The only exception is calling OS-native dialogs/pickers/functions (file open/save, image pickers, alerts, share) via `parallax-native-ui`.
 - **Generic widgets transformed by data:** Build from Parallax's generic widget library (`Theme::neutral` customized via data in `theme.parts`, `.metrics(..)`, `.tuning(..)`, migrating to `Elastic*` widgets as published Parallax releases ship them) rather than hand-rolled `div()` chrome or OS-look forks.
 - **Frosted glass everywhere:** Every floating chrome container (toolbar, inspector drawer, bottom bar, find bar, staging panel) uses `theme::apply_frost_glass` (Parallax frosted backdrop with a solid `ChromeColors` fallback). The window uses client-side decorations and a `Transparent` background; the app paints its own stage backdrop (`apply_stage_backdrop`) behind the floating chrome.
@@ -50,11 +50,11 @@ Follow `.agents/skills/caveman-code/SKILL.md` on every change:
 - **Startup:** Call `parallax::widgets::init(cx)` once, then install `everyword_theme(&behaviour).set(cx)`. The chrome theme is dark-only today; a light appearance synced via `Theme::sync_system_appearance` is a Roadmap item. Never hard-code raw UI chrome colors outside `ChromeColors` tokens. (Document content colors come from `StyleDef` data.)
 - **Overlays:** Wrap the root window view in `Root` when using popovers, menus, dialogs, or sheets.
 - **Accessibility:** Give interactive controls `.accessibility_label(..)` and custom elements an id + `.role(..)`.
-- **Run with the CLI:** `cargo run -p everyword-app` (or `(cd crates/everyword-app && cargo parallax run)` with `cargo-parallax ^0.6`; config lives in `crates/everyword-app/parallax.toml`).
+- **Run with the CLI:** `cargo run -p everyword-app` (or `(cd crates/everyword-app && cargo parallax run)` with `cargo-parallax ^0.7`; config lives in `crates/everyword-app/parallax.toml`).
 - **Platform focus:** Desktop is primary; keep `everyword-core` platform-agnostic so Web remains viable via Parallax without extra complexity.
-- **Known Parallax 0.6 pitfalls (Linux text system and scrolling):**
-  - Variable fonts (e.g. `NotoSans[wght].ttf`, Adwaita Sans) render Bold as Regular: the cosmic-text system loads each face at its default instance. `FontCatalog::resolve` therefore prefers families whose Bold resolves to a different face; keep that check when adding font candidates.
-  - `ScrollHandle::set_offset` called during a child's prepaint is overwritten by the scroll container (it writes back the offset it read before prepainting children). To scroll something into view from prepaint, call `window.request_autoscroll(bounds)` instead.
+- **Windows open asynchronously (0.7):** `cx.open_window(..)` returns a task; detach it with `.detach_and_log_err(cx)` and configure the new editor inside the open closure (see `open_document_window`'s `setup`). Tests that open windows through app code run `run_until_parked()` before reading them.
+- **Layout inspector (debug builds):** Ctrl+Shift+I (Cmd+Shift+I on macOS) opens Parallax's layout inspector over any window wrapped in `Root`: padding, gaps, baselines, overflow, small tap targets and low contrast. Use it before guessing at a layout bug; keep the shortcut free.
+- **Caret and scroll reveal:** to scroll something into view from prepaint, call `window.request_autoscroll(bounds)`; the canvas uses it for the caret.
 
 ### Rust & Error Handling
 - Edition 2024, Cargo resolver 3.
@@ -77,13 +77,13 @@ everyword/
 └── crates/
     ├── everyword-core/         # Pure domain model: Document, 3-col HeaderFooter, Styles, Flow, keyboard edits, undo history, search, export, Image fit
     ├── everyword-store/        # Local-first vault: auto-save state machine, atomic writes, global style library, JSON/file I/O
-    └── everyword-app/          # Parallax 0.6 UI shell (toolbar, paginated canvas, inspector, find bar, image staging)
+    └── everyword-app/          # Parallax 0.7 UI shell (toolbar, paginated canvas, inspector, find bar, image staging)
 ```
 
 ### Dependency Direction
 ```text
 everyword-app ──▶ everyword-store ──▶ everyword-core
-              └──▶ parallax (0.6)
+              └──▶ parallax (0.7)
 ```
 `everyword-core` must **never** depend on `parallax` or perform filesystem I/O.
 
@@ -100,7 +100,7 @@ cargo clippy --workspace --all-targets
 
 # Run the desktop app (from workspace root, or via Parallax CLI inside crates/everyword-app)
 cargo run -p everyword-app
-# or (requires cargo-parallax ^0.6):
+# or (requires cargo-parallax ^0.7):
 (cd crates/everyword-app && cargo parallax run)
 
 # Render real GPU screenshots of the app scenes (default, rich, multipage, staging, find) in an

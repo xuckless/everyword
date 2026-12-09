@@ -446,3 +446,23 @@ fn find_and_replace_workflow(cx: &mut TestAppContext) {
     vcx.simulate_input("!");
     assert_eq!(texts(vcx)[1], "dog nap!", "after Escape typing goes to the page");
 }
+
+/// Debug builds open Parallax's layout inspector with Ctrl+Shift+I (Cmd+Shift+I on macOS) even
+/// while the editor canvas has focus: the keystroke reaches the inspector, not the document.
+#[cfg(debug_assertions)]
+#[parallax::gpui::test]
+fn layout_inspector_toggles_over_the_focused_editor(cx: &mut TestAppContext) {
+    let mut doc = Document::new("i", "Inspector", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "Focused text");
+    let (shell, vcx) = setup_editor(cx, doc);
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.set_caret_for_test(DocPos::at(0, 12), window, cx));
+    });
+    let toggle = if cfg!(target_os = "macos") { "cmd-shift-i" } else { "ctrl-shift-i" };
+    for open in [true, false] {
+        vcx.simulate_keystrokes(toggle);
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|window, cx| window.is_inspector_picking(cx)), open, "toggle -> open {open}");
+    }
+    shell.read_with(vcx, |s, _| assert_eq!(s.document().blocks[0].plain_text(), "Focused text"));
+}
