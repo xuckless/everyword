@@ -9,7 +9,7 @@
 
 
 use everyword_core::{
-    AutoNumbering, BlockKind, FitOutcome, ImageStagingEvent, ImageStagingState, ImageVisualKind,
+    AutoNumbering, BlockKind, EditGroup, FitOutcome, ImageStagingEvent, ImageStagingState, ImageVisualKind,
     NumberingFormat, PageSetup, StyleDef, StyleId, TemplateKind, TextAlign, check_image_fit,
 };
 use parallax::gpui::{
@@ -498,7 +498,7 @@ fn render_format_inspector(
                 everyword_core::StyleSet::default_presets()
                     .get(&StyleId::new("body"))
                     .cloned()
-                    .unwrap_or_else(|| shell.fallback_body_style())
+                    .unwrap_or_else(StyleDef::body)
             });
         let preview_family = shell.fonts.family_for(&active_style.font_family);
         let all_styles: Vec<StyleDef> = shell
@@ -727,7 +727,7 @@ fn render_format_inspector(
                             .styles
                             .get(&s.selected_style)
                             .cloned()
-                            .unwrap_or_else(|| s.fallback_body_style())
+                            .unwrap_or_else(StyleDef::body)
                     };
                     match tab {
                         FormatTab::Style => render_style_tab(
@@ -1759,11 +1759,11 @@ fn render_document_inspector(
             is_letter,
             window,
             cx,
-            move |_, _, cx| {
+            move |_, window, cx| {
                 vp1.update(cx, |s, cx| {
-                    s.history.record(s.document.clone());
-                    s.document.page_setup = PageSetup::US_LETTER;
-                    s.mark_dirty(cx);
+                    s.edit(EditGroup::Discrete, cx, |d| d.page_setup = PageSetup::US_LETTER);
+                    // The new paper carries its own margins; keep the margin fields in step.
+                    s.sync_inspector_widgets(window, cx);
                 });
             },
         ))
@@ -1774,11 +1774,11 @@ fn render_document_inspector(
             !is_letter,
             window,
             cx,
-            move |_, _, cx| {
+            move |_, window, cx| {
                 vp2.update(cx, |s, cx| {
-                    s.history.record(s.document.clone());
-                    s.document.page_setup = PageSetup::A4;
-                    s.mark_dirty(cx);
+                    s.edit(EditGroup::Discrete, cx, |d| d.page_setup = PageSetup::A4);
+                    // The new paper carries its own margins; keep the margin fields in step.
+                    s.sync_inspector_widgets(window, cx);
                 });
             },
         ));

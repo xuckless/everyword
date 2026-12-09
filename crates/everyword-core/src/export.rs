@@ -1,0 +1,382 @@
+//! Pure, portable exports of a [`Document`]: plain text, Markdown, and standalone HTML.
+//!
+//! Each format is a row of declarative syntax tables read by one small walker, so adding a
+//! format means adding rows, not another document traversal.
+
+use crate::FormatFlag;
+use crate::document::{BlockKind, Document, InlineRun};
+use crate::style::ListKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    PlainText,
+    Markdown,
+    Html,
+}
+
+impl ExportFormat {
+    pub const ALL: [Self; 3] = [Self::PlainText, Self::Markdown, Self::Html];
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::PlainText => "txt",
+            Self::Markdown => "md",
+            Self::Html => "html",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PlainText => "Plain text",
+            Self::Markdown => "Markdown",
+            Self::Html => "Web page (HTML)",
+        }
+    }
+
+    pub fn render(self, doc: &Document) -> String {
+        match self {
+            Self::PlainText => plain_text(doc),
+            Self::Markdown => markdown(doc),
+            Self::Html => html(doc),
+        }
+    }
+}
+
+/// Built-in paragraph styles with a semantic heading level; every other style is a paragraph.
+const HEADING_LEVELS: [(&str, usize); 4] =
+    [("title", 1), ("heading-1", 2), ("heading-2", 3), ("heading-3", 4)];
+
+fn heading_level(style: &str) -> Option<usize> {
+    HEADING_LEVELS
+        .iter()
+        .find(|(id, _)| *id == style)
+        .map(|(_, level)| *level)
+}
+
+fn plain_text(doc: &Document) -> String {
+    let prefixes = doc.resolved_prefixes();
+    doc.blocks
+        .iter()
+        .zip(prefixes)
+        .map(|(block, prefix)| format!("{}{}", prefix.unwrap_or_default(), block.plain_text()))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Inline Markdown delimiters per flag, outermost first.
+const MD_MARKS: [(FormatFlag, &str); 3] = [
+    (FormatFlag::Bold, "**"),
+    (FormatFlag::Italic, "*"),
+    (FormatFlag::Strikethrough, "~~"),
+];
+
+fn md_escape(text: &str) -> String {
+    text.chars().fold(String::with_capacity(text.len()), |mut out, c| {
+        if "\\`*_[]<>#|~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+        out
+    })
+}
+
+fn md_runs(runs: &[InlineRun]) -> String {
+    runs.iter()
+        .filter(|r| !r.text.is_empty())
+        .map(|r| {
+            if r.format.has(FormatFlag::InlineCode) {
+                return format!("`{}`", r.text.replace('`', "'"));
+            }
+            // Delimiters must hug the text, so surrounding whitespace stays outside them.
+            let body = r.text.trim();
+            if body.is_empty() {
+                return r.text.clone();
+            }
+            let lead = &r.text[..r.text.len() - r.text.trim_start().len()];
+            let trail = &r.text[r.text.trim_end().len()..];
+            let marks: String = MD_MARKS
+                .iter()
+                .filter(|(flag, _)| r.format.has(*flag))
+                .map(|(_, m)| *m)
+                .collect();
+            let closing: String = marks.chars().rev().collect();
+            format!("{lead}{marks}{}{closing}{trail}", md_escape(body).replace('\n', "  \n"))
+        })
+        .collect()
+}
+
+fn markdown(doc: &Document) -> String {
+    let prefixes = doc.resolved_prefixes();
+    let mut out: Vec<String> = Vec::new();
+    for (idx, (block, prefix)) in doc.blocks.iter().zip(prefixes).enumerate() {
+        let text = match &block.kind {
+            BlockKind::Paragraph {
+                runs, indent_level, ..
+            } => {
+                let body = md_runs(runs);
+                let list = doc.effective_list_kind(idx);
+                let pad = "  ".repeat(usize::from(*indent_level));
+                if let Some(level) = heading_level(block.style.as_str()) {
+                    format!("{} {}{body}", "#".repeat(level), prefix.unwrap_or_default())
+                } else if block.style.as_str() == "quote" {
+                    format!("> {body}")
+                } else if list.has_marker() {
+                    let marker = match list {
+                        ListKind::Bullet | ListKind::Dash => "-".to_string(),
+                        _ => prefix.unwrap_or_default().trim().replace(')', "."),
+                    };
+                    format!("{pad}{marker} {body}")
+                } else {
+                    format!("{}{body}", prefix.map(|p| md_escape(&p)).unwrap_or_default())
+                }
+            }
+            BlockKind::Code(code) => format!("```{}\n{}\n```", code.language, code.source),
+            BlockKind::Table(table) => {
+                let row = |cells: &[String]| {
+                    format!(
+                        "| {} |",
+                        cells
+                            .iter()
+                            .map(|c| md_escape(c))
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    )
+                };
+                let empty = vec![String::new(); table.cols];
+                let (head, body) = if table.header_row {
+                    (&table.cells[0], &table.cells[1..])
+                } else {
+                    (&empty, &table.cells[..])
+                };
+                let rule = format!("|{}", " --- |".repeat(table.cols));
+                std::iter::once(row(head))
+                    .chain(std::iter::once(rule))
+                    .chain(body.iter().map(|r| row(r)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            BlockKind::Image(img) => format!("![{}]({})", md_escape(&img.alt_text), img.asset_id),
+            BlockKind::Divider => "---".to_string(),
+        };
+        out.push(text);
+    }
+    let mut md = format!("<!-- {} -->\n\n", doc.title.replace("--", "—"));
+    md.push_str(&out.join("\n\n"));
+    md.push('\n');
+    md
+}
+
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Inline HTML wrappers per flag, outermost first.
+const HTML_TAGS: [(FormatFlag, &str); 5] = [
+    (FormatFlag::Bold, "strong"),
+    (FormatFlag::Italic, "em"),
+    (FormatFlag::Underline, "u"),
+    (FormatFlag::Strikethrough, "s"),
+    (FormatFlag::InlineCode, "code"),
+];
+
+fn html_runs(runs: &[InlineRun]) -> String {
+    runs.iter()
+        .filter(|r| !r.text.is_empty())
+        .map(|r| {
+            let mut inner = html_escape(&r.text).replace('\n', "<br>");
+            for (flag, tag) in HTML_TAGS.iter().rev() {
+                if r.format.has(*flag) {
+                    inner = format!("<{tag}>{inner}</{tag}>");
+                }
+            }
+            let css: Vec<String> = [
+                r.format.text_rgb.map(|c| format!("color:#{c:06x}")),
+                r.format.highlight_rgb.map(|c| format!("background:#{c:06x}")),
+                r.format
+                    .font_family
+                    .as_ref()
+                    .map(|f| format!("font-family:'{}'", html_escape(f))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if css.is_empty() {
+                inner
+            } else {
+                format!("<span style=\"{}\">{inner}</span>", css.join(";"))
+            }
+        })
+        .collect()
+}
+
+fn html(doc: &Document) -> String {
+    let prefixes = doc.resolved_prefixes();
+    let mut body = String::new();
+    for (idx, (block, prefix)) in doc.blocks.iter().zip(prefixes).enumerate() {
+        let style = doc.styles.get(&block.style);
+        let page_break = matches!(
+            block.kind,
+            BlockKind::Paragraph {
+                page_break_before: true,
+                ..
+            }
+        );
+        if page_break {
+            body.push_str("<div style=\"break-before:page\"></div>\n");
+        }
+        let html_block = match &block.kind {
+            BlockKind::Paragraph { runs, .. } => {
+                let tag = heading_level(block.style.as_str())
+                    .map(|l| format!("h{l}"))
+                    .unwrap_or_else(|| {
+                        if block.style.as_str() == "quote" { "blockquote" } else { "p" }.into()
+                    });
+                let mut css = vec![format!("text-align:{}", doc.effective_align(idx).css())];
+                let indent = doc.effective_indent_pt(idx);
+                if indent > 0.0 {
+                    css.push(format!("margin-left:{indent}pt"));
+                }
+                if let Some(s) = style {
+                    css.push(format!(
+                        "font-size:{}pt;line-height:{};color:#{:06x}",
+                        s.font_size_pt, s.line_height, s.text_rgb
+                    ));
+                    if let Some(bg) = s.decoration.background_rgb {
+                        css.push(format!("background:#{bg:06x};padding:{}pt", s.decoration.padding_pt));
+                    }
+                    if let Some(accent) = s.decoration.left_accent_rgb {
+                        css.push(format!("border-left:{}pt solid #{accent:06x}", s.decoration.left_accent_pt));
+                    }
+                }
+                let marker = prefix
+                    .map(|p| format!("<span class=\"ew-marker\">{}</span>", html_escape(&p)))
+                    .unwrap_or_default();
+                format!(
+                    "<{tag} class=\"ew-{}\" style=\"{}\">{marker}{}</{tag}>",
+                    html_escape(block.style.as_str()),
+                    css.join(";"),
+                    html_runs(runs)
+                )
+            }
+            BlockKind::Code(code) => format!(
+                "<pre><code class=\"language-{}\">{}</code></pre>",
+                html_escape(&code.language),
+                html_escape(&code.source)
+            ),
+            BlockKind::Table(table) => {
+                let rows: String = table
+                    .cells
+                    .iter()
+                    .enumerate()
+                    .map(|(r, cells)| {
+                        let tag = if r == 0 && table.header_row { "th" } else { "td" };
+                        let cells: String = cells
+                            .iter()
+                            .map(|c| format!("<{tag}>{}</{tag}>", html_escape(c)))
+                            .collect();
+                        format!("<tr>{cells}</tr>")
+                    })
+                    .collect();
+                format!("<table>{rows}</table>")
+            }
+            BlockKind::Image(img) => format!(
+                "<figure style=\"width:{}pt\"><div class=\"ew-figure\" style=\"height:{}pt\"></div><figcaption>{}</figcaption></figure>",
+                img.display_width_pt,
+                img.display_height_pt,
+                html_escape(&img.alt_text)
+            ),
+            BlockKind::Divider => "<hr>".to_string(),
+        };
+        body.push_str(&html_block);
+        body.push('\n');
+    }
+    let page = &doc.page_setup;
+    format!(
+        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{}</title>\n<style>\n\
+         @page {{ size: {}pt {}pt; margin: {}pt {}pt {}pt {}pt; }}\n\
+         body {{ font-family: Georgia, 'Times New Roman', serif; max-width: {}pt; margin: 2em auto; }}\n\
+         table {{ border-collapse: collapse; width: 100%; }} th, td {{ border: 1px solid #ccc; padding: 4pt 6pt; }}\n\
+         pre {{ background: #f3f3ef; padding: 8pt; }} .ew-figure {{ background: #141619; border-radius: 4pt; }}\n\
+         </style>\n</head>\n<body>\n{body}</body>\n</html>\n",
+        html_escape(&doc.title),
+        page.width_pt,
+        page.height_pt,
+        page.margins.top_pt,
+        page.margins.right_pt,
+        page.margins.bottom_pt,
+        page.margins.left_pt,
+        page.content_width_pt(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FormatFlag, StyleSet};
+
+    fn doc() -> Result<Document, crate::CoreError> {
+        let mut d = Document::new("x", "Spec <1>", StyleSet::assignment_qa_preset());
+        d.push_paragraph("title", "Report")?;
+        let p = d.push_paragraph("body", "plain bold *star*")?;
+        d.toggle_inline_format(p, 6..10, FormatFlag::Bold)?;
+        let _ = d.push_paragraph("question", "Why?");
+        let _ = d.push_paragraph("body", "first");
+        let _ = d.push_paragraph("body", "second");
+        for idx in [3, 4] {
+            if let BlockKind::Paragraph { list_override, .. } = &mut d.blocks[idx].kind {
+                *list_override = Some(ListKind::Decimal);
+            }
+        }
+        let _ = d.push_code_block("rust", "fn a() {}", false);
+        let t = d.insert_table_after(5, 2, 2, true);
+        let _ = d.replace_table_cell_range(t, 2, 0..0, "a|b");
+        d.insert_divider_after(6);
+        Ok(d)
+    }
+
+    #[test]
+    fn exports_render_each_block_kind() -> Result<(), crate::CoreError> {
+        let d = doc()?;
+        let cases: [(ExportFormat, &[&str]); 3] = [
+            (
+                ExportFormat::PlainText,
+                &["Report", "plain bold *star*", "Q1. Why?", "1.  first", "2.  second", "fn a() {}"],
+            ),
+            (
+                ExportFormat::Markdown,
+                &[
+                    "# Report",
+                    "plain **bold** \\*star\\*",
+                    "Q1. Why?",
+                    "1. first",
+                    "2. second",
+                    "```rust\nfn a() {}\n```",
+                    "| Column 1 | Column 2 |\n| --- | --- |\n| a\\|b |  |",
+                    "\n---",
+                ],
+            ),
+            (
+                ExportFormat::Html,
+                &[
+                    "<title>Spec &lt;1&gt;</title>",
+                    "<h1 class=\"ew-title\"",
+                    "plain <strong>bold</strong> *star*</p>",
+                    "<span class=\"ew-marker\">Q1. </span>Why?",
+                    "<pre><code class=\"language-rust\">fn a() {}</code></pre>",
+                    "<tr><th>Column 1</th><th>Column 2</th></tr><tr><td>a|b</td><td></td></tr>",
+                    "<hr>",
+                ],
+            ),
+        ];
+        for (format, needles) in cases {
+            let out = format.render(&d);
+            for needle in needles {
+                assert!(out.contains(needle), "{format:?} missing {needle:?} in:\n{out}");
+            }
+        }
+        Ok(())
+    }
+}

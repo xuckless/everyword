@@ -79,6 +79,11 @@ pub fn transition_save_state(state: SaveState, event: SaveEvent) -> SaveState {
     }
 }
 
+/// A vault area: its subdirectory and the file suffix of its entries.
+type VaultArea = (&'static str, &'static str);
+const DOCUMENTS: VaultArea = ("documents", ".ewd.json");
+const STYLES: VaultArea = ("styles", ".json");
+
 /// Local-first directory storing documents and the user's global style sets.
 #[derive(Debug, Clone)]
 pub struct Vault {
@@ -104,7 +109,7 @@ impl PendingDocument {
 impl Vault {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
         let root = root.into();
-        for sub in ["documents", "styles"] {
+        for (sub, _) in [DOCUMENTS, STYLES] {
             let dir = root.join(sub);
             fs::create_dir_all(&dir).map_err(|source| VaultError::Io { path: dir, source })?;
         }
@@ -120,11 +125,17 @@ impl Vault {
     }
 
     pub fn prepare_document(&self, doc: &Document) -> Result<PendingDocument, VaultError> {
-        let path = self.document_path(&doc.id)?;
-        let bytes = Self::document_bytes(doc)?;
+        let path = self.entry_path(DOCUMENTS, &doc.id)?;
+        Self::stage(path, &Self::document_bytes(doc)?)
+    }
+
+    /// Writes `bytes` fully to a synced temp file beside `path`; committing renames it over `path`,
+    /// so a crash mid-write never leaves a truncated file behind.
+    fn stage(path: PathBuf, bytes: &[u8]) -> Result<PendingDocument, VaultError> {
         let write = || -> std::io::Result<_> {
-            let mut file = tempfile::NamedTempFile::new_in(self.root.join("documents"))?;
-            file.write_all(&bytes)?;
+            let dir = path.parent().unwrap_or(Path::new("."));
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            file.write_all(bytes)?;
             file.as_file().sync_all()?;
             Ok(file)
         };
@@ -140,19 +151,20 @@ impl Vault {
     }
 
     pub fn decode_document(bytes: &[u8]) -> Result<Document, VaultError> {
-        let document: Document = serde_json::from_slice(bytes)?;
+        let mut document: Document = serde_json::from_slice(bytes)?;
         document.validate_for_editing()?;
+        document.normalize_styles();
         Ok(document)
     }
 
     pub fn load_document(&self, id: &str) -> Result<Document, VaultError> {
-        let path = self.document_path(id)?;
+        let path = self.entry_path(DOCUMENTS, id)?;
         let bytes = fs::read(&path).map_err(|source| VaultError::Io { path, source })?;
         Self::decode_document(&bytes)
     }
 
     pub fn latest_document(&self) -> Result<Option<Document>, VaultError> {
-        let dir = self.root.join("documents");
+        let dir = self.root.join(DOCUMENTS.0);
         let entries = fs::read_dir(&dir).map_err(|source| VaultError::Io {
             path: dir.clone(),
             source,
@@ -164,7 +176,7 @@ impl Vault {
                 source,
             })?;
             let name = entry.file_name();
-            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".ewd.json")) else {
+            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(DOCUMENTS.1)) else {
                 continue;
             };
             let metadata = entry.metadata().map_err(|source| VaultError::Io {
@@ -189,24 +201,19 @@ impl Vault {
     }
 
     pub fn save_style_set(&self, slug: &str, set: &StyleSet) -> Result<PathBuf, VaultError> {
-        let path = self.root.join("styles").join(format!("{slug}.json"));
-        let bytes = serde_json::to_vec_pretty(set)?;
-        fs::write(&path, bytes).map_err(|source| VaultError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        Ok(path)
+        let path = self.entry_path(STYLES, slug)?;
+        Self::stage(path, &serde_json::to_vec_pretty(set)?)?.commit()
     }
 
     pub fn load_style_set(&self, slug: &str) -> Result<StyleSet, VaultError> {
-        let path = self.root.join("styles").join(format!("{slug}.json"));
+        let path = self.entry_path(STYLES, slug)?;
         let bytes = fs::read(&path).map_err(|source| VaultError::Io { path, source })?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
     /// Lists saved global style set slugs in sorted order.
     pub fn list_style_sets(&self) -> Result<Vec<String>, VaultError> {
-        let dir = self.root.join("styles");
+        let dir = self.root.join(STYLES.0);
         let entries = fs::read_dir(&dir).map_err(|source| VaultError::Io {
             path: dir.clone(),
             source,
@@ -237,11 +244,13 @@ impl Vault {
             .join(".everyword")
     }
 
-    fn document_path(&self, id: &str) -> Result<PathBuf, VaultError> {
-        if id.is_empty() || id.contains(['/', '\\', ':']) {
-            return Err(VaultError::InvalidDocument("Invalid vault filename".into()));
+    /// Path of entry `name` in vault area `(subdir, suffix)`; names that could escape the area
+    /// (separators, drive colons, dot-only names) are rejected.
+    fn entry_path(&self, (subdir, suffix): VaultArea, name: &str) -> Result<PathBuf, VaultError> {
+        if name.is_empty() || name.contains(['/', '\\', ':', '\0']) || name.chars().all(|c| c == '.') {
+            return Err(VaultError::InvalidDocument(format!("Invalid vault name {name:?}")));
         }
-        Ok(self.root.join("documents").join(format!("{id}.ewd.json")))
+        Ok(self.root.join(subdir).join(format!("{name}{suffix}")))
     }
 }
 
@@ -337,8 +346,8 @@ mod tests {
 
     #[test]
     fn vault_round_trips_document_and_style_set() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!("everyword-vault-test-{}", std::process::id()));
-        let vault = Vault::open(&dir)?;
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
 
         let doc = Document::sample_assignment();
         vault.save_document(&doc)?;
@@ -350,8 +359,38 @@ mod tests {
         let loaded_set = vault.load_style_set("assignment-qa")?;
         assert_eq!(loaded_set, set);
         assert_eq!(vault.list_style_sets()?, vec!["assignment-qa".to_string()]);
+        Ok(())
+    }
 
-        let _ = fs::remove_dir_all(&dir);
+    #[test]
+    fn entry_names_cannot_escape_the_vault() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        let set = StyleSet::default_presets();
+        let cases = [
+            ("parent traversal", "../escape", false),
+            ("absolute", "/tmp/x", false),
+            ("windows separator", "a\\b", false),
+            ("drive colon", "c:x", false),
+            ("dot only", "..", false),
+            ("empty", "", false),
+            ("plain slug", "my-set", true),
+        ];
+        for (name, slug, ok) in cases {
+            assert_eq!(vault.save_style_set(slug, &set).is_ok(), ok, "style set: {name}");
+            let mut doc = Document::sample_assignment();
+            doc.id = slug.to_string();
+            assert_eq!(vault.save_document(&doc).is_ok(), ok, "document: {name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decoding_repairs_orphaned_styles() -> Result<(), VaultError> {
+        let mut doc = Document::sample_assignment();
+        doc.blocks[1].style = everyword_core::StyleId::new("deleted-elsewhere");
+        let loaded = Vault::decode_document(&Vault::document_bytes(&doc)?)?;
+        assert_eq!(loaded.blocks[1].style.as_str(), "body");
         Ok(())
     }
 }

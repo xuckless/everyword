@@ -13,10 +13,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use everyword_core::{
-    BlockKind, CharacterStyle, CodeBlock, DocPos, Document, EditHistory, FitOutcome, FontWeight,
-    FormatFlag, ImageBlock, ImageStagingEvent, ImageStagingState, ImageVisualKind, ListKind,
-    StyleDef, StyleId, TableBlock, TemplateKind, TextAlign, TextFormat, check_image_fit,
-    next_word_boundary, prev_word_boundary, transition_image_staging,
+    BlockKind, CharacterStyle, CodeBlock, DeleteUnit, DocPos, Document, EditGroup, EditHistory,
+    FitOutcome, FontWeight, FormatFlag, ImageBlock, ImageStagingEvent, ImageStagingState,
+    ImageVisualKind, ListKind, StyleDef, StyleId, TableBlock, TemplateKind, TextAlign, TextFormat,
+    check_image_fit, next_char_boundary, next_word_boundary, prev_char_boundary,
+    prev_word_boundary, transition_image_staging,
 };
 use everyword_store::{SaveEvent, SaveState, Vault, transition_save_state};
 use parallax::gpui::{
@@ -197,6 +198,14 @@ const FONT_FACES: [(&str, FontWeight, bool); 6] = [
     ("Bold Italic", FontWeight::Bold, true),
 ];
 
+/// Caret auto-scroll lifecycle: a caret move or edit marks it `Pending`; the canvas prepaint scrolls
+/// the caret into view and returns it to `Idle`, so free scrolling never snaps back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaretReveal {
+    Idle,
+    Pending,
+}
+
 /// Root view state for an open `everyword` editor window.
 pub struct EditorShell {
     pub(crate) document: Document,
@@ -224,6 +233,8 @@ pub struct EditorShell {
     /// Horizontal target X remembered across consecutive `Up`/`Down` visual-line steps.
     preferred_x: Option<Pixels>,
     marked_range: Option<Range<usize>>,
+    /// Whether the canvas should scroll the caret into view at its next prepaint.
+    pub(crate) caret_reveal: CaretReveal,
     is_dragging: bool,
 
     editing_title: bool,
@@ -346,11 +357,11 @@ impl EditorShell {
                     let t = field.read(cx).text().to_string();
                     if !t.trim().is_empty() {
                         window.set_window_title(&t);
-                        this.document.title = t;
-                        this.mark_dirty(cx);
+                        this.edit(EditGroup::Typing, cx, |d| d.title = t);
                     }
                 }
                 TextFieldEvent::Submit | TextFieldEvent::Blur => {
+                    this.history.seal();
                     this.editing_title = false;
                     window.focus(&this.doc_focus, cx);
                     cx.notify();
@@ -453,7 +464,7 @@ impl EditorShell {
                     return;
                 };
                 if let Some(&(cs, _)) = CharacterStyle::ALL.get(*idx) {
-                    this.apply_character_style(cs, window, cx);
+                    this.apply_char_format(EditGroup::Discrete, window, cx, |f| f.char_style = cs);
                 }
             },
         ));
@@ -469,8 +480,11 @@ impl EditorShell {
                 ColorPickerEvent::Change(hsla) | ColorPickerEvent::Release(hsla) => {
                     let [r, g, b, _] = to_rgba8(*hsla);
                     let hex = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-                    let record = matches!(event, ColorPickerEvent::Release(_));
-                    this.apply_text_color(hex, record, window, cx);
+                    // A whole drag is one undo step; releasing ends it.
+                    this.apply_char_format(EditGroup::Adjusting, window, cx, |f| f.text_rgb = Some(hex));
+                    if matches!(event, ColorPickerEvent::Release(_)) {
+                        this.history.seal();
+                    }
                 }
                 _ => {}
             },
@@ -638,9 +652,7 @@ impl EditorShell {
                 let SpinButtonEvent::Change(v) = event else {
                     return;
                 };
-                this.history.record(this.document.clone());
-                this.document.page_setup.margins.top_pt = *v as f32;
-                this.mark_dirty(cx);
+                this.edit(EditGroup::Discrete, cx, |d| d.page_setup.margins.top_pt = *v as f32);
             },
         ));
 
@@ -662,9 +674,7 @@ impl EditorShell {
                 let SpinButtonEvent::Change(v) = event else {
                     return;
                 };
-                this.history.record(this.document.clone());
-                this.document.page_setup.margins.bottom_pt = *v as f32;
-                this.mark_dirty(cx);
+                this.edit(EditGroup::Discrete, cx, |d| d.page_setup.margins.bottom_pt = *v as f32);
             },
         ));
 
@@ -686,10 +696,10 @@ impl EditorShell {
                 let SpinButtonEvent::Change(v) = event else {
                     return;
                 };
-                this.history.record(this.document.clone());
-                this.document.page_setup.margins.left_pt = *v as f32;
-                this.document.page_setup.margins.right_pt = *v as f32;
-                this.mark_dirty(cx);
+                this.edit(EditGroup::Discrete, cx, |d| {
+                    d.page_setup.margins.left_pt = *v as f32;
+                    d.page_setup.margins.right_pt = *v as f32;
+                });
             },
         ));
 
@@ -777,6 +787,7 @@ impl EditorShell {
             saved_style_sets,
             status_note: None,
             canvas_scroll: ScrollHandle::new(),
+            caret_reveal: CaretReveal::Idle,
             inspector_content,
             title_field,
             zoom_select,
@@ -868,32 +879,6 @@ impl EditorShell {
         );
     }
 
-    pub(crate) fn fallback_body_style(&self) -> StyleDef {
-        everyword_core::StyleSet::default_presets()
-            .get(&StyleId::new("body"))
-            .cloned()
-            .unwrap_or(StyleDef {
-                id: StyleId::new("body"),
-                name: "Body".to_string(),
-                built_in: true,
-                font_family: "Serif".to_string(),
-                font_size_pt: 12.5,
-                font_weight: FontWeight::Regular,
-                italic: false,
-                line_height: 1.5,
-                space_before_pt: 0.0,
-                space_after_pt: 8.0,
-                text_rgb: 0x111827,
-                align: TextAlign::Left,
-                indent_pt: 0.0,
-                list_kind: ListKind::None,
-                drop_cap: false,
-                next_style: None,
-                numbering: None,
-                decoration: Default::default(),
-            })
-    }
-
     fn build_next_style_items(doc: &Document) -> Vec<SelectItem> {
         let mut items = vec![SelectItem::new("Same Style")];
         for s in doc.styles.ordered_styles() {
@@ -940,7 +925,7 @@ impl EditorShell {
             .styles
             .get(&self.selected_style)
             .cloned()
-            .unwrap_or_else(|| self.fallback_body_style());
+            .unwrap_or_else(StyleDef::body);
         let fmt = self.effective_typing_format();
 
         // 1. Font Family
@@ -1046,6 +1031,7 @@ impl EditorShell {
         self.sync_selected_style_and_widgets(window, cx);
     }
 
+    /// Keyboard caret navigation: ends any typing undo run and keeps the caret in view.
     fn move_cursor_to(
         &mut self,
         pos: DocPos,
@@ -1054,6 +1040,8 @@ impl EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.history.seal();
+        self.caret_reveal = CaretReveal::Pending;
         self.edit_target = EditTarget::Body;
         if extend_selection {
             self.sel_head = pos;
@@ -1107,16 +1095,47 @@ impl EditorShell {
         }
     }
 
-    fn band_text_mut(&mut self, slot: BandSlot) -> &mut String {
-        let hf = &mut self.document.header_footer;
-        match slot {
-            BandSlot::HeaderLeft => &mut hf.header.left,
-            BandSlot::HeaderCenter => &mut hf.header.center,
-            BandSlot::HeaderRight => &mut hf.header.right,
-            BandSlot::FooterLeft => &mut hf.footer.left,
-            BandSlot::FooterCenter => &mut hf.footer.center,
-            BandSlot::FooterRight => &mut hf.footer.right,
+    /// The shared typing/IME edit: replaces `range_utf16` of the active text unit (else the marked
+    /// composition, else the selection, else the caret) with `new_text` as part of a typing run.
+    /// Returns the UTF-8 range `new_text` now occupies; for the body, `sel_head` is left in that unit.
+    fn replace_active_text(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        cx: &mut Context<Self>,
+    ) -> Range<usize> {
+        let marked = self.marked_range.clone();
+        if let EditTarget::Band { slot, .. } = self.edit_target {
+            let text = self.band_text(slot);
+            let caret = text.floor_char_boundary(self.band_caret.min(text.len()));
+            let range = range_utf16
+                .map(|u| utf16_range_to_utf8(text, u))
+                .or(marked)
+                .unwrap_or(caret..caret);
+            self.edit(EditGroup::Typing, cx, |d| {
+                band_text_mut(d, slot).replace_range(range.clone(), new_text);
+            });
+            return range.start..range.start + new_text.len();
         }
+        let format = self.pending_format.clone();
+        let (start, end) = self.ordered_selection();
+        let head = self.sel_head;
+        let (at, caret) = self.edit(EditGroup::Typing, cx, |d| {
+            let pos = if range_utf16.is_none() && marked.is_none() && start < end {
+                d.delete_doc_range(start, end)
+            } else {
+                head
+            };
+            let text = d.blocks.get(pos.block_idx).map(|b| b.cell_text(pos.cell_idx)).unwrap_or_default();
+            let range = range_utf16
+                .map(|r| utf16_range_to_utf8(&text, r))
+                .or(marked)
+                .unwrap_or(pos.offset..pos.offset);
+            let at = DocPos { offset: range.start, ..pos };
+            (at, d.replace_in_unit(at, range, new_text, format))
+        });
+        self.sel_head = at;
+        at.offset..caret.offset
     }
 
     fn active_unit_text(&self) -> String {
@@ -1139,9 +1158,11 @@ impl EditorShell {
     ) {
         cx.stop_propagation();
         self.editing_title = false;
+        self.history.seal();
         window.focus(&self.doc_focus, cx);
 
         // 1. Check if click landed in a 3-column Header or Footer cell on any page
+        self.marked_range = None;
         if let Some((page_idx, slot)) = self.doc_layout.band_slot_for_point(event.position) {
             self.edit_target = EditTarget::Band { page_idx, slot };
             self.band_caret = self.band_text(slot).len();
@@ -1154,7 +1175,6 @@ impl EditorShell {
         // 2. Otherwise map seamlessly onto the continuous body layout
         self.edit_target = EditTarget::Body;
         let pos = self.doc_layout.pos_for_point(event.position);
-        self.marked_range = None;
         self.pending_format = None;
         self.preferred_x = None;
 
@@ -1249,332 +1269,148 @@ impl EditorShell {
             self.handle_band_key_down(page_idx, slot, event, window, cx);
             return;
         }
-
         if self.document.blocks.is_empty() {
             return;
         }
 
-        let shift = event.keystroke.modifiers.shift;
-        let word_mod = event.keystroke.modifiers.control || event.keystroke.modifiers.alt;
+        let mods = &event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        // Cmd/Ctrl letter shortcuts (`Ctrl+B`, `Ctrl+Z`, ...) dispatch to Actions instead.
+        if (mods.control || mods.platform)
+            && !matches!(key, "left" | "right" | "home" | "end" | "backspace" | "delete")
+        {
+            return;
+        }
+        let shift = mods.shift;
+        let unit = if mods.control || mods.alt {
+            DeleteUnit::Word
+        } else {
+            DeleteUnit::Char
+        };
         let (start, end) = self.ordered_selection();
-        let cur_idx = self.sel_head.block_idx.min(self.document.blocks.len() - 1);
-        let cur_cell = self.sel_head.cell_idx;
+        let head = self.sel_head;
+        let cur_idx = head.block_idx.min(self.document.blocks.len() - 1);
+        let cur_cell = head.cell_idx;
         let cur_text = self.document.blocks[cur_idx].cell_text(cur_cell);
         let is_code = matches!(self.document.blocks[cur_idx].kind, BlockKind::Code(_));
         let table_dims = match &self.document.blocks[cur_idx].kind {
             BlockKind::Table(tbl) => Some((tbl.rows, tbl.cols)),
             _ => None,
         };
+        let step = |text: &str, offset: usize, forward: bool| match (unit, forward) {
+            (DeleteUnit::Char, false) => prev_char_boundary(text, offset),
+            (DeleteUnit::Word, false) => prev_word_boundary(text, offset),
+            (DeleteUnit::Char, true) => next_char_boundary(text, offset),
+            (DeleteUnit::Word, true) => next_word_boundary(text, offset),
+        };
 
-        // Let Cmd/Ctrl single-letter action shortcuts (`Ctrl+B`, `Ctrl+Z`, etc.) dispatch to Actions
-        if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
-            && !matches!(
-                event.keystroke.key.as_str(),
-                "left" | "right" | "home" | "end" | "backspace" | "delete"
-            )
-        {
-            return;
-        }
-
-        match event.keystroke.key.as_str() {
+        match key {
             "left" => {
-                cx.stop_propagation();
-                if !shift && start < end {
-                    self.set_caret(start, window, cx);
-                } else if self.sel_head.offset > 0 {
-                    let prev = if word_mod {
-                        prev_word_boundary(&cur_text, self.sel_head.offset)
-                    } else {
-                        prev_char_boundary(&cur_text, self.sel_head.offset)
-                    };
-                    self.move_cursor_to(
-                        DocPos::cell(cur_idx, cur_cell, prev),
-                        shift,
-                        None,
-                        window,
-                        cx,
-                    );
+                let target = if !shift && start < end {
+                    start
+                } else if head.offset > 0 {
+                    DocPos::cell(cur_idx, cur_cell, step(&cur_text, head.offset, false))
                 } else if table_dims.is_some() && cur_cell > 0 {
-                    let prev_c = cur_cell - 1;
-                    let prev_len = self.document.blocks[cur_idx].cell_text(prev_c).len();
-                    self.move_cursor_to(
-                        DocPos::cell(cur_idx, prev_c, prev_len),
-                        shift,
-                        None,
-                        window,
-                        cx,
-                    );
+                    let prev = cur_cell - 1;
+                    DocPos::cell(cur_idx, prev, self.document.blocks[cur_idx].cell_text(prev).len())
                 } else if cur_idx > 0 {
-                    let prev_pos = self.end_pos_of_block(cur_idx - 1);
-                    self.move_cursor_to(prev_pos, shift, None, window, cx);
-                }
-                cx.notify();
+                    self.document.end_pos(cur_idx - 1)
+                } else {
+                    head
+                };
+                self.move_cursor_to(target, shift, None, window, cx);
             }
             "right" => {
-                cx.stop_propagation();
-                if !shift && start < end {
-                    self.set_caret(end, window, cx);
-                } else if self.sel_head.offset < cur_text.len() {
-                    let next = if word_mod {
-                        next_word_boundary(&cur_text, self.sel_head.offset)
-                    } else {
-                        next_char_boundary(&cur_text, self.sel_head.offset)
-                    };
-                    self.move_cursor_to(
-                        DocPos::cell(cur_idx, cur_cell, next),
-                        shift,
-                        None,
-                        window,
-                        cx,
-                    );
-                } else if let Some((rows, cols)) = table_dims
-                    && cur_cell + 1 < rows * cols
-                {
-                    self.move_cursor_to(
-                        DocPos::cell(cur_idx, cur_cell + 1, 0),
-                        shift,
-                        None,
-                        window,
-                        cx,
-                    );
+                let target = if !shift && start < end {
+                    end
+                } else if head.offset < cur_text.len() {
+                    DocPos::cell(cur_idx, cur_cell, step(&cur_text, head.offset, true))
+                } else if table_dims.is_some_and(|(rows, cols)| cur_cell + 1 < rows * cols) {
+                    DocPos::cell(cur_idx, cur_cell + 1, 0)
                 } else if cur_idx + 1 < self.document.blocks.len() {
-                    self.move_cursor_to(DocPos::at(cur_idx + 1, 0), shift, None, window, cx);
-                }
-                cx.notify();
-            }
-            "home" => {
-                cx.stop_propagation();
-                let target = if word_mod {
-                    DocPos::default()
+                    DocPos::at(cur_idx + 1, 0)
                 } else {
-                    self.doc_layout.visual_line_endpoints(self.sel_head).0
+                    head
                 };
                 self.move_cursor_to(target, shift, None, window, cx);
-                cx.notify();
             }
-            "end" => {
-                cx.stop_propagation();
-                let target = if word_mod {
-                    self.end_pos_of_block(self.document.blocks.len() - 1)
-                } else {
-                    self.doc_layout.visual_line_endpoints(self.sel_head).1
-                };
-                self.move_cursor_to(target, shift, None, window, cx);
-                cx.notify();
+            "home" | "end" => {
+                let doc_edge = mods.control || mods.platform;
+                self.nav_line_edge(key == "end", doc_edge, shift, window, cx);
             }
             "up" | "down" => {
-                cx.stop_propagation();
-                let dir = if event.keystroke.key == "up" { -1 } else { 1 };
-                let (next_pos, target_x) =
-                    self.doc_layout.move_vertical(self.sel_head, dir, self.preferred_x);
-                self.move_cursor_to(next_pos, shift, Some(target_x), window, cx);
-                cx.notify();
+                self.nav_vertical(if key == "up" { -1 } else { 1 }, shift, window, cx);
             }
             "enter" => {
-                cx.stop_propagation();
-                self.history.record(self.document.clone());
-                if let Some((rows, cols)) = table_dims {
-                    let r = cur_cell / cols;
-                    if r + 1 < rows {
-                        self.set_caret(DocPos::cell(cur_idx, cur_cell + cols, 0), window, cx);
-                    } else {
-                        let block_id = self.document.blocks[cur_idx].id;
-                        if self.document.insert_next_block_after(block_id).is_ok() {
-                            self.set_caret(DocPos::at(cur_idx + 1, 0), window, cx);
-                            self.mark_dirty(cx);
-                        }
-                    }
-                    cx.notify();
-                    return;
-                }
-
-                let pos = if start < end {
-                    self.document.delete_doc_range(start, end)
+                if let Some((rows, cols)) = table_dims
+                    && cur_cell / cols + 1 < rows
+                {
+                    self.move_cursor_to(DocPos::cell(cur_idx, cur_cell + cols, 0), false, None, window, cx);
                 } else {
-                    start
-                };
-                let block_id = self.document.blocks[pos.block_idx].id;
-                if shift || is_code {
-                    if let Ok(caret) =
-                        self.document
-                            .replace_range(block_id, pos.offset..pos.offset, "\n")
-                    {
-                        self.set_caret(DocPos::at(pos.block_idx, caret), window, cx);
-                        self.mark_dirty(cx);
-                    }
-                } else if let Ok(result_id) = self.document.split_block_at(block_id, pos.offset) {
-                    if result_id == block_id {
-                        // Exited empty bullet/list item in-place!
-                        self.set_caret(DocPos::at(pos.block_idx, 0), window, cx);
-                    } else {
-                        self.set_caret(DocPos::at(pos.block_idx + 1, 0), window, cx);
-                    }
-                    self.mark_dirty(cx);
+                    let caret = self.edit(EditGroup::Discrete, cx, |d| {
+                        let pos = if start < end { d.delete_doc_range(start, end) } else { start };
+                        let id = d.blocks[pos.block_idx].id;
+                        if table_dims.is_some() {
+                            return d
+                                .insert_next_block_after(id)
+                                .map_or(pos, |_| DocPos::at(pos.block_idx + 1, 0));
+                        }
+                        if shift || is_code {
+                            return d.insert_plain_text(pos, "\n");
+                        }
+                        match d.split_block_at(id, pos.offset) {
+                            // An empty list item exits the list in place.
+                            Ok(res) if res == id => DocPos::at(pos.block_idx, 0),
+                            Ok(_) => DocPos::at(pos.block_idx + 1, 0),
+                            Err(_) => pos,
+                        }
+                    });
+                    self.set_caret(caret, window, cx);
                 }
             }
             "backspace" => {
-                cx.stop_propagation();
-                self.history.record(self.document.clone());
-                if start < end {
-                    let caret = self.document.delete_doc_range(start, end);
-                    self.set_caret(caret, window, cx);
-                    self.mark_dirty(cx);
-                } else if table_dims.is_some() {
-                    if start.offset > 0 {
-                        let prev = if word_mod {
-                            prev_word_boundary(&cur_text, start.offset)
-                        } else {
-                            prev_char_boundary(&cur_text, start.offset)
-                        };
-                        let id = self.document.blocks[start.block_idx].id;
-                        if let Ok(c) = self.document.replace_table_cell_range(
-                            id,
-                            cur_cell,
-                            prev..start.offset,
-                            "",
-                        ) {
-                            self.set_caret(DocPos::cell(start.block_idx, cur_cell, c), window, cx);
-                            self.mark_dirty(cx);
-                        }
-                    } else if cur_cell == 0
-                        && self.document.blocks[start.block_idx]
-                            .plain_text()
-                            .trim()
-                            .is_empty()
-                        && self.document.blocks.len() > 1
-                    {
-                        self.document.blocks.remove(start.block_idx);
-                        let target_idx = start.block_idx.saturating_sub(1);
-                        let pos = self.end_pos_of_block(target_idx);
-                        self.set_caret(pos, window, cx);
-                        self.mark_dirty(cx);
-                    }
-                } else if matches!(
-                    self.document.blocks[start.block_idx].kind,
-                    BlockKind::Image(_) | BlockKind::Divider
-                ) && self.document.blocks.len() > 1
-                {
-                    self.document.blocks.remove(start.block_idx);
-                    let target_idx = start.block_idx.saturating_sub(1);
-                    let pos = self.end_pos_of_block(target_idx);
-                    self.set_caret(pos, window, cx);
-                    self.mark_dirty(cx);
-                } else if start.offset > 0 {
-                    let prev = if word_mod {
-                        prev_word_boundary(&cur_text, start.offset)
-                    } else {
-                        prev_char_boundary(&cur_text, start.offset)
-                    };
-                    let block_id = self.document.blocks[start.block_idx].id;
-                    if let Ok(caret) = self.document.replace_range(block_id, prev..start.offset, "")
-                    {
-                        self.set_caret(DocPos::at(start.block_idx, caret), window, cx);
-                        self.mark_dirty(cx);
-                    }
-                } else {
-                    let block_id = self.document.blocks[start.block_idx].id;
-                    if let Ok(Some((res_id, join_off))) =
-                        self.document.merge_with_previous(block_id)
-                        && let Some(new_idx) =
-                            self.document.blocks.iter().position(|b| b.id == res_id)
-                    {
-                        self.set_caret(DocPos::at(new_idx, join_off), window, cx);
-                        self.mark_dirty(cx);
-                    }
-                }
+                let caret = self.edit(EditGroup::Deleting, cx, |d| d.delete_backward(start, end, unit));
+                self.set_caret(caret, window, cx);
             }
             "delete" => {
-                cx.stop_propagation();
-                self.history.record(self.document.clone());
-                if start < end {
-                    let caret = self.document.delete_doc_range(start, end);
-                    self.set_caret(caret, window, cx);
-                    self.mark_dirty(cx);
-                } else if table_dims.is_some() {
-                    if start.offset < cur_text.len() {
-                        let next = if word_mod {
-                            next_word_boundary(&cur_text, start.offset)
-                        } else {
-                            next_char_boundary(&cur_text, start.offset)
-                        };
-                        let id = self.document.blocks[start.block_idx].id;
-                        if let Ok(c) = self.document.replace_table_cell_range(
-                            id,
-                            cur_cell,
-                            start.offset..next,
-                            "",
-                        ) {
-                            self.set_caret(DocPos::cell(start.block_idx, cur_cell, c), window, cx);
-                            self.mark_dirty(cx);
-                        }
-                    }
-                } else if start.offset < cur_text.len() {
-                    let next = if word_mod {
-                        next_word_boundary(&cur_text, start.offset)
-                    } else {
-                        next_char_boundary(&cur_text, start.offset)
-                    };
-                    let block_id = self.document.blocks[start.block_idx].id;
-                    if let Ok(caret) =
-                        self.document.replace_range(block_id, start.offset..next, "")
-                    {
-                        self.set_caret(DocPos::at(start.block_idx, caret), window, cx);
-                        self.mark_dirty(cx);
-                    }
-                } else if start.block_idx + 1 < self.document.blocks.len() {
-                    let next_id = self.document.blocks[start.block_idx + 1].id;
-                    if let Ok(Some((_, join_off))) = self.document.merge_with_previous(next_id) {
-                        self.set_caret(DocPos::at(start.block_idx, join_off), window, cx);
-                        self.mark_dirty(cx);
-                    }
-                }
+                let caret = self.edit(EditGroup::Deleting, cx, |d| d.delete_forward(start, end, unit));
+                self.set_caret(caret, window, cx);
             }
             "tab" => {
-                cx.stop_propagation();
                 if let Some((rows, cols)) = table_dims {
                     let total = rows * cols;
                     if shift {
                         if cur_cell > 0 {
-                            let prev_c = cur_cell - 1;
-                            let len = self.document.blocks[cur_idx].cell_text(prev_c).len();
-                            self.set_caret(DocPos::cell(cur_idx, prev_c, len), window, cx);
+                            let prev = cur_cell - 1;
+                            let len = self.document.blocks[cur_idx].cell_text(prev).len();
+                            self.move_cursor_to(DocPos::cell(cur_idx, prev, len), false, None, window, cx);
                         }
                     } else if cur_cell + 1 < total {
-                        let next_c = cur_cell + 1;
-                        let len = self.document.blocks[cur_idx].cell_text(next_c).len();
-                        self.set_caret(DocPos::cell(cur_idx, next_c, len), window, cx);
+                        let next = cur_cell + 1;
+                        let len = self.document.blocks[cur_idx].cell_text(next).len();
+                        self.move_cursor_to(DocPos::cell(cur_idx, next, len), false, None, window, cx);
                     } else {
-                        // Tab on the final cell appends a new row cleanly!
+                        // Tab on the final cell appends a new row.
                         self.mutate_active_table(cx, |t| t.add_row());
                         self.set_caret(DocPos::cell(cur_idx, total, 0), window, cx);
                     }
-                    cx.notify();
-                    return;
-                }
-
-                let in_list = self.document.effective_list_kind(cur_idx) != ListKind::None;
-                if shift || (in_list && start.offset == 0) {
-                    self.adjust_paragraph_indent(if shift { -1 } else { 1 }, window, cx);
-                    return;
-                }
-
-                self.history.record(self.document.clone());
-                let pos = if start < end {
-                    self.document.delete_doc_range(start, end)
-                } else {
-                    start
-                };
-                let block_id = self.document.blocks[pos.block_idx].id;
-                if let Ok(caret) =
-                    self.document
-                        .replace_range(block_id, pos.offset..pos.offset, "    ")
+                } else if shift
+                    || (self.document.effective_list_kind(cur_idx) != ListKind::None && start.offset == 0)
                 {
-                    self.set_caret(DocPos::at(pos.block_idx, caret), window, cx);
-                    self.mark_dirty(cx);
+                    self.adjust_paragraph_indent(if shift { -1 } else { 1 }, window, cx);
+                } else {
+                    let caret = self.edit(EditGroup::Typing, cx, |d| {
+                        let pos = if start < end { d.delete_doc_range(start, end) } else { start };
+                        d.insert_plain_text(pos, "    ")
+                    });
+                    self.set_caret(caret, window, cx);
                 }
             }
-            _ => {}
+            _ => return,
         }
+        cx.stop_propagation();
+        self.caret_reveal = CaretReveal::Pending;
+        cx.notify();
     }
 
     fn handle_band_key_down(
@@ -1629,28 +1465,19 @@ impl EditorShell {
                 self.band_caret = len;
                 cx.notify();
             }
-            "backspace" => {
+            "backspace" | "delete" => {
                 cx.stop_propagation();
-                if self.band_caret > 0 {
-                    self.history.record(self.document.clone());
-                    let cur = self.band_caret;
-                    let text = self.band_text_mut(slot);
-                    let prev = prev_char_boundary(text, cur);
-                    text.replace_range(prev..cur, "");
-                    self.band_caret = prev;
-                    self.mark_dirty(cx);
-                }
-            }
-            "delete" => {
-                cx.stop_propagation();
-                if self.band_caret < len {
-                    self.history.record(self.document.clone());
-                    let cur = self.band_caret;
-                    let text = self.band_text_mut(slot);
-                    let next = next_char_boundary(text, cur);
-                    text.replace_range(cur..next, "");
-                    self.mark_dirty(cx);
-                }
+                let cur = self.band_caret;
+                let text = self.band_text(slot);
+                let range = if event.keystroke.key == "backspace" {
+                    prev_char_boundary(text, cur)..cur
+                } else {
+                    cur..next_char_boundary(text, cur)
+                };
+                self.band_caret = range.start;
+                self.edit(EditGroup::Deleting, cx, |d| {
+                    band_text_mut(d, slot).replace_range(range, "");
+                });
             }
             "down" | "up" => {
                 cx.stop_propagation();
@@ -1695,7 +1522,7 @@ impl EditorShell {
         }
         let target = if doc_edge {
             if to_end {
-                self.end_pos_of_block(self.document.blocks.len() - 1)
+                self.document.end_pos(self.document.blocks.len() - 1)
             } else {
                 DocPos::default()
             }
@@ -1707,17 +1534,29 @@ impl EditorShell {
         cx.notify();
     }
 
-    fn end_pos_of_block(&self, idx: usize) -> DocPos {
-        match &self.document.blocks[idx].kind {
-            BlockKind::Table(tbl) => {
-                let last_c = tbl.cell_count().saturating_sub(1);
-                DocPos::cell(idx, last_c, tbl.cell_text(last_c).len())
-            }
-            _ => DocPos::at(idx, self.document.blocks[idx].plain_text().len()),
-        }
-    }
-
     // ── Formatting & Style Operations ──────────────────────────────────────────
+
+    /// Applies a character-format change to the selection, or to the pending typing format at a
+    /// collapsed caret (so `Ctrl+B` never bolds a whole paragraph).
+    fn apply_char_format(
+        &mut self,
+        group: EditGroup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl Fn(&mut TextFormat),
+    ) {
+        let (start, end) = self.ordered_selection();
+        if start < end {
+            self.edit(group, cx, |d| d.mutate_format_doc_range(start, end, &change));
+        } else {
+            let mut fmt = self.effective_typing_format();
+            change(&mut fmt);
+            self.pending_format = Some(fmt);
+        }
+        window.focus(&self.doc_focus, cx);
+        self.sync_inspector_widgets(window, cx);
+        cx.notify();
+    }
 
     pub(crate) fn toggle_format_on_active(
         &mut self,
@@ -1727,20 +1566,11 @@ impl EditorShell {
     ) {
         let (start, end) = self.ordered_selection();
         if start < end {
-            self.history.record(self.document.clone());
-            self.document.toggle_format_doc_range(start, end, flag);
-            self.pending_format = None;
-            window.focus(&self.doc_focus, cx);
-            self.sync_inspector_widgets(window, cx);
-            self.mark_dirty(cx);
+            // One decision for the whole selection: bold everything unless it is all bold already.
+            let target = !self.document.range_has_flag(start, end, flag);
+            self.apply_char_format(EditGroup::Discrete, window, cx, |f| f.set(flag, target));
         } else {
-            // Collapsed cursor: toggle pending typing format WITHOUT mutating the whole paragraph!
-            let mut fmt = self.effective_typing_format();
-            fmt.toggle(flag);
-            self.pending_format = Some(fmt);
-            window.focus(&self.doc_focus, cx);
-            self.sync_inspector_widgets(window, cx);
-            cx.notify();
+            self.apply_char_format(EditGroup::Discrete, window, cx, |f| f.toggle(flag));
         }
     }
 
@@ -1752,12 +1582,9 @@ impl EditorShell {
     ) {
         let (start, end) = self.ordered_selection();
         if start < end {
-            self.history.record(self.document.clone());
-            self.document.mutate_format_doc_range(start, end, |fmt| {
-                fmt.font_family = Some(family_key.clone());
+            self.apply_char_format(EditGroup::Discrete, window, cx, |f| {
+                f.font_family = Some(family_key.clone());
             });
-            window.focus(&self.doc_focus, cx);
-            self.mark_dirty(cx);
         } else {
             let id = self.selected_style.clone();
             self.mutate_style(&id, window, cx, |def| def.font_family = family_key);
@@ -1773,13 +1600,11 @@ impl EditorShell {
     ) {
         let (start, end) = self.ordered_selection();
         if start < end {
-            self.history.record(self.document.clone());
-            self.document.mutate_format_doc_range(start, end, |fmt| {
-                fmt.bold = matches!(weight, FontWeight::Bold | FontWeight::SemiBold);
-                fmt.italic = italic;
+            let bold = matches!(weight, FontWeight::Bold | FontWeight::SemiBold);
+            self.apply_char_format(EditGroup::Discrete, window, cx, |f| {
+                f.set(FormatFlag::Bold, bold);
+                f.set(FormatFlag::Italic, italic);
             });
-            window.focus(&self.doc_focus, cx);
-            self.mark_dirty(cx);
         } else {
             let id = self.selected_style.clone();
             self.mutate_style(&id, window, cx, |def| {
@@ -1789,72 +1614,12 @@ impl EditorShell {
         }
     }
 
-    fn apply_character_style(
-        &mut self,
-        cs: CharacterStyle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (start, end) = self.ordered_selection();
-        if start < end {
-            self.history.record(self.document.clone());
-            self.document.mutate_format_doc_range(start, end, |fmt| {
-                fmt.char_style = cs;
-            });
-            window.focus(&self.doc_focus, cx);
-            self.mark_dirty(cx);
-        } else {
-            let mut fmt = self.effective_typing_format();
-            fmt.char_style = cs;
-            self.pending_format = Some(fmt);
-            window.focus(&self.doc_focus, cx);
-            cx.notify();
-        }
-    }
-
-    fn apply_text_color(
-        &mut self,
-        hex: u32,
-        record_history: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (start, end) = self.ordered_selection();
-        if start < end {
-            if record_history {
-                self.history.record(self.document.clone());
-            }
-            self.document.mutate_format_doc_range(start, end, |fmt| {
-                fmt.text_rgb = Some(hex);
-            });
-            window.focus(&self.doc_focus, cx);
-            self.mark_dirty(cx);
-        } else {
-            let mut fmt = self.effective_typing_format();
-            fmt.text_rgb = Some(hex);
-            self.pending_format = Some(fmt);
-            cx.notify();
-        }
-    }
-
     pub(crate) fn clear_character_overrides(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (start, end) = self.ordered_selection();
-        if start < end {
-            self.history.record(self.document.clone());
-            self.document.mutate_format_doc_range(start, end, |fmt| {
-                *fmt = TextFormat::default();
-            });
-            self.sync_inspector_widgets(window, cx);
-            self.mark_dirty(cx);
-        } else {
-            self.pending_format = Some(TextFormat::default());
-            self.sync_inspector_widgets(window, cx);
-            cx.notify();
-        }
+        self.apply_char_format(EditGroup::Discrete, window, cx, |f| *f = TextFormat::default());
     }
 
     pub(crate) fn redefine_style_from_cursor(
@@ -1865,20 +1630,39 @@ impl EditorShell {
         let fmt = self.effective_typing_format();
         let id = self.selected_style.clone();
         self.mutate_style(&id, window, cx, |def| {
-            if let Some(f) = fmt.font_family {
+            if let Some(f) = fmt.font_family.clone() {
                 def.font_family = f;
             }
             if let Some(c) = fmt.text_rgb {
                 def.text_rgb = c;
             }
-            if fmt.bold {
+            if fmt.has(FormatFlag::Bold) {
                 def.font_weight = FontWeight::Bold;
             }
-            if fmt.italic {
+            if fmt.has(FormatFlag::Italic) {
                 def.italic = true;
             }
         });
         self.status_note = Some("Updated style from selection".to_string());
+    }
+
+    /// Applies `change` to every block the selection touches, as one undo step.
+    fn edit_selected_blocks(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl Fn(&mut BlockKind),
+    ) {
+        let (start, end) = self.ordered_selection();
+        self.edit(EditGroup::Discrete, cx, |d| {
+            let last = d.blocks.len().saturating_sub(1);
+            for block in d.blocks.iter_mut().take(end.block_idx.min(last) + 1).skip(start.block_idx) {
+                change(&mut block.kind);
+            }
+        });
+        window.focus(&self.doc_focus, cx);
+        self.sync_inspector_widgets(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn apply_paragraph_align(
@@ -1887,23 +1671,11 @@ impl EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.document.blocks.is_empty() {
-            return;
-        }
-        self.history.record(self.document.clone());
-        let (start, end) = self.ordered_selection();
-        let max_idx = self.document.blocks.len() - 1;
-        let s_idx = start.block_idx.min(max_idx);
-        let e_idx = end.block_idx.min(max_idx);
-        for block in &mut self.document.blocks[s_idx..=e_idx] {
-            match &mut block.kind {
-                BlockKind::Paragraph { align_override, .. } => *align_override = Some(align),
-                BlockKind::Image(img) => img.align = align,
-                _ => {}
-            }
-        }
-        window.focus(&self.doc_focus, cx);
-        self.mark_dirty(cx);
+        self.edit_selected_blocks(window, cx, |kind| match kind {
+            BlockKind::Paragraph { align_override, .. } => *align_override = Some(align),
+            BlockKind::Image(img) => img.align = align,
+            _ => {}
+        });
     }
 
     pub(crate) fn adjust_paragraph_indent(
@@ -1912,22 +1684,11 @@ impl EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.document.blocks.is_empty() {
-            return;
-        }
-        self.history.record(self.document.clone());
-        let (start, end) = self.ordered_selection();
-        let max_idx = self.document.blocks.len() - 1;
-        let s_idx = start.block_idx.min(max_idx);
-        let e_idx = end.block_idx.min(max_idx);
-        for block in &mut self.document.blocks[s_idx..=e_idx] {
-            if let BlockKind::Paragraph { indent_level, .. } = &mut block.kind {
-                let next = (i16::from(*indent_level) + i16::from(delta)).clamp(0, 6) as u8;
-                *indent_level = next;
+        self.edit_selected_blocks(window, cx, |kind| {
+            if let BlockKind::Paragraph { indent_level, .. } = kind {
+                *indent_level = indent_level.saturating_add_signed(delta).min(6);
             }
-        }
-        window.focus(&self.doc_focus, cx);
-        self.mark_dirty(cx);
+        });
     }
 
     pub fn apply_list_kind(
@@ -1936,22 +1697,11 @@ impl EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.document.blocks.is_empty() {
-            return;
-        }
-        self.history.record(self.document.clone());
-        let (start, end) = self.ordered_selection();
-        let max_idx = self.document.blocks.len() - 1;
-        let s_idx = start.block_idx.min(max_idx);
-        let e_idx = end.block_idx.min(max_idx);
-        for block in &mut self.document.blocks[s_idx..=e_idx] {
-            if let BlockKind::Paragraph { list_override, .. } = &mut block.kind {
+        self.edit_selected_blocks(window, cx, |block| {
+            if let BlockKind::Paragraph { list_override, .. } = block {
                 *list_override = Some(kind);
             }
-        }
-        window.focus(&self.doc_focus, cx);
-        self.sync_inspector_widgets(window, cx);
-        self.mark_dirty(cx);
+        });
     }
 
     pub(crate) fn select_and_apply_style(
@@ -1962,20 +1712,15 @@ impl EditorShell {
     ) {
         self.selected_style = id.clone();
         let (start, end) = self.ordered_selection();
-        if !self.document.blocks.is_empty() {
-            self.history.record(self.document.clone());
-            let max_idx = self.document.blocks.len() - 1;
-            for idx in start.block_idx.min(max_idx)..=end.block_idx.min(max_idx) {
-                let block_id = self.document.blocks[idx].id;
-                let _ = self.document.set_block_style(block_id, id.clone());
+        self.edit(EditGroup::Discrete, cx, |d| {
+            let ids: Vec<_> = d.blocks.iter().take(end.block_idx + 1).skip(start.block_idx).map(|b| b.id).collect();
+            for block_id in ids {
+                let _ = d.set_block_style(block_id, id.clone());
             }
-            window.focus(&self.doc_focus, cx);
-            self.sync_inspector_widgets(window, cx);
-            self.mark_dirty(cx);
-        } else {
-            self.sync_inspector_widgets(window, cx);
-            cx.notify();
-        }
+        });
+        window.focus(&self.doc_focus, cx);
+        self.sync_inspector_widgets(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn mutate_style(
@@ -1985,12 +1730,9 @@ impl EditorShell {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut StyleDef),
     ) {
-        self.history.record(self.document.clone());
-        if let Some(def) = self.document.styles.get_mut(id) {
-            f(def);
-            self.sync_inspector_widgets(window, cx);
-            self.mark_dirty(cx);
-        }
+        self.edit(EditGroup::Discrete, cx, |d| d.styles.get_mut(id).map(f));
+        self.sync_inspector_widgets(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn create_custom_style_from_selection(
@@ -2001,8 +1743,11 @@ impl EditorShell {
         let base = self.selected_style.clone();
         let next_num = self.document.styles.iter().filter(|s| !s.built_in).count() + 1;
         let name = format!("Custom Style {next_num}");
+        // Creating and applying the style are one undo step.
+        let before = self.document.clone();
         if let Ok(new_id) = self.document.styles.create_custom(name, &base) {
             self.select_and_apply_style(new_id, window, cx);
+            self.history.record(before, EditGroup::Discrete);
             self.status_note = Some("Created custom style".to_string());
         }
     }
@@ -2013,114 +1758,71 @@ impl EditorShell {
         cx: &mut Context<Self>,
     ) {
         let target = self.selected_style.clone();
-        if self.document.styles.remove(&target).is_ok() {
-            for block in &mut self.document.blocks {
-                if block.style == target {
-                    block.style = StyleId::new("body");
-                }
-            }
+        if self.edit(EditGroup::Discrete, cx, |d| d.delete_style(&target)).is_ok() {
             self.selected_style = StyleId::new("body");
             self.sync_inspector_widgets(window, cx);
             self.status_note = Some("Deleted custom style".to_string());
-            self.mark_dirty(cx);
         }
     }
 
     // ── Insertions & Rich Blocks ──────────────────────────────────────────────
 
-    fn insert_paragraph_here(&mut self, style_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.history.record(self.document.clone());
-        let style = if self.document.styles.get(&StyleId::new(style_id)).is_some() {
-            StyleId::new(style_id)
-        } else {
-            StyleId::new("body")
-        };
+    /// Inserts a block after the caret's block as one undo step and puts the caret in it
+    /// (at `caret_cell` for tables, to skip a header row).
+    fn insert_block_here(
+        &mut self,
+        style: &str,
+        kind: BlockKind,
+        caret_cell: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let cur = self.sel_head.block_idx;
-        let _ = self.document.insert_block_after(
-            cur,
-            style,
-            BlockKind::Paragraph {
-                runs: vec![everyword_core::InlineRun::plain("")],
-                list_override: None,
-                indent_level: 0,
-                align_override: None,
-                page_break_before: false,
-            },
-        );
-        let next_idx = if self.document.blocks.len() == 1 {
-            0
-        } else {
-            (cur + 1).min(self.document.blocks.len() - 1)
-        };
-        self.set_caret(DocPos::at(next_idx, 0), window, cx);
+        let idx = self.edit(EditGroup::Discrete, cx, |d| {
+            let style = StyleId::new(style);
+            let style = if d.styles.get(&style).is_some() { style } else { StyleId::new("body") };
+            let id = d.insert_block_after(cur, style, kind);
+            d.blocks.iter().position(|b| b.id == id).unwrap_or(cur)
+        });
+        self.set_caret(DocPos::cell(idx, caret_cell, 0), window, cx);
+        self.caret_reveal = CaretReveal::Pending;
         window.focus(&self.doc_focus, cx);
-        self.mark_dirty(cx);
+        cx.notify();
     }
 
     fn insert_page_break(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.history.record(self.document.clone());
-        let cur = self.sel_head.block_idx;
-        let _ = self.document.insert_block_after(
-            cur,
-            StyleId::new("body"),
-            BlockKind::Paragraph {
-                runs: vec![everyword_core::InlineRun::plain("")],
-                list_override: None,
-                indent_level: 0,
-                align_override: None,
-                page_break_before: true,
-            },
-        );
-        let next_idx = (cur + 1).min(self.document.blocks.len() - 1);
-        self.set_caret(DocPos::at(next_idx, 0), window, cx);
-        window.focus(&self.doc_focus, cx);
-        self.mark_dirty(cx);
+        let mut kind = BlockKind::paragraph("");
+        if let BlockKind::Paragraph { page_break_before, .. } = &mut kind {
+            *page_break_before = true;
+        }
+        self.insert_block_here("body", kind, 0, window, cx);
     }
 
     fn insert_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.history.record(self.document.clone());
-        let cur = self.sel_head.block_idx;
-        let _ = self.document.insert_table_after(cur, 4, 4, true);
-        let tbl_idx = (cur + 1).min(self.document.blocks.len() - 1);
-        self.set_caret(DocPos::cell(tbl_idx, 4, 0), window, cx);
+        const COLS: usize = 4;
+        let table = BlockKind::Table(TableBlock::new(4, COLS, true));
+        self.insert_block_here("body", table, COLS, window, cx);
         self.format_tab = FormatTab::Layout;
-        window.focus(&self.doc_focus, cx);
-        self.mark_dirty(cx);
     }
 
     fn insert_code_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.history.record(self.document.clone());
-        let cur = self.sel_head.block_idx;
-        let sample = "fn step(s1: bool, s0: bool) -> u8 {\n    (u8::from(s1) << 1) | u8::from(s0)\n}";
-        let _ = self.document.insert_block_after(
-            cur,
-            StyleId::new("code"),
-            BlockKind::Code(CodeBlock {
-                language: "rust".to_string(),
-                source: sample.to_string(),
-                show_line_numbers: true,
-            }),
-        );
-        let code_idx = (cur + 1).min(self.document.blocks.len() - 1);
-        self.set_caret(DocPos::at(code_idx, sample.len()), window, cx);
-        window.focus(&self.doc_focus, cx);
-        self.mark_dirty(cx);
+        let code = BlockKind::Code(CodeBlock {
+            language: "rust".to_string(),
+            source: String::new(),
+            show_line_numbers: true,
+        });
+        self.insert_block_here("code", code, 0, window, cx);
     }
 
     fn insert_divider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.history.record(self.document.clone());
-        let cur = self.sel_head.block_idx;
-        let _ = self.document.insert_divider_after(cur);
-        let div_idx = (cur + 1).min(self.document.blocks.len() - 1);
-        self.set_caret(DocPos::at(div_idx, 0), window, cx);
-        window.focus(&self.doc_focus, cx);
-        self.mark_dirty(cx);
+        self.insert_block_here("body", BlockKind::Divider, 0, window, cx);
     }
 
     fn insert_callout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.history.record(self.document.clone());
+        // Registering the callout style and inserting the block are one undo step.
+        let before = self.document.clone();
         if self.document.styles.get(&StyleId::new("callout")).is_none() {
-            let mut def = self.fallback_body_style();
+            let mut def = StyleDef::body();
             def.id = StyleId::new("callout");
             def.name = "Callout".to_string();
             def.built_in = false;
@@ -2132,7 +1834,8 @@ impl EditorShell {
             def.next_style = Some(StyleId::new("body"));
             self.document.styles.upsert(def);
         }
-        self.insert_paragraph_here("callout", window, cx);
+        self.insert_block_here("callout", BlockKind::paragraph(""), 0, window, cx);
+        self.history.record(before, EditGroup::Discrete);
     }
 
     pub(crate) fn mutate_active_table(
@@ -2140,16 +1843,18 @@ impl EditorShell {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut TableBlock),
     ) {
-        let before = self.document.clone();
-        if let Some(block) = self.document.blocks.get_mut(self.sel_head.block_idx)
-            && let BlockKind::Table(tbl) = &mut block.kind
-        {
-            self.history.record(before);
-            f(tbl);
-            let max_c = tbl.cell_count().saturating_sub(1);
-            self.sel_head.cell_idx = self.sel_head.cell_idx.min(max_c);
+        let idx = self.sel_head.block_idx;
+        let cells = self.edit(EditGroup::Discrete, cx, |d| match d.blocks.get_mut(idx).map(|b| &mut b.kind) {
+            Some(BlockKind::Table(tbl)) => {
+                f(tbl);
+                Some(tbl.cell_count())
+            }
+            _ => None,
+        });
+        if let Some(cells) = cells {
+            self.sel_head.cell_idx = self.sel_head.cell_idx.min(cells.saturating_sub(1));
+            self.sel_head.offset = self.sel_head.offset.min(self.document.blocks[idx].cell_text(self.sel_head.cell_idx).len());
             self.sel_anchor = self.sel_head;
-            self.mark_dirty(cx);
         }
     }
 
@@ -2158,14 +1863,12 @@ impl EditorShell {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut CodeBlock),
     ) {
-        let before = self.document.clone();
-        if let Some(block) = self.document.blocks.get_mut(self.sel_head.block_idx)
-            && let BlockKind::Code(code) = &mut block.kind
-        {
-            self.history.record(before);
-            f(code);
-            self.mark_dirty(cx);
-        }
+        let idx = self.sel_head.block_idx;
+        self.edit(EditGroup::Discrete, cx, |d| {
+            if let Some(BlockKind::Code(code)) = d.blocks.get_mut(idx).map(|b| &mut b.kind) {
+                f(code);
+            }
+        });
     }
 
     pub(crate) fn scale_active_image(&mut self, factor: f32, cx: &mut Context<Self>) {
@@ -2173,22 +1876,21 @@ impl EditorShell {
             available_width_pt: self.document.page_setup.content_width_pt(),
             remaining_height_pt: self.document.page_setup.content_height_pt(),
         };
-        let before = self.document.clone();
-        if let Some(block) = self.document.blocks.get_mut(self.sel_head.block_idx)
-            && let BlockKind::Image(img) = &mut block.kind
-        {
+        let idx = self.sel_head.block_idx;
+        self.edit(EditGroup::Discrete, cx, |d| {
+            let Some(BlockKind::Image(img)) = d.blocks.get_mut(idx).map(|b| &mut b.kind) else {
+                return;
+            };
             let next_w = (img.display_width_pt * factor).clamp(60.0, budget.available_width_pt);
             let next_h = (next_w / img.intrinsic.aspect_ratio()).max(40.0);
             if matches!(
                 check_image_fit(img.intrinsic, next_w, next_h, budget),
                 FitOutcome::Fits { .. }
             ) {
-                self.history.record(before);
                 img.display_width_pt = next_w.round();
                 img.display_height_pt = next_h.round();
-                self.mark_dirty(cx);
             }
-        }
+        });
     }
 
     pub fn dispatch_image_staging(
@@ -2267,27 +1969,18 @@ impl EditorShell {
         else {
             return;
         };
-        let caption_str = caption.clone();
-        self.history.record(self.document.clone());
-        let cur = self.sel_head.block_idx;
-        let _ = self.document.insert_image_after(
-            cur,
-            ImageBlock {
-                asset_id: format!("fig-{visual:?}").to_lowercase(),
-                alt_text: caption_str,
-                intrinsic,
-                display_width_pt: width_pt,
-                display_height_pt: height_pt,
-                visual,
-                align,
-            },
-        );
+        let figure = BlockKind::Image(ImageBlock {
+            asset_id: format!("fig-{visual:?}").to_lowercase(),
+            alt_text: caption.clone(),
+            intrinsic,
+            display_width_pt: width_pt,
+            display_height_pt: height_pt,
+            visual,
+            align,
+        });
         self.image_staging =
             transition_image_staging(self.image_staging.clone(), ImageStagingEvent::Commit);
-        let img_idx = (cur + 1).min(self.document.blocks.len() - 1);
-        self.set_caret(DocPos::at(img_idx, 0), window, cx);
-        window.focus(&self.doc_focus, cx);
-        self.mark_dirty(cx);
+        self.insert_block_here("body", figure, 0, window, cx);
     }
 
     // ── Clipboard, Undo/Redo, Vault Persistence ───────────────────────────────
@@ -2309,61 +2002,21 @@ impl EditorShell {
             return;
         }
         self.copy_selection(cx);
-        self.history.record(self.document.clone());
-        let caret = self.document.delete_doc_range(start, end);
+        let caret = self.edit(EditGroup::Discrete, cx, |d| d.delete_doc_range(start, end));
         self.set_caret(caret, window, cx);
-        self.mark_dirty(cx);
     }
 
     fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
-        if self.document.blocks.is_empty() {
-            return;
-        }
-        self.history.record(self.document.clone());
         let (start, end) = self.ordered_selection();
-        let mut pos = if start < end {
-            self.document.delete_doc_range(start, end)
-        } else {
-            start
-        };
-
-        if matches!(self.document.blocks[pos.block_idx].kind, BlockKind::Table(_)) {
-            let id = self.document.blocks[pos.block_idx].id;
-            let flat = pasted.replace(['\r', '\n'], " ");
-            if let Ok(c) = self.document.replace_table_cell_range(
-                id,
-                pos.cell_idx,
-                pos.offset..pos.offset,
-                &flat,
-            ) {
-                self.set_caret(DocPos::cell(pos.block_idx, pos.cell_idx, c), window, cx);
-                self.mark_dirty(cx);
-            }
-            return;
-        }
-
-        let normalized = pasted.replace("\r\n", "\n");
-        let lines: Vec<&str> = normalized.split('\n').collect();
-        for (i, line) in lines.iter().enumerate() {
-            if i > 0 {
-                let block_id = self.document.blocks[pos.block_idx].id;
-                if self.document.split_block_at(block_id, pos.offset).is_ok() {
-                    pos = DocPos::at(pos.block_idx + 1, 0);
-                }
-            }
-            let block_id = self.document.blocks[pos.block_idx].id;
-            if let Ok(caret) = self
-                .document
-                .replace_range(block_id, pos.offset..pos.offset, line)
-            {
-                pos.offset = caret;
-            }
-        }
-        self.set_caret(pos, window, cx);
-        self.mark_dirty(cx);
+        let caret = self.edit(EditGroup::Discrete, cx, |d| {
+            let pos = if start < end { d.delete_doc_range(start, end) } else { start };
+            d.insert_plain_text(pos, &pasted)
+        });
+        self.set_caret(caret, window, cx);
+        self.caret_reveal = CaretReveal::Pending;
     }
 
     fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2382,6 +2035,24 @@ impl EditorShell {
             self.clamp_selection(window, cx);
             self.mark_dirty(cx);
         }
+    }
+
+    /// The single path for document mutations: applies `change`, records one undo entry (merged
+    /// into the open typing/deleting run per `group`) only if the document actually changed, and
+    /// schedules autosave.
+    pub(crate) fn edit<R>(
+        &mut self,
+        group: EditGroup,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Document) -> R,
+    ) -> R {
+        let before = self.document.clone();
+        let out = change(&mut self.document);
+        if self.document != before {
+            self.history.record(before, group);
+            self.mark_dirty(cx);
+        }
+        out
     }
 
     pub(crate) fn mark_dirty(&mut self, cx: &mut Context<Self>) {
@@ -2446,13 +2117,15 @@ impl EditorShell {
         let Some(vault) = &self.vault else {
             return;
         };
-        if let Ok(set) = vault.load_style_set(slug) {
-            self.history.record(self.document.clone());
-            self.document.styles = set;
-            self.sync_inspector_widgets(window, cx);
-            self.status_note = Some(format!("Applied vault set '{slug}'"));
-            self.mark_dirty(cx);
+        match vault.load_style_set(slug) {
+            Ok(set) => {
+                self.edit(EditGroup::Discrete, cx, |d| d.apply_style_set(set));
+                self.sync_inspector_widgets(window, cx);
+                self.status_note = Some(format!("Applied vault set '{slug}'"));
+            }
+            Err(e) => self.status_note = Some(format!("Could not load '{slug}': {e}")),
         }
+        cx.notify();
     }
 
     pub(crate) fn load_template(
@@ -2461,10 +2134,11 @@ impl EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.history.record(self.document.clone());
-        let mut replacement = Document::from_template(template);
-        replacement.id.clone_from(&self.document.id);
-        self.document = replacement;
+        self.edit(EditGroup::Discrete, cx, |d| {
+            let mut replacement = Document::from_template(template);
+            replacement.id.clone_from(&d.id);
+            *d = replacement;
+        });
         window.set_window_title(&self.document.title);
         let title = self.document.title.clone();
         self.title_field
@@ -2472,7 +2146,6 @@ impl EditorShell {
         self.set_caret(DocPos::default(), window, cx);
         self.status_note = Some(format!("Loaded {} template", template.label()));
         window.focus(&self.doc_focus, cx);
-        self.mark_dirty(cx);
     }
 
     fn flush_save(&mut self, cx: &mut Context<Self>) {
@@ -2598,71 +2271,20 @@ impl EntityInputHandler for EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let EditTarget::Band { slot, .. } = self.edit_target {
-            self.history.record(self.document.clone());
-            let cur = self.band_caret;
-            let text = self.band_text_mut(slot);
-            let r = range_utf16
-                .map(|u| utf16_range_to_utf8(text, u))
-                .unwrap_or_else(|| {
-                    let c = text.floor_char_boundary(cur.min(text.len()));
-                    c..c
-                });
-            text.replace_range(r.clone(), new_text);
-            self.band_caret = r.start + new_text.len();
-            self.mark_dirty(cx);
-            return;
-        }
-
-        if self.document.blocks.is_empty() {
-            return;
-        }
-        let typing_fmt = self.pending_format.clone();
-        let (start, end) = self.ordered_selection();
-        self.history.record(self.document.clone());
-        let pos = if range_utf16.is_none() && start < end {
-            self.document.delete_doc_range(start, end)
-        } else {
-            self.sel_head
-        };
-
-        let block_id = self.document.blocks[pos.block_idx].id;
-        if matches!(self.document.blocks[pos.block_idx].kind, BlockKind::Table(_)) {
-            let text = self.document.blocks[pos.block_idx].cell_text(pos.cell_idx);
-            let range = range_utf16
-                .map(|r| utf16_range_to_utf8(&text, r))
-                .unwrap_or(pos.offset..pos.offset);
-            if let Ok(caret) =
-                self.document
-                    .replace_table_cell_range(block_id, pos.cell_idx, range, new_text)
-            {
-                self.set_caret(DocPos::cell(pos.block_idx, pos.cell_idx, caret), window, cx);
-                self.mark_dirty(cx);
-            }
-            return;
-        }
-
-        let text = self.document.blocks[pos.block_idx].plain_text();
-        let range = range_utf16
-            .map(|r| utf16_range_to_utf8(&text, r))
-            .or_else(|| self.marked_range.clone())
-            .unwrap_or(pos.offset..pos.offset);
+        let inserted = self.replace_active_text(range_utf16, new_text, cx);
         self.marked_range = None;
-
-        if let Ok(caret) = self.document.replace_range_with_format(
-            block_id,
-            range,
-            new_text,
-            typing_fmt.clone(),
-        ) {
-            self.sel_anchor = DocPos::at(pos.block_idx, caret);
-            self.sel_head = self.sel_anchor;
-            self.preferred_x = None;
-            // Keep pending_format active while continuing to type at this caret!
-            self.pending_format = typing_fmt;
-            self.sync_selected_style_and_widgets(window, cx);
-            self.mark_dirty(cx);
+        match self.edit_target {
+            EditTarget::Band { .. } => self.band_caret = inserted.end,
+            EditTarget::Body => {
+                let caret = DocPos { offset: inserted.end, ..self.sel_head };
+                // Keep the pending typing format while typing continues at this caret.
+                let typing_fmt = self.pending_format.clone();
+                self.set_caret(caret, window, cx);
+                self.pending_format = typing_fmt;
+            }
         }
+        self.caret_reveal = CaretReveal::Pending;
+        cx.notify();
     }
 
     fn replace_and_mark_text_in_range(
@@ -2670,41 +2292,23 @@ impl EntityInputHandler for EditorShell {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
         new_selected_range_utf16: Option<Range<usize>>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.document.blocks.is_empty() || matches!(self.edit_target, EditTarget::Band { .. }) {
-            return;
-        }
-        let typing_fmt = self.pending_format.clone();
-        let (start, end) = self.ordered_selection();
-        let pos = if range_utf16.is_none() && start < end {
-            self.document.delete_doc_range(start, end)
-        } else {
-            self.sel_head
-        };
-        let block_id = self.document.blocks[pos.block_idx].id;
-        let text = self.document.blocks[pos.block_idx].plain_text();
-        let range = range_utf16
-            .map(|r| utf16_range_to_utf8(&text, r))
-            .or_else(|| self.marked_range.clone())
-            .unwrap_or(pos.offset..pos.offset);
-        let r_start = range.start;
-        if let Ok(r_end) =
-            self.document
-                .replace_range_with_format(block_id, range, new_text, typing_fmt)
-        {
-            self.marked_range = (!new_text.is_empty()).then_some(r_start..r_end);
-            if let Some(sel_u16) = new_selected_range_utf16 {
-                let updated = self.document.blocks[pos.block_idx].plain_text();
-                let rel = utf16_range_to_utf8(new_text, sel_u16);
-                self.sel_anchor = DocPos::at(pos.block_idx, (r_start + rel.start).min(updated.len()));
-                self.sel_head = DocPos::at(pos.block_idx, (r_start + rel.end).min(updated.len()));
-            } else {
-                self.set_caret(DocPos::at(pos.block_idx, r_end), window, cx);
+        let inserted = self.replace_active_text(range_utf16, new_text, cx);
+        self.marked_range = (!new_text.is_empty()).then_some(inserted.clone());
+        let sel = new_selected_range_utf16
+            .map(|u| utf16_range_to_utf8(new_text, u))
+            .unwrap_or(new_text.len()..new_text.len());
+        match self.edit_target {
+            EditTarget::Band { .. } => self.band_caret = inserted.start + sel.end,
+            EditTarget::Body => {
+                self.sel_anchor = DocPos { offset: inserted.start + sel.start, ..self.sel_head };
+                self.sel_head = DocPos { offset: inserted.start + sel.end, ..self.sel_head };
             }
-            self.mark_dirty(cx);
         }
+        self.caret_reveal = CaretReveal::Pending;
+        cx.notify();
     }
 
     fn bounds_for_range(
@@ -2822,7 +2426,7 @@ impl EditorShell {
             move |idx, window, cx| {
                 view_ins_grp.update(cx, |s, cx| {
                     if idx == 0 {
-                        s.insert_paragraph_here("body", window, cx);
+                        s.insert_block_here("body", BlockKind::paragraph(""), 0, window, cx);
                     } else {
                         s.insert_page_break(window, cx);
                     }
@@ -2855,8 +2459,8 @@ impl EditorShell {
                 view_obj_grp.update(cx, |s, cx| match idx {
                     0 => s.insert_page_break(window, cx),
                     1 => s.insert_table(window, cx),
-                    2 => s.insert_paragraph_here("quote", window, cx),
-                    3 => s.insert_paragraph_here("heading-2", window, cx),
+                    2 => s.insert_block_here("quote", BlockKind::paragraph(""), 0, window, cx),
+                    3 => s.insert_block_here("heading-2", BlockKind::paragraph(""), 0, window, cx),
                     4 => s.insert_code_block(window, cx),
                     _ => s.insert_divider(window, cx),
                 });
@@ -3647,7 +3251,7 @@ impl Render for EditorShell {
             if !this.document.blocks.is_empty() {
                 this.edit_target = EditTarget::Body;
                 this.sel_anchor = DocPos::default();
-                this.sel_head = this.end_pos_of_block(this.document.blocks.len() - 1);
+                this.sel_head = this.document.end_pos(this.document.blocks.len() - 1);
                 cx.notify();
             }
         }))
@@ -3811,6 +3415,18 @@ impl Render for EditorShell {
     }
 }
 
+fn band_text_mut(doc: &mut Document, slot: BandSlot) -> &mut String {
+    let hf = &mut doc.header_footer;
+    match slot {
+        BandSlot::HeaderLeft => &mut hf.header.left,
+        BandSlot::HeaderCenter => &mut hf.header.center,
+        BandSlot::HeaderRight => &mut hf.header.right,
+        BandSlot::FooterLeft => &mut hf.footer.left,
+        BandSlot::FooterCenter => &mut hf.footer.center,
+        BandSlot::FooterRight => &mut hf.footer.right,
+    }
+}
+
 /// Subtle window control dot (`#282A33` neutral at rest, semantic tint on hover, `0.97` tactile press).
 fn window_dot(
     id: &'static str,
@@ -3872,24 +3488,6 @@ fn window_dot(
                 .hover(move |s| s.bg(tint)),
         )
         .into_any_element()
-}
-
-fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    let clamped = s.floor_char_boundary(idx.min(s.len()));
-    s[..clamped]
-        .char_indices()
-        .next_back()
-        .map(|(i, _)| i)
-        .unwrap_or(0)
-}
-
-fn next_char_boundary(s: &str, idx: usize) -> usize {
-    let clamped = s.floor_char_boundary(idx.min(s.len()));
-    s[clamped..]
-        .chars()
-        .next()
-        .map(|c| clamped + c.len_utf8())
-        .unwrap_or(s.len())
 }
 
 fn utf8_offset_to_utf16(s: &str, utf8: usize) -> usize {

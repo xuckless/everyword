@@ -9,8 +9,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use everyword_core::{
-    Block, BlockKind, CharacterStyle, DocPos, Document, FontWeight, HeaderFooter, ImageVisualKind,
-    InlineRun, StyleDef, StyleId, TextAlign as CoreAlign, highlight_code_line,
+    Block, BlockKind, CharacterStyle, DocPos, FormatFlag, Document, FontWeight, HeaderFooter, ImageVisualKind,
+    InlineRun, StyleDef, TextAlign as CoreAlign, highlight_code_line,
 };
 use parallax::gpui::{
     App, BorderStyle, Bounds, CornerShape, Corners, Edges, Element, ElementId, ElementInputHandler,
@@ -54,6 +54,7 @@ impl FontCatalog {
         ];
         const MONO_CANDIDATES: &[&str] = &[
             "JetBrains Mono",
+            "Source Code Pro",
             "SF Mono",
             "Cascadia Code",
             "Fira Code",
@@ -63,16 +64,33 @@ impl FontCatalog {
         ];
 
         let installed = cx.text_system().all_font_names();
+        let text_system = cx.text_system();
+        // A family only qualifies when its Bold resolves to a different face than its Regular.
+        // Variable fonts (e.g. `NotoSans[wght].ttf`) fail this on Linux today: the text system
+        // loads them at their default instance, so bold text would silently render Regular.
+        let has_real_bold = |name: &str| {
+            let regular = Font {
+                family: SharedString::from(name.to_string()),
+                ..Default::default()
+            };
+            let bold = Font {
+                weight: GpuiFontWeight::BOLD,
+                ..regular.clone()
+            };
+            text_system.resolve_font(&regular) != text_system.resolve_font(&bold)
+        };
         let pick = |candidates: &[&str], fallback: &str| -> SharedString {
-            for &name in candidates {
-                if installed.iter().any(|f| f == name) {
-                    return SharedString::from(name);
-                }
-            }
-            installed
-                .first()
-                .cloned()
-                .map(SharedString::from)
+            let present: Vec<&str> = candidates
+                .iter()
+                .copied()
+                .filter(|name| installed.iter().any(|f| f == name))
+                .collect();
+            present
+                .iter()
+                .find(|name| has_real_bold(name))
+                .or(present.first())
+                .map(|name| SharedString::from(name.to_string()))
+                .or_else(|| installed.first().cloned().map(SharedString::from))
                 .unwrap_or_else(|| SharedString::from(fallback))
         };
 
@@ -703,6 +721,7 @@ impl Element for DocumentCanvas {
         let total_pages = layout.page_count();
         let band_lines = shape_all_band_lines(
             &self.document.header_footer,
+            &self.document.title,
             &self.fonts,
             scale,
             total_pages,
@@ -1115,6 +1134,7 @@ fn paint_band_cells(
 
 fn shape_all_band_lines(
     hf: &HeaderFooter,
+    title: &str,
     fonts: &FontCatalog,
     scale: f32,
     total_pages: usize,
@@ -1148,7 +1168,7 @@ fn shape_all_band_lines(
                 hf.header.right.clone(),
             ]
         } else {
-            hf.header.resolved_cells(page_num, total_pages)
+            hf.header.resolved_cells(page_num, total_pages, title)
         };
         let ftr_texts = if ftr_editing {
             [
@@ -1157,7 +1177,7 @@ fn shape_all_band_lines(
                 hf.footer.right.clone(),
             ]
         } else {
-            hf.footer.resolved_cells(page_num, total_pages)
+            hf.footer.resolved_cells(page_num, total_pages, title)
         };
 
         let shape_cell = |text: String| -> Arc<ShapedLine> {
@@ -1257,13 +1277,7 @@ fn build_document_layout(
     };
 
     let prefixes = doc.resolved_prefixes();
-    let fallback_style = doc
-        .styles
-        .get(&StyleId::new("body"))
-        .cloned()
-        .unwrap_or_else(|| {
-            StyleSet_default_body()
-        });
+    let fallback_style = StyleDef::body();
 
     for (block_idx, (block, prefix)) in doc.blocks.iter().zip(prefixes).enumerate() {
         let style = doc
@@ -1931,7 +1945,7 @@ fn append_styled_runs_for_slice(
         let overlap_end = slice.end.min(run_end);
         if overlap_start < overlap_end {
             let fmt = &run.format;
-            let is_code = fmt.inline_code || fmt.char_style == CharacterStyle::Code;
+            let is_code = fmt.has(FormatFlag::InlineCode);
             let family = if is_code {
                 fonts.mono.clone()
             } else if let Some(custom_fam) = &fmt.font_family {
@@ -1939,8 +1953,12 @@ fn append_styled_runs_for_slice(
             } else {
                 base_family.clone()
             };
-            let bold = fmt.bold || fmt.char_style == CharacterStyle::Strong;
-            let italic = fmt.italic || base_italic || fmt.char_style == CharacterStyle::Emphasis;
+            let bold = fmt.has(FormatFlag::Bold);
+            let italic = base_italic || fmt.has(FormatFlag::Italic);
+            let background_color: Option<Hsla> = fmt
+                .highlight_rgb
+                .or(is_code.then_some(0xf1f5f9))
+                .map(|hex| rgb(hex).into());
             let color: Hsla = if let Some(hex) = fmt.text_rgb {
                 rgb(hex).into()
             } else if fmt.char_style == CharacterStyle::Accent {
@@ -1979,7 +1997,7 @@ fn append_styled_runs_for_slice(
                             ..Default::default()
                         },
                         color,
-                        background_color: is_code.then(|| rgb(0xf1f5f9).into()),
+                        background_color,
                         underline: fmt.underline.then(|| UnderlineStyle {
                             color: Some(color),
                             thickness: px(1.),
@@ -2005,7 +2023,7 @@ fn append_styled_runs_for_slice(
                         ..Default::default()
                     },
                     color,
-                    background_color: is_code.then(|| rgb(0xf1f5f9).into()),
+                    background_color,
                     underline: fmt.underline.then(|| UnderlineStyle {
                         color: Some(color),
                         thickness: px(1.),
@@ -2290,33 +2308,6 @@ fn map_align(align: CoreAlign) -> TextAlign {
         CoreAlign::Center => TextAlign::Center,
         CoreAlign::Right => TextAlign::Right,
     }
-}
-
-#[allow(non_snake_case)]
-fn StyleSet_default_body() -> StyleDef {
-    everyword_core::StyleSet::default_presets()
-        .get(&StyleId::new("body"))
-        .cloned()
-        .unwrap_or(StyleDef {
-            id: StyleId::new("body"),
-            name: "Body".to_string(),
-            built_in: true,
-            font_family: "Serif".to_string(),
-            font_size_pt: 12.5,
-            font_weight: FontWeight::Regular,
-            italic: false,
-            line_height: 1.5,
-            space_before_pt: 0.0,
-            space_after_pt: 8.0,
-            text_rgb: 0x111827,
-            align: CoreAlign::Left,
-            indent_pt: 0.0,
-            list_kind: everyword_core::ListKind::None,
-            drop_cap: false,
-            next_style: None,
-            numbering: None,
-            decoration: Default::default(),
-        })
 }
 
 /// Finds word boundaries around `offset` for double-click word selection.

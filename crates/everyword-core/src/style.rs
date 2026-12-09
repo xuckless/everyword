@@ -42,6 +42,17 @@ pub enum TextAlign {
     Justify,
 }
 
+impl TextAlign {
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+            Self::Justify => "justify",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NumberingFormat {
     Decimal,
@@ -72,6 +83,11 @@ impl ListKind {
         (Self::LowerAlpha, "Lettered (a, b, c)"),
         (Self::CustomStyle, "Style Auto-Number"),
     ];
+
+    /// Whether this kind draws its own bullet or counter marker (as opposed to none or a style rule).
+    pub fn has_marker(self) -> bool {
+        self.format_marker(1).is_some()
+    }
 
     pub fn format_marker(self, index: u32) -> Option<String> {
         match self {
@@ -202,11 +218,21 @@ pub struct StyleDef {
     pub list_kind: ListKind,
     #[serde(default)]
     pub drop_cap: bool,
+    /// Pagination never strands this block at a page bottom away from the block after it.
+    #[serde(default)]
+    pub keep_with_next: bool,
     /// Style automatically applied to the next block created when pressing Enter.
     /// `None` keeps the same style.
     pub next_style: Option<StyleId>,
     pub numbering: Option<AutoNumbering>,
     pub decoration: BlockDecoration,
+}
+
+impl StyleDef {
+    /// The built-in Body style: the fallback for any block whose style is missing.
+    pub fn body() -> Self {
+        BODY_PRESET.to_def()
+    }
 }
 
 /// Named collection of styles that can be shared across documents as a Style Set or Template.
@@ -230,8 +256,64 @@ struct PresetRow {
     indent_pt: f32,
     text_rgb: u32,
     align: TextAlign,
+    keep_with_next: bool,
     next_style: Option<&'static str>,
+    decoration: BlockDecoration,
 }
+
+const NO_DECORATION: BlockDecoration = BlockDecoration {
+    background_rgb: None,
+    left_accent_rgb: None,
+    left_accent_pt: 0.0,
+    border_rgb: None,
+    border_pt: 0.0,
+    padding_pt: 0.0,
+};
+
+impl PresetRow {
+    fn to_def(&self) -> StyleDef {
+        StyleDef {
+            id: StyleId::new(self.id),
+            name: self.name.to_string(),
+            built_in: true,
+            font_family: self.font_family.to_string(),
+            font_size_pt: self.font_size_pt,
+            font_weight: self.font_weight,
+            italic: self.italic,
+            line_height: self.line_height,
+            space_before_pt: self.space_before_pt,
+            space_after_pt: self.space_after_pt,
+            text_rgb: self.text_rgb,
+            align: self.align,
+            indent_pt: self.indent_pt,
+            list_kind: ListKind::None,
+            drop_cap: false,
+            keep_with_next: self.keep_with_next,
+            next_style: self.next_style.map(StyleId::new),
+            numbering: None,
+            decoration: self.decoration.clone(),
+        }
+    }
+}
+
+/// Body is the style every orphaned block falls back to, so it is named on its own.
+const BODY_PRESET: PresetRow = PresetRow {
+    id: "body",
+    name: "Body",
+    font_family: "Serif",
+    font_size_pt: 12.5,
+    font_weight: FontWeight::Regular,
+    italic: false,
+    line_height: 1.5,
+    space_before_pt: 0.0,
+    space_after_pt: 8.0,
+    indent_pt: 0.0,
+    text_rgb: 0x111827,
+    align: TextAlign::Justify,
+    keep_with_next: false,
+    next_style: None,
+    decoration: NO_DECORATION,
+};
 
 // Every default preset style is one row here; add a row to add a preset.
 const DEFAULT_PRESETS: &[PresetRow] = &[
@@ -248,7 +330,9 @@ const DEFAULT_PRESETS: &[PresetRow] = &[
         indent_pt: 0.0,
         text_rgb: 0x111827,
         align: TextAlign::Left,
+        keep_with_next: true,
         next_style: Some("body"),
+        decoration: NO_DECORATION,
     },
     PresetRow {
         id: "heading-1",
@@ -263,7 +347,9 @@ const DEFAULT_PRESETS: &[PresetRow] = &[
         indent_pt: 0.0,
         text_rgb: 0x111827,
         align: TextAlign::Left,
+        keep_with_next: true,
         next_style: Some("body"),
+        decoration: NO_DECORATION,
     },
     PresetRow {
         id: "heading-2",
@@ -278,7 +364,9 @@ const DEFAULT_PRESETS: &[PresetRow] = &[
         indent_pt: 0.0,
         text_rgb: 0x111827,
         align: TextAlign::Left,
+        keep_with_next: true,
         next_style: Some("body"),
+        decoration: NO_DECORATION,
     },
     PresetRow {
         id: "heading-3",
@@ -293,23 +381,11 @@ const DEFAULT_PRESETS: &[PresetRow] = &[
         indent_pt: 0.0,
         text_rgb: 0x1f2937,
         align: TextAlign::Left,
+        keep_with_next: true,
         next_style: Some("body"),
+        decoration: NO_DECORATION,
     },
-    PresetRow {
-        id: "body",
-        name: "Body",
-        font_family: "Serif",
-        font_size_pt: 12.5,
-        font_weight: FontWeight::Regular,
-        italic: false,
-        line_height: 1.5,
-        space_before_pt: 0.0,
-        space_after_pt: 8.0,
-        indent_pt: 0.0,
-        text_rgb: 0x111827,
-        align: TextAlign::Justify,
-        next_style: None,
-    },
+    BODY_PRESET,
     PresetRow {
         id: "quote",
         name: "Quote",
@@ -323,7 +399,14 @@ const DEFAULT_PRESETS: &[PresetRow] = &[
         indent_pt: 18.0,
         text_rgb: 0x374151,
         align: TextAlign::Justify,
+        keep_with_next: false,
         next_style: Some("body"),
+        decoration: BlockDecoration {
+            left_accent_rgb: Some(0x8b6cff),
+            left_accent_pt: 2.5,
+            padding_pt: 6.0,
+            ..NO_DECORATION
+        },
     },
     PresetRow {
         id: "code",
@@ -338,56 +421,25 @@ const DEFAULT_PRESETS: &[PresetRow] = &[
         indent_pt: 0.0,
         text_rgb: 0x111827,
         align: TextAlign::Left,
+        keep_with_next: false,
         next_style: Some("body"),
+        decoration: BlockDecoration {
+            background_rgb: Some(0xf3f3ef),
+            padding_pt: 8.0,
+            ..NO_DECORATION
+        },
     },
 ];
 
 impl StyleSet {
     /// Standard Apple Pages-inspired preset style set.
     pub fn default_presets() -> Self {
-        let mut styles = BTreeMap::new();
-        for row in DEFAULT_PRESETS {
-            let mut decoration = BlockDecoration::default();
-            if row.id == "quote" {
-                decoration.left_accent_rgb = Some(0x8b6cff);
-                decoration.left_accent_pt = 2.5;
-                decoration.padding_pt = 6.0;
-            } else if row.id == "code" {
-                decoration.background_rgb = Some(0xf3f3ef);
-                decoration.border_rgb = None;
-                decoration.border_pt = 0.0;
-                decoration.padding_pt = 8.0;
-            }
-
-            let id = StyleId::new(row.id);
-            styles.insert(
-                id.clone(),
-                StyleDef {
-                    id,
-                    name: row.name.to_string(),
-                    built_in: true,
-                    font_family: row.font_family.to_string(),
-                    font_size_pt: row.font_size_pt,
-                    font_weight: row.font_weight,
-                    italic: row.italic,
-                    line_height: row.line_height,
-                    space_before_pt: row.space_before_pt,
-                    space_after_pt: row.space_after_pt,
-                    text_rgb: row.text_rgb,
-                    align: row.align,
-                    indent_pt: row.indent_pt,
-                    list_kind: ListKind::None,
-                    drop_cap: false,
-                    next_style: row.next_style.map(StyleId::new),
-                    numbering: None,
-                    decoration,
-                },
-            );
-        }
-
         Self {
             name: "Default".to_string(),
-            styles,
+            styles: DEFAULT_PRESETS
+                .iter()
+                .map(|row| (StyleId::new(row.id), row.to_def()))
+                .collect(),
         }
     }
 
@@ -413,6 +465,7 @@ impl StyleSet {
             indent_pt: 0.0,
             list_kind: ListKind::CustomStyle,
             drop_cap: false,
+            keep_with_next: true,
             next_style: Some(StyleId::new("answer")),
             numbering: Some(AutoNumbering {
                 counter: "question".to_string(),
@@ -440,6 +493,7 @@ impl StyleSet {
             indent_pt: 0.0,
             list_kind: ListKind::None,
             drop_cap: false,
+            keep_with_next: false,
             next_style: Some(StyleId::new("question")),
             numbering: None,
             decoration: BlockDecoration::default(),
@@ -470,6 +524,7 @@ impl StyleSet {
             indent_pt: 0.0,
             list_kind: ListKind::CustomStyle,
             drop_cap: false,
+            keep_with_next: false,
             next_style: Some(StyleId::new("body")),
             numbering: Some(AutoNumbering {
                 counter: "step".to_string(),
@@ -497,6 +552,7 @@ impl StyleSet {
             indent_pt: 0.0,
             list_kind: ListKind::None,
             drop_cap: false,
+            keep_with_next: false,
             next_style: Some(StyleId::new("body")),
             numbering: None,
             decoration: BlockDecoration {
@@ -533,6 +589,7 @@ impl StyleSet {
             indent_pt: 0.0,
             list_kind: ListKind::CustomStyle,
             drop_cap: false,
+            keep_with_next: false,
             next_style: Some(StyleId::new("action-item")),
             numbering: Some(AutoNumbering {
                 counter: "action".to_string(),

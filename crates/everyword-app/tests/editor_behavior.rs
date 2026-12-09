@@ -232,7 +232,7 @@ fn bullet_lists_table_cells_headers_and_image_staging_end_to_end(cx: &mut TestAp
     vcx.simulate_input(" — Lab");
     vcx.simulate_keystrokes("enter");
     shell.read_with(vcx, |s, _| {
-        assert!(s.document().header_footer.header.left.ends_with(" — Lab"));
+        assert!(s.document().header_footer.header.left.ends_with(" — Lab"), "{:?}", s.document().header_footer.header.left);
     });
 
     // 4. Predictable Image Staging: oversized 800x460 schematic reports NotEnoughSpace, ShrinkToFit resolves, Commit inserts!

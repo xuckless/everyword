@@ -2,17 +2,22 @@
 //! predictable image placement for `everyword`. No UI or filesystem I/O belongs in this crate.
 
 pub mod document;
+pub mod editing;
+pub mod export;
 pub mod history;
 pub mod image;
+pub mod search;
 pub mod style;
 pub mod syntax;
 
 pub use document::{
     Block, BlockId, BlockKind, CodeBlock, DocPos, Document, FormatFlag, HeaderFooter, ImageBlock,
-    InlineRun, Margins, PageSetup, TableBlock, TemplateKind, TextFormat, ThreeColumnBand,
+    BAND_FIELDS, InlineRun, Margins, PageSetup, TableBlock, TemplateKind, TextFormat, ThreeColumnBand,
     next_word_boundary, prev_word_boundary,
 };
-pub use history::EditHistory;
+pub use editing::{DeleteUnit, next_char_boundary, prev_char_boundary};
+pub use export::ExportFormat;
+pub use history::{EditGroup, EditHistory};
 pub use image::{
     FitOutcome, ImageDimensions, ImageStagingEvent, ImageStagingState, ImageVisualKind,
     SpaceBudget, check_image_fit, transition_image_staging,
@@ -21,6 +26,7 @@ pub use style::{
     AutoNumbering, BlockDecoration, CharacterStyle, FontWeight, ListKind, NumberingFormat,
     StyleDef, StyleId, StyleSet, TextAlign,
 };
+pub use search::{FindMatch, FindOptions, find_all, replace_all, replace_match};
 pub use syntax::{SyntaxKind, highlight_code_line};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
