@@ -154,11 +154,12 @@ fn accessibility_tree_exposes_pages_toolbar_and_inspector_controls(cx: &mut Test
 
     for expected in [
         "Close window",
-        "Insert and stage figure",
-        "Choose paragraph style",
-        "Format inspector tabs",
+        "Stage a figure",
+        "Paragraph style",
+        "Inspector",
         "Font size in points",
         "Paragraph alignment",
+        "Text colour",
     ] {
         assert!(
             all_labels.iter().any(|l| l.contains(expected)),
@@ -179,21 +180,25 @@ fn accessibility_tree_exposes_pages_toolbar_and_inspector_controls(cx: &mut Test
             .flat_map(|u| u.nodes.iter())
             .any(|(_, n)| n.role() == role && n.label().is_some_and(|l| l.contains(label)))
     };
-    assert!(named(vcx, Role::CheckBox, "Drop Cap"), "Drop Cap is a named checkbox");
-    vcx.update(|_, cx| {
-        shell.update(cx, |s, cx| {
-            s.format_tab = everyword_app::FormatTab::More;
-            cx.notify();
-        })
-    });
-    vcx.update(|window, cx| window.draw(cx).clear(cx));
-    for label in ["Keep with next", "Auto-numbering", "Left accent bar", "Tinted surface", "Outline"] {
-        assert!(named(vcx, Role::Switch, label), "'{label}' is a named switch on the More tab");
+    for (tab, labels) in [
+        (everyword_app::FormatTab::Layout, &["Accent bar", "Tinted surface", "Outline", "Drop cap"][..]),
+        (everyword_app::FormatTab::More, &["Keep with next", "Number each"][..]),
+    ] {
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.format_tab = tab;
+                cx.notify();
+            })
+        });
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        for label in labels {
+            assert!(named(vcx, Role::Switch, label), "'{label}' is a named switch on the {tab:?} tab");
+        }
     }
 }
 
 #[test]
-fn custom_wgsl_frost_and_stage_shaders_compile_and_floating_stage_clears_islands() {
+fn glass_shader_compiles_and_fit_keeps_the_page_clear_of_the_docked_glass() {
     let platform =
         parallax::platform::current_platform(true).expect("headless platform available");
     let mut hcx = HeadlessAppContext::new(platform.text_system());
@@ -209,14 +214,7 @@ fn custom_wgsl_frost_and_stage_shaders_compile_and_floating_stage_clears_islands
             .try_global::<RegisteredShaders>()
             .copied()
             .unwrap_or_default();
-        assert!(
-            shaders.frost.is_some(),
-            "WUBBLE_FROST_WGSL must pass Naga WGSL/MSL/HLSL validation"
-        );
-        assert!(
-            shaders.stage.is_some(),
-            "STUDIO_STAGE_WGSL must pass Naga WGSL/MSL/HLSL validation"
-        );
+        assert!(shaders.glass.is_some(), "GLASS_WGSL must pass Naga WGSL/MSL/HLSL validation");
     });
 
     let mut shell_slot = None;
@@ -242,18 +240,22 @@ fn custom_wgsl_frost_and_stage_shaders_compile_and_floating_stage_clears_islands
 
         let layout = s.doc_layout();
         let page0 = &layout.pages[0];
-        // Page 1 top clears the floating 48px Command Bar (`top: 12, h: 48` -> `bottom: 60px`),
-        // and Page 1 right edge clears the floating 304px Inspector (`1280 - 304 - 12 = 964px`).
+        // Page 1 starts a top pad under the docked bar, and Fit keeps it a gutter from the docked
+        // navigator and inspector.
         assert!(
-            page0.sheet_bounds.origin.y.as_f32() >= Grid::INSPECTOR_TOP,
-            "Page 1 top ({}) must clear floating Command Bar",
+            page0.sheet_bounds.origin.y.as_f32() >= Grid::CANVAS_TOP_PAD,
+            "Page 1 top ({}) must clear the docked bar",
             page0.sheet_bounds.origin.y.as_f32()
         );
-        let sheet_right =
-            page0.sheet_bounds.origin.x.as_f32() + page0.sheet_bounds.size.width.as_f32();
+        let sheet_left = page0.sheet_bounds.origin.x.as_f32();
+        let sheet_right = sheet_left + page0.sheet_bounds.size.width.as_f32();
         assert!(
-            sheet_right <= 1280.0 - Grid::INSPECTOR_DEFAULT_W - Grid::CHROME_MARGIN + 1.0,
-            "Page 1 right edge ({sheet_right}) must clear floating 304px Inspector"
+            sheet_left >= Grid::NAV_W + Grid::PAGE_GUTTER - 1.0,
+            "Page 1 left edge ({sheet_left}) must clear the docked navigator"
+        );
+        assert!(
+            sheet_right <= 1280.0 - Grid::INSPECTOR_DEFAULT_W - Grid::PAGE_GUTTER + 1.0,
+            "Page 1 right edge ({sheet_right}) must clear the docked inspector"
         );
 
         // Verify soft-wrapped Body rows have exact right-margin flush justification (`<= 1.2px` tolerance)
@@ -368,7 +370,7 @@ fn pagination_keeps_headings_with_next_and_prevents_widows_and_orphans() {
         let _ = hcx.update_window(win.into(), |_, window, cx| {
             let fonts = FontCatalog::resolve(cx);
             let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(900.)));
-            let layout = build_document_layout(&doc, &fonts, 1.0, px(0.), bounds, window);
+            let layout = build_document_layout(&doc, &fonts, 1.0, (px(0.), px(0.)), bounds, window);
             let rows_of = |block: usize| layout.rows.iter().filter(move |r| r.block_idx == block);
             for block in heading + 1..doc.blocks.len() {
                 let pages: Vec<usize> = rows_of(block).map(|r| r.page_idx).collect();
@@ -414,7 +416,7 @@ fn table_cells_wrap_and_the_caret_walks_their_lines() {
     let _ = hcx.update_window(win.into(), |_, window, cx| {
         let fonts = FontCatalog::resolve(cx);
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(900.)));
-        let layout = build_document_layout(&doc, &fonts, 1.0, px(0.), bounds, window);
+        let layout = build_document_layout(&doc, &fonts, 1.0, (px(0.), px(0.)), bounds, window);
         let rows: Vec<_> = layout.rows.iter().filter(|r| r.block_idx == tb).collect();
         assert_eq!(rows.len(), 3, "one visual row per table row");
         let cols = match &rows[1].kind {

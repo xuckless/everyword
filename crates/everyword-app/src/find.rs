@@ -36,16 +36,14 @@ pub(crate) fn new_field(id: &'static str, placeholder: &'static str, cx: &mut Ap
         TextField::new(id, cx)
             .placeholder(placeholder)
             .part(TextFieldPart::Field, |s| {
-                s.bg(rgb(ChromeColors::CONTROL_BG))
-                    .rounded(px(Grid::CONTROL_RADIUS))
-                    .px(px(8.))
-                    .h(px(Grid::CONTROL_H))
+                s.bg(Veil::at(Veil::WELL)).rounded(px(Grid::CONTROL_RADIUS)).px(px(Grid::U * 2.)).h(px(Grid::CONTROL_H))
             })
-            .part(TextFieldPart::Input, |s| {
-                s.text_size(px(13.)).text_color(rgb(ChromeColors::FOREGROUND))
-            })
+            .part(TextFieldPart::Input, |s| s.text_size(px(Grid::TEXT_LABEL)).text_color(rgb(ChromeColors::INK)))
     })
 }
+
+/// The find bar's width (`100u`).
+const FIND_W: f32 = Grid::U * 100.;
 
 impl EditorShell {
     pub(crate) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -134,34 +132,25 @@ impl EditorShell {
         cx.notify();
     }
 
+    /// Find and replace, on floating glass under the bar.
     pub(crate) fn render_find_bar(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let FindState::Open { matches, current } = &self.find else {
             return None;
         };
-        let muted: Hsla = rgb(ChromeColors::MUTED_FG).into();
-        let fg: Hsla = rgb(ChromeColors::FOREGROUND).into();
         let count = match (current, matches.len()) {
             (_, 0) if self.find_query.is_empty() => String::new(),
             (_, 0) => "No matches".to_string(),
             (Some(i), n) => format!("{} of {n}", i + 1),
             (None, n) => format!("{n} matches"),
         };
-        // Glyph buttons are square; worded buttons size to their label.
-        let small_button = |id: &'static str, label: &'static str, a11y: &'static str| {
-            Button::new(id)
-                .h(px(Grid::CONTROL_H))
-                .when(label.chars().count() <= 2, |b| b.w(px(Grid::CONTROL_H)))
-                .px(px(6.))
-                .variant(ButtonVariant::Secondary)
-                .accessibility_label(a11y)
-                .child(div().text_size(px(12.)).text_color(fg).child(label))
-        };
         let toggles = OPTION_TOGGLES.iter().map(|toggle| {
             let mut options = self.find_options;
             let on = *(toggle.flag)(&mut options);
             let flag = toggle.flag;
-            small_button(toggle.id, toggle.glyph, toggle.label)
-                .variant(if on { ButtonVariant::Primary } else { ButtonVariant::Secondary })
+            Btn::new(toggle.id, Kind::Well)
+                .content(div().text_size(px(Grid::TEXT_SMALL)).child(toggle.glyph))
+                .title(toggle.label)
+                .on(on)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     let flag = flag(&mut this.find_options);
                     *flag = !*flag;
@@ -169,17 +158,16 @@ impl EditorShell {
                     this.select_current_match(window, cx);
                 }))
         });
-        let field_row = |field: &Entity<TextField>| div().flex_1().min_w(px(160.)).child(field.clone());
+        let field = |field: &Entity<TextField>| div().flex_1().min_w_0().child(field.clone());
         Some(
-            apply_frost_glass(continuous(div(), Grid::MENU_RADIUS), cx, 24.0, 0.35)
+            float_glass(div(), cx, Grid::MENU_RADIUS)
                 .id("find-bar")
-                .w(px(480.))
-                .p(px(8.))
+                .aria_label("Find and replace")
+                .w(px(FIND_W))
+                .p(px(Grid::U))
                 .flex()
                 .flex_col()
-                .gap(px(6.))
-                .border_1()
-                .border_color(rgb(ChromeColors::BORDER))
+                .gap(px(Grid::U))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
                         cx.stop_propagation();
@@ -190,35 +178,38 @@ impl EditorShell {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(4.))
-                        .child(field_row(&self.find_field))
-                        .child(div().flex_shrink_0().text_size(px(12.)).text_color(muted).child(count))
-                        .child(small_button("find-prev", "‹", "Previous match").on_click(cx.listener(
-                            |this, _: &ClickEvent, window, cx| this.step_find(false, window, cx),
-                        )))
-                        .child(small_button("find-next", "›", "Next match").on_click(cx.listener(
-                            |this, _: &ClickEvent, window, cx| this.step_find(true, window, cx),
-                        )))
+                        .gap(px(2.))
+                        .child(field(&self.find_field))
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(Grid::U * 2.))
+                                .text_size(px(Grid::TEXT_SMALL))
+                                .text_color(rgb(ChromeColors::INK2))
+                                .child(count),
+                        )
+                        .child(Btn::new("find-prev", Kind::Ghost).icon(IconGlyph::Previous).title("Previous match").on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| this.step_find(false, window, cx)),
+                        ))
+                        .child(Btn::new("find-next", Kind::Ghost).icon(IconGlyph::Next).title("Next match").on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| this.step_find(true, window, cx)),
+                        ))
                         .children(toggles)
-                        .child(small_button("find-close", "✕", "Close find").on_click(cx.listener(
-                            |this, _: &ClickEvent, window, cx| this.close_find(window, cx),
-                        ))),
+                        .child(Btn::new("find-close", Kind::Ghost).icon(IconGlyph::Close).title("Close find").on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| this.close_find(window, cx)),
+                        )),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
-                        .child(field_row(&self.replace_field))
-                        .child(small_button("find-replace", "Replace", "Replace match").on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.replace_current_match(window, cx)
-                            }),
+                        .gap(px(Grid::U))
+                        .child(field(&self.replace_field))
+                        .child(Btn::new("find-replace", Kind::Well).label("Replace").title("Replace match").on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| this.replace_current_match(window, cx)),
                         ))
-                        .child(small_button("find-replace-all", "All", "Replace all matches").on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.replace_all_matches(window, cx)
-                            }),
+                        .child(Btn::new("find-replace-all", Kind::Well).label("All").title("Replace all matches").on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| this.replace_all_matches(window, cx)),
                         )),
                 ),
         )

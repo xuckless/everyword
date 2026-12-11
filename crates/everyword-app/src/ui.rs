@@ -1,0 +1,718 @@
+//! The design's widget types (`ui.tsx`), the vocabulary every surface is built from: a feature the
+//! design does not draw still uses these. Each is a Parallax widget restyled by the theme (`theme.rs`),
+//! except the slider, which the design draws in ink rather than the primary violet.
+//!
+//! - [`Btn`]: `primary`, `well` or `ghost`; bar (32px) or control (28px) size; `on`; icon and label.
+//! - [`Seg`]: a segmented control whose thumb slides and stretches.
+//! - [`select`], [`stepper`], [`toggle`]: the themed select, spin button and generic switch.
+//! - [`Slider`]: follows the pointer 1:1 while held; its knob stretches as it travels.
+//! - [`Swatches`], [`Tile`], [`FitStatus`]: colour wells, figure tiles, the fit check's dot and words.
+//! - [`row`], [`col`], [`cols`], [`group`], [`pair`], [`section`], [`swap`]: the inspector's layout.
+
+use std::rc::Rc;
+
+use parallax::gpui::{
+    AnyElement, App, Bounds, ClickEvent, Div, ElementId, Hsla, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderOnce, Role, SharedString, Window,
+    canvas, div, point, prelude::*, px, rgb,
+};
+use parallax::motion::chain::ScaleEffect;
+use parallax::motion::{AnimateExt as _, Chain as _, Controlled as _, ImplicitExt as _, Presence};
+use parallax::widgets::{
+    Button, ButtonVariant, ControlSize, SegmentItem, SegmentedControl, SegmentedPart, Select, SelectState,
+    SpinButton, SpinButtonState, generic,
+};
+
+use crate::icons::{IconGlyph, glyph};
+use crate::motion::{
+    EASE_OUT, HOVER_MS, KNOB_STRETCH, PRESS_MS, PRESS_SCALE, overlap_in, overlap_out, timing,
+};
+use crate::theme::{ChromeColors, Grid, Veil};
+
+type Handler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+/// A callback that receives the value a control was set to.
+type OnValue<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
+
+/// `Btn`'s `kind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Primary,
+    Well,
+    Ghost,
+}
+
+/// A control's size: the inspector's and floating glass's 28px, or the bar's 32px.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Size {
+    Control,
+    Bar,
+}
+
+impl Size {
+    pub const fn height(self) -> f32 {
+        match self {
+            Self::Control => Grid::CONTROL_H,
+            Self::Bar => Grid::CONTROL_BAR_H,
+        }
+    }
+
+    const fn control(self) -> ControlSize {
+        match self {
+            Self::Control => ControlSize::Small,
+            Self::Bar => ControlSize::Medium,
+        }
+    }
+}
+
+/// `ui.tsx`'s `Btn`: icon and/or label, square when it has no label, `on` when it stands for a state
+/// that is on. Scales to 0.97 while pressed.
+#[derive(IntoElement)]
+pub struct Btn {
+    id: SharedString,
+    kind: Kind,
+    size: Size,
+    icon: Option<IconGlyph>,
+    label: Option<SharedString>,
+    content: Option<AnyElement>,
+    title: Option<SharedString>,
+    on: bool,
+    disabled: bool,
+    wide: bool,
+    on_click: Option<Handler>,
+}
+
+impl Btn {
+    pub fn new(id: impl Into<SharedString>, kind: Kind) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            size: Size::Control,
+            icon: None,
+            label: None,
+            content: None,
+            title: None,
+            on: false,
+            disabled: false,
+            wide: false,
+            on_click: None,
+        }
+    }
+
+    pub fn bar(mut self) -> Self {
+        self.size = Size::Bar;
+        self
+    }
+
+    pub fn icon(mut self, icon: IconGlyph) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Drawn in place of a label: a glyph in the document's own type, such as the italic `I`.
+    pub fn content(mut self, content: impl IntoElement) -> Self {
+        self.content = Some(content.into_any_element());
+        self
+    }
+
+    /// The accessible name (and the label's, when the button shows none).
+    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub fn on(mut self, on: bool) -> Self {
+        self.on = on;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn wide(mut self) -> Self {
+        self.wide = true;
+        self
+    }
+
+    pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.on_click = Some(Rc::new(f));
+        self
+    }
+}
+
+impl Btn {
+    /// The configured Parallax button, without the press scale: a menu's trigger.
+    pub fn into_button(self) -> Button {
+        let square = self.label.is_none() && self.content.is_none();
+        let name = self.title.clone().or_else(|| self.label.clone()).unwrap_or_default();
+        let variant = match self.kind {
+            Kind::Primary => ButtonVariant::Primary,
+            Kind::Well => ButtonVariant::Secondary,
+            Kind::Ghost => ButtonVariant::Ghost,
+        };
+        Button::new(ElementId::Name(self.id))
+            .variant(variant)
+            .size(self.size.control())
+            .selected(self.on)
+            .disabled(self.disabled)
+            .accessibility_label(name)
+            .when_some(self.icon, |b, g| b.icon(glyph(g)))
+            .when_some(self.label, |b, label| b.label(label))
+            .when_some(self.content, |b, c| b.child(c))
+            .when(square, |b| b.w(px(self.size.height())).px(px(0.)))
+            .when(self.wide, |b| b.w_full())
+            .when_some(self.on_click, |b, f| b.on_click(move |e, w, cx| f(e, w, cx)))
+    }
+}
+
+impl RenderOnce for Btn {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (id, disabled, wide) = (self.id.clone(), self.disabled, self.wide);
+        pressable(id, disabled, self.into_button(), window, cx).when(wide, |d| d.w_full())
+    }
+}
+
+/// `:active { scale: 0.97 }`: `child` scales while the pointer holds it.
+pub fn pressable(
+    id: SharedString,
+    disabled: bool,
+    child: impl IntoElement + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let held = window.use_keyed_state(SharedString::from(format!("{id}-held")), cx, |_, _| false);
+    let pressed = *held.read(cx) && !disabled;
+    let set = move |to: bool| {
+        let held = held.clone();
+        move |_: &MouseUpEvent, _: &mut Window, cx: &mut App| held.update(cx, |h, cx| {
+            *h = to;
+            cx.notify();
+        })
+    };
+    let down = set(true);
+    div()
+        .flex()
+        .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, w, cx| down(&MouseUpEvent::default(), w, cx))
+        .on_mouse_up(MouseButton::Left, set(false))
+        .on_mouse_up_out(MouseButton::Left, set(false))
+        .child(
+            child
+                .animate(SharedString::from(format!("{id}-press")))
+                .add_effect(ScaleEffect { begin: 1.0, end: PRESS_SCALE, alignment: point(0.5, 0.5) })
+                .duration(std::time::Duration::from_millis(PRESS_MS))
+                .curve(EASE_OUT)
+                .target(if pressed { 1.0 } else { 0.0 }),
+        )
+}
+
+/// `ui.tsx`'s `Seg`: one choice of a few; `None` shows no thumb. Clicking the chosen item calls
+/// `on_deselect` when given (the bar's inspector switch closes the inspector that way).
+pub struct Seg {
+    id: SharedString,
+    label: SharedString,
+    items: Vec<(SharedString, Option<IconGlyph>)>,
+    selected: Option<usize>,
+    size: Size,
+    hide_text: bool,
+    on_change: Option<OnValue<usize>>,
+    on_deselect: Option<OnValue<()>>,
+}
+
+impl Seg {
+    pub fn new(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        items: impl IntoIterator<Item = (impl Into<SharedString>, Option<IconGlyph>)>,
+        selected: Option<usize>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            items: items.into_iter().map(|(l, g)| (l.into(), g)).collect(),
+            selected,
+            size: Size::Control,
+            hide_text: false,
+            on_change: None,
+            on_deselect: None,
+        }
+    }
+
+    pub fn bar(mut self) -> Self {
+        self.size = Size::Bar;
+        self
+    }
+
+    pub fn hide_text(mut self, hide: bool) -> Self {
+        self.hide_text = hide;
+        self
+    }
+
+    pub fn on_change(mut self, f: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
+        self.on_change = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_deselect(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_deselect = Some(Rc::new(move |(), w, cx| f(w, cx)));
+        self
+    }
+
+    /// The control, as wide as its items (`hug`) or as its column (`wide`).
+    pub fn build(self, wide: bool) -> SegmentedControl {
+        let h = self.size.height();
+        let id = self.id.clone();
+        let segments = self.items.into_iter().enumerate().map(|(ix, (label, icon))| {
+            let chosen = self.selected == Some(ix);
+            let text = (!self.hide_text).then(|| div().child(label.clone()));
+            let content = div()
+                .id(SharedString::from(format!("{id}-content-{ix}")))
+                .flex()
+                .items_center()
+                .gap(px(Grid::U * 1.5))
+                .children(icon.map(glyph))
+                .children(text)
+                .when_some(self.on_deselect.clone().filter(|_| chosen), |d, f| {
+                    d.on_click(move |_, w, cx| f((), w, cx))
+                });
+            SegmentItem::new(label).content(content)
+        });
+        SegmentedControl::new(self.id)
+            .segments(segments)
+            .selected(self.selected)
+            .accessibility_label(self.label)
+            .part(SegmentedPart::Track, move |s| s.h(px(h)))
+            .part(SegmentedPart::Segment, move |s| s.h(px(h - 4.)))
+            .when(wide, |s| s.w_full())
+            .when_some(self.on_change, |s, f| s.on_change(move |ix, w, cx| f(ix, w, cx)))
+    }
+}
+
+/// `ui.tsx`'s `Select`: the themed select at the control size.
+pub fn select(id: &'static str, state: &parallax::gpui::Entity<SelectState>, label: &'static str) -> Select {
+    Select::new(id, state).w_full().size(ControlSize::Small).label(label).accessibility_id(id)
+}
+
+/// `ui.tsx`'s `Stepper`: − value + in one well; the value can be typed.
+pub fn stepper(
+    id: &'static str,
+    state: &parallax::gpui::Entity<SpinButtonState>,
+    label: impl Into<SharedString>,
+) -> SpinButton {
+    SpinButton::new(id, state).w_full().accessibility_label(label)
+}
+
+/// `ui.tsx`'s `Row` with a `Toggle`: the label left, the switch at the row's end.
+pub fn toggle(
+    id: impl Into<ElementId>,
+    on: bool,
+    label: &'static str,
+    on_change: impl Fn(bool, &mut Window, &mut App) + 'static,
+) -> generic::Switch {
+    generic::Switch::new(id, on).label(label).on_change(move |on, w, cx| on_change(*on, w, cx))
+}
+
+/// The slider's pointer, while it is held.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Hold {
+    #[default]
+    Free,
+    Held,
+}
+
+#[derive(Default)]
+struct SliderState {
+    bounds: Option<Bounds<Pixels>>,
+    hold: Hold,
+}
+
+/// `ui.tsx`'s `Slider`: an ink fill on a veil track; the knob follows the pointer 1:1 while held and
+/// stretches along its travel while it moves. Arrow keys step by 8.
+#[derive(IntoElement)]
+pub struct Slider {
+    id: SharedString,
+    value: f32,
+    min: f32,
+    max: f32,
+    label: SharedString,
+    on_change: OnValue<f32>,
+}
+
+impl Slider {
+    /// `KEY_STEP`: an arrow key's step.
+    const KEY_STEP: f32 = 8.0;
+
+    pub fn new(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        value: f32,
+        (min, max): (f32, f32),
+        on_change: impl Fn(f32, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self { id: id.into(), value, min, max, label: label.into(), on_change: Rc::new(on_change) }
+    }
+}
+
+impl RenderOnce for Slider {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(self.id.clone(), cx, |_, _| SliderState::default());
+        let focus = window.use_keyed_state(SharedString::from(format!("{}-focus", self.id)), cx, |_, cx| {
+            cx.focus_handle()
+        });
+        let focus = focus.read(cx).clone();
+        let held = state.read(cx).hold == Hold::Held;
+        let stretch = window.animated(
+            SharedString::from(format!("{}-stretch", self.id)),
+            if held { 1. + KNOB_STRETCH } else { 1. },
+            timing(HOVER_MS, EASE_OUT),
+            cx,
+        );
+        let (min, max) = (self.min, self.max.max(self.min + 1.));
+        let f = ((self.value - min) / (max - min)).clamp(0., 1.);
+        let at = move |x: Pixels, b: Bounds<Pixels>| {
+            (min + ((x - b.left()) / b.size.width).clamp(0., 1.) * (max - min)).round()
+        };
+        let knob = Grid::SLIDER_KNOB;
+        let (ink, ink_2): (Hsla, Hsla) = (rgb(ChromeColors::INK).into(), rgb(ChromeColors::INK2).into());
+        let rail = |w: parallax::gpui::DefiniteLength, color: Hsla| {
+            div()
+                .absolute()
+                .left_0()
+                .top(px((Grid::U * 5. - Grid::SLIDER_TRACK) / 2.))
+                .h(px(Grid::SLIDER_TRACK))
+                .w(w)
+                .rounded(px(Grid::SLIDER_TRACK))
+                .bg(color)
+        };
+        let (on_down, on_drag, on_key) = (self.on_change.clone(), self.on_change.clone(), self.on_change);
+        let (down_state, paint_state) = (state.clone(), state.clone());
+        let value = self.value;
+        div()
+            .id(self.id.clone())
+            .role(Role::Slider)
+            .aria_label(self.label)
+            .track_focus(&focus)
+            .relative()
+            .h(px(Grid::U * 5.))
+            .mx(px(knob / 2.))
+            .cursor_pointer()
+            .on_key_down(move |e: &KeyDownEvent, w, cx| {
+                let step = match e.keystroke.key.as_str() {
+                    "left" => -Self::KEY_STEP,
+                    "right" => Self::KEY_STEP,
+                    _ => return,
+                };
+                on_key((value + step).clamp(min, max), w, cx);
+            })
+            .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, w, cx| {
+                let Some(b) = down_state.read(cx).bounds else { return };
+                down_state.update(cx, |s, cx| {
+                    s.hold = Hold::Held;
+                    cx.notify();
+                });
+                on_down(at(e.position.x, b), w, cx);
+            })
+            .child(rail(parallax::gpui::relative(1.), Veil::at(Veil::THUMB)))
+            .child(rail(parallax::gpui::relative(f), ink_2))
+            .child(
+                div()
+                    .absolute()
+                    .top(px((Grid::U * 5. - knob) / 2.))
+                    .left(parallax::gpui::relative(f))
+                    .ml(px(-knob * stretch / 2.))
+                    .w(px(knob * stretch))
+                    .h(px(knob))
+                    .rounded_full()
+                    .bg(ink),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, cx| state.update(cx, |s, _| s.bounds = Some(bounds)),
+                    move |_, _, window, cx| {
+                        if paint_state.read(cx).hold != Hold::Held {
+                            return;
+                        }
+                        let (moved, released) = (paint_state.clone(), paint_state.clone());
+                        let on_drag = on_drag.clone();
+                        window.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
+                            let Some(b) = moved.read(cx).bounds else { return };
+                            if phase.bubble() && e.dragging() {
+                                on_drag(at(e.position.x, b), w, cx);
+                            }
+                        });
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase.bubble() {
+                                released.update(cx, |s, cx| {
+                                    s.hold = Hold::Free;
+                                    cx.notify();
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+    }
+}
+
+/// `.swatches`: a row of colour wells, one ringed in violet when chosen (`None` is "no colour").
+#[derive(IntoElement)]
+pub struct Swatches {
+    id: SharedString,
+    label: SharedString,
+    colors: Vec<Option<u32>>,
+    chosen: Option<Option<u32>>,
+    on_pick: OnValue<Option<u32>>,
+}
+
+impl Swatches {
+    pub fn new(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        colors: impl IntoIterator<Item = Option<u32>>,
+        chosen: Option<Option<u32>>,
+        on_pick: impl Fn(Option<u32>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            colors: colors.into_iter().collect(),
+            chosen,
+            on_pick: Rc::new(on_pick),
+        }
+    }
+}
+
+impl RenderOnce for Swatches {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let ring = 2. + 1.5;
+        let wells: Vec<Div> = self
+            .colors
+            .into_iter()
+            .enumerate()
+            .map(|(ix, color)| {
+                let on = self.chosen == Some(color);
+                let pick = self.on_pick.clone();
+                let id = SharedString::from(format!("{}-{ix}", self.id));
+                let well = div()
+                    .id(id.clone())
+                    .role(Role::RadioButton)
+                    .aria_label(match color {
+                        Some(hex) => SharedString::from(format!("#{hex:06X}")),
+                        None => "None".into(),
+                    })
+                    .aria_selected(on)
+                    .relative()
+                    .size(px(Grid::SWATCH))
+                    .rounded(px(Grid::INNER_RADIUS))
+                    .cursor_pointer()
+                    .map(|d| match color {
+                        Some(hex) => d.bg(rgb(hex)),
+                        // No colour: a well with a slash across it.
+                        None => d.bg(Veil::at(Veil::WELL)).flex().items_center().justify_center().child(
+                            glyph(IconGlyph::Close).size(px(Grid::ICON * 0.75)),
+                        ),
+                    })
+                    .when(on, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(-ring))
+                                .left(px(-ring))
+                                .size(px(Grid::SWATCH + ring * 2.))
+                                .rounded(px(Grid::INNER_RADIUS + ring))
+                                .border(px(1.5))
+                                .border_color(rgb(ChromeColors::VIOLET)),
+                        )
+                    })
+                    .on_click(move |_, w, cx| pick(color, w, cx));
+                pressable(id, false, well, window, cx)
+            })
+            .collect();
+        div()
+            .id(self.id)
+            .role(Role::RadioGroup)
+            .aria_label(self.label)
+            .flex()
+            .justify_between()
+            .py(px(Grid::U))
+            .px(px(2.))
+            .text_color(rgb(ChromeColors::INK2))
+            .children(wells)
+    }
+}
+
+/// `.tile`: a well with a drawing on paper and a small label; violet when chosen.
+#[derive(IntoElement)]
+pub struct Tile {
+    id: SharedString,
+    label: SharedString,
+    on: bool,
+    paper: AnyElement,
+    on_click: Handler,
+}
+
+impl Tile {
+    pub fn new(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        on: bool,
+        paper: impl IntoElement,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self { id: id.into(), label: label.into(), on, paper: paper.into_any_element(), on_click: Rc::new(on_click) }
+    }
+}
+
+impl RenderOnce for Tile {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let click = self.on_click;
+        let tile = div()
+            .id(self.id.clone())
+            .role(Role::RadioButton)
+            .aria_label(self.label.clone())
+            .aria_selected(self.on)
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(Grid::U * 1.5))
+            .pt(px(Grid::U * 1.5))
+            .px(px(Grid::U * 1.5))
+            .pb(px(Grid::U * 2.))
+            .rounded(px(Grid::CONTROL_RADIUS))
+            .border(px(1.5))
+            .cursor_pointer()
+            .text_size(px(Grid::TEXT_SMALL))
+            .text_color(rgb(ChromeColors::INK))
+            .map(|d| match self.on {
+                true => d.bg(rgb(ChromeColors::VIOLET_ON)).border_color(rgb(ChromeColors::VIOLET)),
+                false => d
+                    .bg(Veil::at(Veil::WELL))
+                    .border_color(parallax::gpui::transparent_black())
+                    .hover(|s| s.bg(Veil::at(Veil::WELL_HOVER))),
+            })
+            .on_click(move |e, w, cx| click(e, w, cx))
+            .child(self.paper)
+            .child(self.label);
+        pressable(self.id, false, tile, window, cx).flex_1().min_w_0()
+    }
+}
+
+/// `.fit`: a mint dot when the figure fits, amber when it does not, the words, and an optional action.
+pub fn fit_status(fits: bool, text: impl Into<SharedString>, action: Option<AnyElement>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(Grid::U * 2.))
+        .min_h(px(Grid::CONTROL_H))
+        .child(dot(if fits { ChromeColors::MINT } else { ChromeColors::AMBER }))
+        .child(div().flex_1().min_w_0().child(text.into()))
+        .children(action)
+}
+
+/// A status dot (`.save i`, `.fit > i`): six pixels of a semantic colour.
+pub fn dot(hex: u32) -> Div {
+    div().flex_none().size(px(Grid::U * 1.5)).rounded_full().bg(rgb(hex))
+}
+
+/// `.row`: the label left in ink-2, the control right.
+pub fn row(label: impl Into<SharedString>, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(Grid::U * 3.))
+        .min_h(px(Grid::CONTROL_H))
+        .child(div().text_color(rgb(ChromeColors::INK2)).child(label.into()))
+        .child(control)
+}
+
+/// `.row-ctl`: a row's control column.
+pub fn row_ctl(control: impl IntoElement) -> Div {
+    div().flex().w(px(Grid::ROW_CTL_W)).child(control)
+}
+
+/// `.value`: a number shown in a row.
+pub fn value(text: impl Into<SharedString>) -> Div {
+    div().child(text.into())
+}
+
+/// `.col`: a small ink-2 label over its control, for controls that share a row.
+pub fn col(label: impl Into<SharedString>, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(Grid::U))
+        .flex_1()
+        .flex_basis(px(0.))
+        .min_w_0()
+        .child(div().text_size(px(Grid::TEXT_SMALL)).text_color(rgb(ChromeColors::INK2)).child(label.into()))
+        .child(control)
+}
+
+/// `.cols`: equal columns `INSPECTOR_ROW_GAP` apart.
+pub fn cols(children: impl IntoIterator<Item = impl IntoElement>) -> Div {
+    div().flex().gap(px(Grid::INSPECTOR_ROW_GAP)).children(children)
+}
+
+/// `.group`: equal buttons one unit apart.
+pub fn group(children: impl IntoIterator<Item = AnyElement>) -> Div {
+    div()
+        .flex()
+        .gap(px(Grid::U))
+        .children(children.into_iter().map(|c| div().flex_1().flex_basis(px(0.)).flex().child(c)))
+}
+
+/// `.pair`: a growing control and a fixed one.
+pub fn pair(grow: impl IntoElement, fixed: impl IntoElement, fixed_w: Option<f32>) -> Div {
+    div()
+        .flex()
+        .gap(px(Grid::INSPECTOR_ROW_GAP))
+        .child(div().flex_1().min_w_0().child(grow))
+        .child(div().flex_none().when_some(fixed_w, |d, w| d.w(px(w))).child(fixed))
+}
+
+/// `.section`: a 13px medium title over rows `INSPECTOR_ROW_GAP` apart; sections are separated by space
+/// alone.
+pub fn section(title: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(Grid::INSPECTOR_ROW_GAP))
+        .child(
+            div()
+                .text_size(px(Grid::TEXT_LABEL))
+                .font_weight(parallax::gpui::FontWeight::MEDIUM)
+                .text_color(rgb(ChromeColors::INK))
+                .child(title.into()),
+        )
+}
+
+/// `.empty`: what a panel says when there is nothing to edit.
+pub fn empty(text: impl Into<SharedString>) -> Div {
+    div().text_color(rgb(ChromeColors::INK2)).child(text.into())
+}
+
+/// `Swap`: changing `key` overlaps the old content leaving with the new arriving.
+pub fn swap(
+    id: &'static str,
+    key: impl Into<SharedString>,
+    build: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
+) -> Presence {
+    Presence::new(id, div().relative().w_full())
+        .entering(overlap_in())
+        .exiting(overlap_out())
+        .child(key.into(), build)
+}
+
+/// A point inside an element, as fractions of its size: where floating glass grows from.
+pub fn anchor(x: f32, y: f32) -> Point<f32> {
+    point(x, y)
+}

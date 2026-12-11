@@ -1,5 +1,7 @@
-//! `everyword` application shell — floating coloured-frost glass word processor
-//! built on `xuckless/parallax` 0.6 with the `EveryAI CreatorStudio` + `Wubble` design & 20-law motion system.
+//! `everyword` application shell: the design of `the-wallpaper-project/src/everyword`, ported 1:1.
+//! Docked frosted glass (bar, navigator, inspector) over a desk the paper scrolls under, floating glass
+//! for what comes and goes (page counter, selection bar, figure sheet, find bar), and the design's
+//! widget vocabulary (`ui.rs`) for every control.
 
 pub mod editor;
 mod find;
@@ -8,7 +10,9 @@ mod inspector;
 mod menus;
 pub mod motion;
 pub mod theme;
+mod ui;
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
@@ -16,44 +20,39 @@ use std::time::Duration;
 use everyword_core::{
     BlockKind, CharacterStyle, CodeBlock, DeleteUnit, DocPos, Document, EditGroup, EditHistory,
     ExportFormat, FindOptions, FitOutcome, FontWeight, FormatFlag, ImageBlock, ImageStagingEvent, ImageStagingState,
-    ImageVisualKind, ListKind, StyleDef, StyleId, TableBlock, TemplateKind, TextAlign, TextFormat,
+    ImageVisualKind, ListKind, SpaceBudget, StyleDef, StyleId, TableBlock, TemplateKind, TextAlign, TextFormat,
     check_image_fit, next_char_boundary, next_word_boundary, prev_char_boundary,
     prev_word_boundary, transition_image_staging,
 };
 use everyword_store::{SaveEvent, SaveState, Vault, transition_save_state};
 use parallax::gpui::{
-    App, Bounds, ClickEvent, ClipboardItem, Context, Corners, Decorations, Entity,
-    EntityInputHandler, FocusHandle, Focusable, FontWeight as GpuiFontWeight, Hsla, KeyBinding,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba,
-    ScrollHandle, SharedString, Subscription, TitlebarOptions, UTF16Selection, Window,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Corners, Decorations, Entity,
+    EntityInputHandler, FocusHandle, Focusable, Font, FontWeight as GpuiFontWeight, Hsla, KeyBinding,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollHandle, SharedString, Subscription, TextRun, TitlebarOptions, UTF16Selection, Window,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowOptions,
     canvas, div, point, prelude::*, px, rgb, size,
 };
 use parallax::motion::implicit::Phase;
-use parallax::motion::{Chain as _, Effects, Implicit, ImplicitExt as _, Presence, Timing};
-use parallax::widgets::color8::to_rgba8;
+use parallax::motion::{AnimateExt as _, Chain as _, Implicit, ImplicitExt as _, Presence};
 use parallax::widgets::text_field::{TextField, TextFieldEvent, TextFieldPart};
 use parallax::widgets::{
-    Button, ButtonVariant, ColorPickerEvent, ColorPickerState, ControlSize, Disclosure, Root,
-    ScrollView, ScrollbarMode, Scrollbars, Select, SelectEvent, SelectItem, SelectState, SpinButtonEvent,
-    SpinButtonState, Theme,
+    DropdownMenu, MenuBuilder as _, MenuItem, Root, ScrollView, ScrollbarMode, Scrollbars, SelectEvent,
+    SelectItem, SelectState, SpinButtonEvent, SpinButtonState, State, Theme,
 };
 
-use crate::editor::{
-    DocumentCanvas, DocumentLayout, FontCatalog, VisualRowKind, paint_vector_figure, word_range_at,
-};
+use crate::editor::{DocumentCanvas, DocumentLayout, FontCatalog, VisualRowKind, paint_vector_figure, word_range_at};
 use crate::find::FindState;
-use crate::icons::{IconGlyph, crossfade_icon, vector_icon};
+use crate::icons::IconGlyph;
 use crate::motion::{
-    ARC_FLIGHT_MS, EASE_IN, EASE_OUT, PANEL_IN_MS, PANEL_OUT_MS, PRESS_IN_MS, PRESS_OUT_MS,
-    PRESS_SCALE, PULSE_MS, RUBBER_SEAM_K, arc_bounds, entrance_transition,
-    move_transition, overlap_enter_effects, overlap_exit_effects, popover_enter_effects,
-    popover_exit_effects, rubber_clamp,
+    ARC_MS, PULSE_MS, arc_bounds, move_transition, panel_in, panel_out, pop_in, pop_out, pulse, row_in, rubber,
+    timing,
 };
 use crate::theme::{
-    ChromeColors, Grid, apply_frost_glass, apply_stage_backdrop, continuous,
-    everyword_theme, register_shaders,
+    CHROME_GLASS, ChromeColors, GlassEdge, Grid, Veil, continuous, everyword_theme, float_glass, glass,
+    register_shaders,
 };
+use crate::ui::{Btn, Kind, Seg, anchor, pressable};
 
 parallax::gpui::actions!(
     everyword,
@@ -102,11 +101,89 @@ parallax::gpui::actions!(
     ]
 );
 
-/// Right-side inspector top-level mode (`Format` brush vs `Document` setup).
+/// The inspector's two panels: `Format` (the selection's style) and `Document` (page setup).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorMode {
     Format,
     Document,
+}
+
+impl InspectorMode {
+    /// The bar's inspector switch, as data.
+    pub const ALL: [(Self, &'static str, IconGlyph); 2] =
+        [(Self::Format, "Format", IconGlyph::Format), (Self::Document, "Document", IconGlyph::Doc)];
+}
+
+/// The navigator's two views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavTab {
+    Pages,
+    Outline,
+}
+
+impl NavTab {
+    pub const ALL: [(Self, &'static str); 2] = [(Self::Pages, "Pages"), (Self::Outline, "Outline")];
+}
+
+/// A docked panel: open on `T`, or shut remembering the `T` it opens on again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dock<T> {
+    Open(T),
+    Shut(T),
+}
+
+impl<T: Copy + PartialEq> Dock<T> {
+    pub fn shown(self) -> Option<T> {
+        match self {
+            Self::Open(t) => Some(t),
+            Self::Shut(_) => None,
+        }
+    }
+
+    pub fn view(self) -> T {
+        match self {
+            Self::Open(t) | Self::Shut(t) => t,
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Open(t) => Self::Shut(t),
+            Self::Shut(t) => Self::Open(t),
+        }
+    }
+
+    /// The bar's switch: choosing what is open shuts it; anything else opens on it.
+    pub fn chose(self, t: T) -> Self {
+        if self == Self::Open(t) { Self::Shut(t) } else { Self::Open(t) }
+    }
+}
+
+/// The canvas zoom: `Fit` grows the page until it is a gutter from each docked panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Zoom {
+    Fit,
+    Percent(u16),
+}
+
+impl Zoom {
+    /// Paper px per point on a desk `free` px wide for a page `page_w` points wide, to the hundredth
+    /// so a window resize reuses the layout between steps.
+    pub fn scale(self, free: f32, page_w: f32) -> f32 {
+        let scale = match self {
+            Self::Fit => ((free - Grid::PAGE_GUTTER * 2.) / page_w.max(1.)).clamp(Grid::ZOOM_FIT_MIN, Grid::ZOOM_FIT_MAX),
+            Self::Percent(p) => f32::from(p) / 100.,
+        };
+        (scale * 100.).round() / 100.
+    }
+
+    /// The `Grid::ZOOM_STEPS` step after `scale` (`in_`) or before it, if there is one.
+    pub fn step(scale: f32, in_: bool) -> Option<Self> {
+        let pct = (scale * 100.).round() as u16;
+        let mut steps = Grid::ZOOM_STEPS.into_iter();
+        let next = if in_ { steps.find(|&z| z > pct) } else { steps.rev().find(|&z| z < pct) };
+        next.map(Self::Percent)
+    }
 }
 
 /// 3-tab sub-mode inside the Apple Pages `Format` inspector (`Style | Layout | More`).
@@ -172,7 +249,7 @@ pub enum EditTarget {
     Band { page_idx: usize, slot: BandSlot },
 }
 
-/// Explicit drag & hover lifecycle for the floating Inspector's resize seam (Laws #14 & #19).
+/// The inspector seam's drag: idle, or held with where the drag began.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InspectorSeamState {
     Idle,
@@ -180,35 +257,44 @@ pub enum InspectorSeamState {
     Dragging { start_x: f32, start_width: f32 },
 }
 
-/// Explicit confirmation lifecycle for Law #8 (`Pulse to confirm success`) & Law #18 (`Crossfade icons`).
+/// The save dot's confirmation: a mint ring after every save, autosave included.
 pub(crate) enum SaveFeedback {
     Idle,
     Confirming { ring: Implicit<f32> },
 }
 
-/// Explicit arc-flight state for Law #7 (`Arcs for object movement`) & Law #20 (`Reuse the same layoutId`).
-pub(crate) struct FigureFlight {
-    pub block_idx: usize,
-    pub visual: ImageVisualKind,
-    pub from_bounds: Bounds<Pixels>,
-    pub progress: Implicit<f32>,
+/// A placed figure's arrival: it flies from the figure sheet onto the page along an arc, then pulses
+/// where it landed.
+pub(crate) enum FigureFlight {
+    Flying { block_idx: usize, visual: ImageVisualKind, from_bounds: Bounds<Pixels>, progress: Implicit<f32> },
+    Landed { block_idx: usize, ring: Implicit<f32> },
 }
 
-const ZOOM_LEVELS: [u16; 6] = [75, 100, 125, 150, 175, 200];
-
-const FONT_FACES: [(&str, FontWeight, bool); 6] = [
-    ("Regular", FontWeight::Regular, false),
-    ("Italic", FontWeight::Regular, true),
-    ("Medium", FontWeight::Medium, false),
-    ("SemiBold", FontWeight::SemiBold, false),
-    ("Bold", FontWeight::Bold, false),
-    ("Bold Italic", FontWeight::Bold, true),
+/// `design.ts`'s weights: the Font section's weight select.
+const WEIGHTS: [(&str, FontWeight); 4] = [
+    ("Regular", FontWeight::Regular),
+    ("Medium", FontWeight::Medium),
+    ("Semibold", FontWeight::SemiBold),
+    ("Bold", FontWeight::Bold),
 ];
+
+/// Window positions the overlays anchor to, captured as they lay out (window coordinates).
+#[derive(Default)]
+pub(crate) struct Anchors {
+    /// The desk under the glass (the whole editor below the menu row).
+    pub stage: Cell<Bounds<Pixels>>,
+    /// The bar's Figure button: the figure sheet hangs from it.
+    pub figure_button: Cell<Bounds<Pixels>>,
+    /// The chosen tile's paper in the figure sheet: a placed figure flies from it.
+    pub staged_tile: Cell<Bounds<Pixels>>,
+}
 
 /// Everything the stateful inspector widgets display, compared to skip redundant syncs.
 #[derive(PartialEq)]
 struct InspectorInputs {
     style: StyleDef,
+    figure: Option<ImageVisualKind>,
+    table: Option<(usize, usize)>,
     format: TextFormat,
     list: ListKind,
     styles: Vec<(StyleId, String)>,
@@ -228,16 +314,16 @@ pub struct EditorShell {
     pub(crate) document: Document,
     pub(crate) history: EditHistory,
     pub(crate) save_state: SaveState,
-    pub(crate) inspector_mode: InspectorMode,
+    pub(crate) inspector: Dock<InspectorMode>,
     pub format_tab: FormatTab,
-    pub(crate) inspector_open: bool,
+    pub(crate) navigator: Dock<NavTab>,
     pub(crate) inspector_width: f32,
     inspector_width_anim: Implicit<f32>,
     seam_state: InspectorSeamState,
     save_feedback: SaveFeedback,
     figure_flight: Option<FigureFlight>,
-    pub(crate) spacing_disclosure: Disclosure,
-    pub(crate) zoom_percent: u16,
+    pub(crate) zoom: Zoom,
+    pub(crate) anchors: Rc<Anchors>,
     pub(crate) selected_style: StyleId,
     pub(crate) edit_target: EditTarget,
     pub(crate) band_caret: usize,
@@ -261,8 +347,6 @@ pub struct EditorShell {
     pub(crate) find_field: Entity<TextField>,
     pub(crate) replace_field: Entity<TextField>,
     is_dragging: bool,
-
-    editing_title: bool,
     doc_focus: FocusHandle,
     pub(crate) fonts: FontCatalog,
     pub(crate) doc_layout: Rc<DocumentLayout>,
@@ -278,24 +362,26 @@ pub struct EditorShell {
 
     // Stateful Parallax widget entities
     title_field: Entity<TextField>,
-    zoom_select: Entity<SelectState>,
+    pub(crate) style_select: Entity<SelectState>,
     pub(crate) font_family_select: Entity<SelectState>,
-    pub(crate) font_face_select: Entity<SelectState>,
+    pub(crate) font_weight_select: Entity<SelectState>,
     pub(crate) font_size_spin: Entity<SpinButtonState>,
     pub(crate) char_style_select: Entity<SelectState>,
-    pub(crate) color_picker_state: Entity<ColorPickerState>,
     pub(crate) line_height_spin: Entity<SpinButtonState>,
     pub(crate) space_before_spin: Entity<SpinButtonState>,
     pub(crate) space_after_spin: Entity<SpinButtonState>,
     pub(crate) list_kind_select: Entity<SelectState>,
     pub(crate) next_style_select: Entity<SelectState>,
+    pub(crate) prefix_select: Entity<SelectState>,
+    pub(crate) number_format_select: Entity<SelectState>,
+    pub(crate) figure_kind_select: Entity<SelectState>,
     pub(crate) indent_pt_spin: Entity<SpinButtonState>,
     pub(crate) padding_pt_spin: Entity<SpinButtonState>,
     pub(crate) margin_top_spin: Entity<SpinButtonState>,
     pub(crate) margin_bottom_spin: Entity<SpinButtonState>,
     pub(crate) margin_side_spin: Entity<SpinButtonState>,
-    pub(crate) stage_width_spin: Entity<SpinButtonState>,
-    pub(crate) stage_height_spin: Entity<SpinButtonState>,
+    pub(crate) table_rows_spin: Entity<SpinButtonState>,
+    pub(crate) table_cols_spin: Entity<SpinButtonState>,
     _widget_subs: Vec<Subscription>,
 }
 
@@ -351,7 +437,6 @@ impl EditorShell {
             async {}
         }));
 
-        // Title inline TextField (32px height, concentric 8px radius, borderless control + violet ring)
         let initial_title = document.title.clone();
         window.set_window_title(&initial_title);
         let find_field = find::new_field("find-query-field", "Find", cx);
@@ -369,22 +454,29 @@ impl EditorShell {
                 _ => {}
             },
         ));
+        // `.doc-title`: always editable; glass at rest, a well on hover, a violet ring while focused.
         let title_field = cx.new(|cx| {
+            let well = Veil::at(Veil::WELL);
             let mut tf = TextField::new("doc-title-field", cx)
-                .placeholder("Document title")
+                .label("Document title")
+                .placeholder("Untitled")
                 .part(TextFieldPart::Field, |s| {
-                    s.bg(rgb(ChromeColors::CONTROL_BG))
+                    s.bg(parallax::gpui::transparent_black())
                         .rounded(px(Grid::CONTROL_RADIUS))
                         .border_1()
-                        .border_color(rgb(ChromeColors::PURPLE))
-                        .px(px(10.))
-                        .py(px(4.))
-                        .h(px(Grid::CONTROL_H))
+                        .border_color(parallax::gpui::transparent_black())
+                        .px(px(Grid::U * 2.))
+                        .py(px(0.))
+                        .h(px(Grid::CONTROL_BAR_H))
+                })
+                .part_state(TextFieldPart::Field, State::Hovered, move |s| s.bg(well))
+                .part_state(TextFieldPart::Field, State::Focused, move |s| {
+                    s.bg(well).border_color(rgb(ChromeColors::VIOLET))
                 })
                 .part(TextFieldPart::Input, |s| {
-                    s.text_size(px(13.))
+                    s.text_size(px(Grid::TEXT_LABEL))
                         .font_weight(GpuiFontWeight::MEDIUM)
-                        .text_color(rgb(ChromeColors::FOREGROUND))
+                        .text_color(rgb(ChromeColors::INK))
                 });
             tf.set_text(&initial_title, window, cx);
             tf
@@ -400,36 +492,29 @@ impl EditorShell {
                         this.edit(EditGroup::Typing, cx, |d| d.title = t);
                     }
                 }
-                TextFieldEvent::Submit | TextFieldEvent::Blur => {
+                TextFieldEvent::Submit => {
                     this.history.seal();
-                    this.editing_title = false;
                     window.focus(&this.doc_focus, cx);
                     cx.notify();
                 }
+                TextFieldEvent::Blur => this.history.seal(),
                 _ => {}
             },
         ));
 
-        // Zoom Select (`125%` default, matching reference)
-        let zoom_items: Vec<SelectItem> = ZOOM_LEVELS
-            .iter()
-            .map(|z| SelectItem::new(format!("{z}%")))
-            .collect();
-        let zoom_select = cx.new(|cx| SelectState::new(zoom_items, Some(2), cx));
-        subs.push(cx.subscribe_in(
-            &zoom_select,
-            window,
-            |this, _, event: &SelectEvent, window, cx| {
-                let SelectEvent::Change(Some(idx)) = event else {
-                    return;
-                };
-                if let Some(&z) = ZOOM_LEVELS.get(*idx) {
-                    this.zoom_percent = z;
-                    window.focus(&this.doc_focus, cx);
-                    cx.notify();
-                }
-            },
-        ));
+        // Paragraph style
+        let style_items: Vec<SelectItem> =
+            document.styles.ordered_styles().iter().map(|st| SelectItem::new(st.name.clone())).collect();
+        let style_select = cx.new(|cx| SelectState::new(style_items, Some(0), cx));
+        subs.push(cx.subscribe_in(&style_select, window, |this, _, event: &SelectEvent, window, cx| {
+            let SelectEvent::Change(Some(idx)) = event else {
+                return;
+            };
+            let id = this.document.styles.ordered_styles().get(*idx).map(|st| st.id.clone());
+            if let Some(id) = id {
+                this.select_and_apply_style(id, window, cx);
+            }
+        }));
 
         // Font Family Select
         let font_items: Vec<SelectItem> = fonts
@@ -451,24 +536,17 @@ impl EditorShell {
             },
         ));
 
-        // Font Face / Weight Select
-        let face_items: Vec<SelectItem> = FONT_FACES
-            .iter()
-            .map(|(label, _, _)| SelectItem::new(*label))
-            .collect();
-        let font_face_select = cx.new(|cx| SelectState::new(face_items, Some(0), cx));
-        subs.push(cx.subscribe_in(
-            &font_face_select,
-            window,
-            |this, _, event: &SelectEvent, window, cx| {
-                let SelectEvent::Change(Some(idx)) = event else {
-                    return;
-                };
-                if let Some(&(_, weight, italic)) = FONT_FACES.get(*idx) {
-                    this.apply_font_face_choice(weight, italic, window, cx);
-                }
-            },
-        ));
+        // Font weight
+        let weight_items: Vec<SelectItem> = WEIGHTS.iter().map(|(label, _)| SelectItem::new(*label)).collect();
+        let font_weight_select = cx.new(|cx| SelectState::new(weight_items, Some(0), cx));
+        subs.push(cx.subscribe_in(&font_weight_select, window, |this, _, event: &SelectEvent, window, cx| {
+            let SelectEvent::Change(Some(idx)) = event else {
+                return;
+            };
+            if let Some(&(_, weight)) = WEIGHTS.get(*idx) {
+                this.apply_font_weight_choice(weight, window, cx);
+            }
+        }));
 
         // Font Size SpinButton
         let font_size_spin = cx.new(|cx| {
@@ -506,27 +584,6 @@ impl EditorShell {
                 if let Some(&(cs, _)) = CharacterStyle::ALL.get(*idx) {
                     this.apply_char_format(EditGroup::Discrete, window, cx, |f| f.char_style = cs);
                 }
-            },
-        ));
-
-        // ColorPicker State
-        let color_picker_state = cx.new(|cx| {
-            ColorPickerState::new("inspector-text-color", cx).default_value(rgb(0x111827))
-        });
-        subs.push(cx.subscribe_in(
-            &color_picker_state,
-            window,
-            |this, _, event: &ColorPickerEvent, window, cx| match event {
-                ColorPickerEvent::Change(hsla) | ColorPickerEvent::Release(hsla) => {
-                    let [r, g, b, _] = to_rgba8(*hsla);
-                    let hex = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-                    // A whole drag is one undo step; releasing ends it.
-                    this.apply_char_format(EditGroup::Adjusting, window, cx, |f| f.text_rgb = Some(hex));
-                    if matches!(event, ColorPickerEvent::Release(_)) {
-                        this.history.seal();
-                    }
-                }
-                _ => {}
             },
         ));
 
@@ -637,6 +694,59 @@ impl EditorShell {
             },
         ));
 
+        // Numbering prefix and format
+        let prefix_items: Vec<SelectItem> =
+            inspector::PREFIXES.iter().map(|(prefix, _)| SelectItem::new(format!("{prefix}1"))).collect();
+        let prefix_select = cx.new(|cx| SelectState::new(prefix_items, Some(0), cx));
+        subs.push(cx.subscribe_in(&prefix_select, window, |this, _, event: &SelectEvent, window, cx| {
+            let SelectEvent::Change(Some(idx)) = event else {
+                return;
+            };
+            if let Some(&(prefix, suffix)) = inspector::PREFIXES.get(*idx) {
+                let id = this.selected_style.clone();
+                this.mutate_style(&id, window, cx, |def| {
+                    if let Some(num) = &mut def.numbering {
+                        num.prefix = prefix.to_string();
+                        num.suffix = suffix.to_string();
+                    }
+                });
+            }
+        }));
+        let format_items: Vec<SelectItem> =
+            inspector::NUMBER_FORMATS.iter().map(|(_, label)| SelectItem::new(*label)).collect();
+        let number_format_select = cx.new(|cx| SelectState::new(format_items, Some(0), cx));
+        subs.push(cx.subscribe_in(&number_format_select, window, |this, _, event: &SelectEvent, window, cx| {
+            let SelectEvent::Change(Some(idx)) = event else {
+                return;
+            };
+            if let Some(&(format, _)) = inspector::NUMBER_FORMATS.get(*idx) {
+                let id = this.selected_style.clone();
+                this.mutate_style(&id, window, cx, |def| {
+                    if let Some(num) = &mut def.numbering {
+                        num.format = format;
+                    }
+                });
+            }
+        }));
+
+        // Figure kind
+        let kind_items: Vec<SelectItem> =
+            inspector::FIGURE_KINDS.iter().map(|(_, label)| SelectItem::new(*label)).collect();
+        let figure_kind_select = cx.new(|cx| SelectState::new(kind_items, Some(0), cx));
+        subs.push(cx.subscribe_in(&figure_kind_select, window, |this, _, event: &SelectEvent, _, cx| {
+            let SelectEvent::Change(Some(idx)) = event else {
+                return;
+            };
+            if let Some(&(kind, _)) = inspector::FIGURE_KINDS.get(*idx) {
+                let at = this.sel_head.block_idx;
+                this.edit(EditGroup::Discrete, cx, |d| {
+                    if let Some(BlockKind::Image(img)) = d.blocks.get_mut(at).map(|b| &mut b.kind) {
+                        img.visual = kind;
+                    }
+                });
+            }
+        }));
+
         // Layout Indents & Padding SpinButtons
         let indent_pt_spin = cx.new(|cx| {
             SpinButtonState::new(0.0, "Style indent", window, cx)
@@ -743,40 +853,35 @@ impl EditorShell {
             },
         ));
 
-        // Image Staging Width & Height SpinButtons
-        let stage_width_spin = cx.new(|cx| {
-            SpinButtonState::new(360.0, "Staged image width", window, cx)
-                .range(40.0, 1200.0)
-                .steps(10.0, 40.0)
-                .digits(0)
-        });
-        subs.push(cx.subscribe_in(
-            &stage_width_spin,
-            window,
-            |this, _, event: &SpinButtonEvent, window, cx| {
+        // Table rows and columns: the stepper sets a count; rows and columns come and go at the end.
+        let table_spin = |label: &'static str, max: f64, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| SpinButtonState::new(2.0, label, window, cx).range(1.0, max).steps(1.0, 1.0).digits(0))
+        };
+        let table_rows_spin = table_spin("Rows", 48.0, window, cx);
+        let table_cols_spin = table_spin("Columns", 8.0, window, cx);
+        type Axis = (fn(&TableBlock) -> usize, fn(&mut TableBlock), fn(&mut TableBlock));
+        let axes: [(&Entity<SpinButtonState>, Axis); 2] = [
+            (&table_rows_spin, (|t| t.rows, TableBlock::add_row, TableBlock::remove_row)),
+            (&table_cols_spin, (|t| t.cols, TableBlock::add_col, TableBlock::remove_col)),
+        ];
+        for (spin, (count, grow, shrink)) in axes {
+            subs.push(cx.subscribe_in(spin, window, move |this, _, event: &SpinButtonEvent, _, cx| {
                 let SpinButtonEvent::Change(v) = event else {
                     return;
                 };
-                this.dispatch_image_staging(ImageStagingEvent::SetWidth(*v as f32), window, cx);
-            },
-        ));
-
-        let stage_height_spin = cx.new(|cx| {
-            SpinButtonState::new(200.0, "Staged image height", window, cx)
-                .range(24.0, 1200.0)
-                .steps(10.0, 40.0)
-                .digits(0)
-        });
-        subs.push(cx.subscribe_in(
-            &stage_height_spin,
-            window,
-            |this, _, event: &SpinButtonEvent, window, cx| {
-                let SpinButtonEvent::Change(v) = event else {
-                    return;
-                };
-                this.dispatch_image_staging(ImageStagingEvent::SetHeight(*v as f32), window, cx);
-            },
-        ));
+                let want = v.round().max(1.0) as usize;
+                this.mutate_active_table(cx, |t| {
+                    // Bounded: a table refuses to lose its last row or column.
+                    for _ in 0..64 {
+                        match count(t).cmp(&want) {
+                            std::cmp::Ordering::Less => grow(t),
+                            std::cmp::Ordering::Greater => shrink(t),
+                            std::cmp::Ordering::Equal => break,
+                        }
+                    }
+                });
+            }));
+        }
 
         let doc_focus = cx.focus_handle();
         window.focus(&doc_focus, cx);
@@ -784,11 +889,7 @@ impl EditorShell {
         let owner = cx.entity();
         let inspector_content = cx.new(|cx| {
             cx.observe(&owner, |_, _, cx| cx.notify()).detach();
-            InspectorContent {
-                owner: owner.downgrade(),
-                scroll: ScrollHandle::new(),
-                width: Grid::INSPECTOR_DEFAULT_W,
-            }
+            InspectorContent { owner: owner.downgrade(), scroll: ScrollHandle::new() }
         });
 
         let mut shell = Self {
@@ -796,16 +897,16 @@ impl EditorShell {
             document,
             history: EditHistory::new(120),
             save_state: SaveState::Saved { revision: 1 },
-            inspector_mode: InspectorMode::Format,
+            inspector: Dock::Open(InspectorMode::Format),
             format_tab: FormatTab::Style,
-            inspector_open: true,
+            navigator: Dock::Open(NavTab::Pages),
             inspector_width: Grid::INSPECTOR_DEFAULT_W,
             inspector_width_anim: Implicit::new(Grid::INSPECTOR_DEFAULT_W),
             seam_state: InspectorSeamState::Idle,
             save_feedback: SaveFeedback::Idle,
             figure_flight: None,
-            spacing_disclosure: Disclosure::Expanded,
-            zoom_percent: 125,
+            zoom: Zoom::Fit,
+            anchors: Rc::default(),
             selected_style: initial_style,
             edit_target: EditTarget::Body,
             band_caret: 0,
@@ -816,7 +917,6 @@ impl EditorShell {
             preferred_x: None,
             marked_range: None,
             is_dragging: false,
-            editing_title: false,
             doc_focus,
             fonts,
             doc_layout: Rc::default(),
@@ -836,24 +936,26 @@ impl EditorShell {
             replace_field,
             inspector_content,
             title_field,
-            zoom_select,
+            style_select,
             font_family_select,
-            font_face_select,
+            font_weight_select,
             font_size_spin,
             char_style_select,
-            color_picker_state,
             line_height_spin,
             space_before_spin,
             space_after_spin,
             list_kind_select,
             next_style_select,
+            prefix_select,
+            number_format_select,
+            figure_kind_select,
             indent_pt_spin,
             padding_pt_spin,
             margin_top_spin,
             margin_bottom_spin,
             margin_side_spin,
-            stage_width_spin,
-            stage_height_spin,
+            table_rows_spin,
+            table_cols_spin,
             _widget_subs: subs,
         };
         shell.sync_inspector_widgets(window, cx);
@@ -918,16 +1020,7 @@ impl EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let budget = self.doc_layout.remaining_page_space_pt(self.sel_head, &self.document);
-        self.dispatch_image_staging(
-            ImageStagingEvent::Open {
-                visual,
-                caption: "Figure 1 — Four-stage MUX register".to_string(),
-                budget,
-            },
-            window,
-            cx,
-        );
+        self.stage_figure(visual, window, cx);
     }
 
     fn build_next_style_items(doc: &Document) -> Vec<SelectItem> {
@@ -979,8 +1072,18 @@ impl EditorShell {
             .cloned()
             .unwrap_or_else(StyleDef::body);
         let fmt = self.effective_typing_format();
+        let figure = match self.document.blocks.get(self.sel_head.block_idx).map(|b| &b.kind) {
+            Some(BlockKind::Image(img)) => Some(img.visual),
+            _ => None,
+        };
+        let table = match self.document.blocks.get(self.sel_head.block_idx).map(|b| &b.kind) {
+            Some(BlockKind::Table(t)) => Some((t.rows, t.cols)),
+            _ => None,
+        };
         let inputs = InspectorInputs {
             style: style.clone(),
+            figure,
+            table,
             format: fmt.clone(),
             list: self.document.effective_list_kind(self.sel_head.block_idx),
             styles: self.document.styles.ordered_styles().into_iter().map(|s| (s.id.clone(), s.name.clone())).collect(),
@@ -1005,13 +1108,16 @@ impl EditorShell {
         self.font_family_select
             .update(cx, |s, cx| s.set_selected_index(Some(fam_idx), cx));
 
-        // 2. Font Face
-        let face_idx = FONT_FACES
-            .iter()
-            .position(|(_, w, it)| *w == style.font_weight && *it == style.italic)
-            .unwrap_or(0);
-        self.font_face_select
-            .update(cx, |s, cx| s.set_selected_index(Some(face_idx), cx));
+        // 2. Paragraph style and font weight
+        let ordered = self.document.styles.ordered_styles();
+        let style_items: Vec<SelectItem> = ordered.iter().map(|st| SelectItem::new(st.name.clone())).collect();
+        let style_idx = ordered.iter().position(|st| st.id == style.id);
+        self.style_select.update(cx, |s, cx| {
+            s.set_items(style_items, window, cx);
+            s.set_selected_index(style_idx, cx);
+        });
+        let weight_idx = WEIGHTS.iter().position(|(_, w)| *w == style.font_weight).unwrap_or(0);
+        self.font_weight_select.update(cx, |s, cx| s.set_selected_index(Some(weight_idx), cx));
 
         // 3. Font Size, Spacing, Indents
         self.font_size_spin.update(cx, |s, cx| {
@@ -1041,9 +1147,6 @@ impl EditorShell {
         self.char_style_select
             .update(cx, |s, cx| s.set_selected_index(Some(cs_idx), cx));
 
-        let color_hex = fmt.text_rgb.unwrap_or(style.text_rgb);
-        self.color_picker_state
-            .update(cx, |cp, cx| cp.set_value(rgb(color_hex), cx));
 
         // 5. Bullets & Lists
         let eff_list = self.document.effective_list_kind(self.sel_head.block_idx);
@@ -1073,7 +1176,23 @@ impl EditorShell {
             s.set_selected_index(Some(next_idx), cx);
         });
 
-        // 7. Document Margins
+        // 7. Numbering and figure kind
+        if let Some(num) = &style.numbering {
+            let prefix_idx = inspector::PREFIXES.iter().position(|(p, _)| *p == num.prefix);
+            let format_idx = inspector::NUMBER_FORMATS.iter().position(|(f, _)| *f == num.format);
+            self.prefix_select.update(cx, |s, cx| s.set_selected_index(prefix_idx, cx));
+            self.number_format_select.update(cx, |s, cx| s.set_selected_index(format_idx, cx));
+        }
+        if let Some((rows, columns)) = table {
+            self.table_rows_spin.update(cx, |s, cx| s.set_value(rows as f64, window, cx));
+            self.table_cols_spin.update(cx, |s, cx| s.set_value(columns as f64, window, cx));
+        }
+        if let Some(kind) = figure {
+            let kind_idx = inspector::FIGURE_KINDS.iter().position(|(k, _)| *k == kind);
+            self.figure_kind_select.update(cx, |s, cx| s.set_selected_index(kind_idx, cx));
+        }
+
+        // 8. Document Margins
         let m = self.document.page_setup.margins;
         self.margin_top_spin
             .update(cx, |s, cx| s.set_value(f64::from(m.top_pt), window, cx));
@@ -1220,7 +1339,6 @@ impl EditorShell {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
-        self.editing_title = false;
         self.history.seal();
         window.focus(&self.doc_focus, cx);
 
@@ -1282,22 +1400,12 @@ impl EditorShell {
         cx: &mut Context<Self>,
     ) {
 
-        // Law #14 (`Don't tween while held`) + Law #19 (`Rubber band past bounds`):
-        // direct 1:1 tracking with hyperbolic rubber-band past `[276, 400]` while dragging the Inspector seam.
-        if let InspectorSeamState::Dragging {
-            start_x,
-            start_width,
-        } = self.seam_state
-        {
+        // The held seam follows the pointer 1:1, and a fraction of the overshoot past its limits.
+        if let InspectorSeamState::Dragging { start_x, start_width } = self.seam_state {
             let raw_w = start_width + (start_x - event.position.x.as_f32());
-            let clamped = rubber_clamp(
-                raw_w,
-                Grid::INSPECTOR_MIN_W,
-                Grid::INSPECTOR_MAX_W,
-                RUBBER_SEAM_K,
-            );
-            self.inspector_width = clamped;
-            self.inspector_width_anim = Implicit::new(clamped);
+            let banded = rubber(raw_w, Grid::INSPECTOR_MIN_W, Grid::INSPECTOR_MAX_W);
+            self.inspector_width = banded;
+            self.inspector_width_anim = Implicit::new(banded);
             cx.notify();
             return;
         }
@@ -1657,26 +1765,15 @@ impl EditorShell {
         }
     }
 
-    fn apply_font_face_choice(
-        &mut self,
-        weight: FontWeight,
-        italic: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// The weight select: the selection's bold where text is selected, else the paragraph style's weight.
+    fn apply_font_weight_choice(&mut self, weight: FontWeight, window: &mut Window, cx: &mut Context<Self>) {
         let (start, end) = self.ordered_selection();
         if start < end {
             let bold = matches!(weight, FontWeight::Bold | FontWeight::SemiBold);
-            self.apply_char_format(EditGroup::Discrete, window, cx, |f| {
-                f.set(FormatFlag::Bold, bold);
-                f.set(FormatFlag::Italic, italic);
-            });
+            self.apply_char_format(EditGroup::Discrete, window, cx, |f| f.set(FormatFlag::Bold, bold));
         } else {
             let id = self.selected_style.clone();
-            self.mutate_style(&id, window, cx, |def| {
-                def.font_weight = weight;
-                def.italic = italic;
-            });
+            self.mutate_style(&id, window, cx, |def| def.font_weight = weight);
         }
     }
 
@@ -1868,7 +1965,6 @@ impl EditorShell {
         const COLS: usize = 4;
         let table = BlockKind::Table(TableBlock::new(4, COLS, true));
         self.insert_block_here("body", table, COLS, window, cx);
-        self.format_tab = FormatTab::Layout;
     }
 
     fn insert_code_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1892,11 +1988,10 @@ impl EditorShell {
             def.id = StyleId::new("callout");
             def.name = "Callout".to_string();
             def.built_in = false;
-            def.text_rgb = 0x3b0764;
-            def.decoration.background_rgb = Some(0xf5f3ff);
-            def.decoration.left_accent_rgb = Some(ChromeColors::PURPLE_ACTIVE);
-            def.decoration.left_accent_pt = 3.0;
-            def.decoration.padding_pt = 8.0;
+            // `.tint`: a paper well, 10pt of inset.
+            def.text_rgb = ChromeColors::PAPER_INK;
+            def.decoration.background_rgb = Some(ChromeColors::PAPER_WELL);
+            def.decoration.padding_pt = 10.0;
             def.next_style = Some(StyleId::new("body"));
             self.document.styles.upsert(def);
         }
@@ -1937,26 +2032,45 @@ impl EditorShell {
         });
     }
 
-    pub(crate) fn scale_active_image(&mut self, factor: f32, cx: &mut Context<Self>) {
-        let budget = everyword_core::SpaceBudget {
-            available_width_pt: self.document.page_setup.content_width_pt(),
-            remaining_height_pt: self.document.page_setup.content_height_pt(),
-        };
+    /// The Figure section's width slider: the figure keeps its proportions and never outgrows the page.
+    pub(crate) fn resize_active_image(&mut self, width_pt: f32, cx: &mut Context<Self>) {
+        let page = self.empty_page_budget();
         let idx = self.sel_head.block_idx;
-        self.edit(EditGroup::Discrete, cx, |d| {
+        self.edit(EditGroup::Adjusting, cx, |d| {
             let Some(BlockKind::Image(img)) = d.blocks.get_mut(idx).map(|b| &mut b.kind) else {
                 return;
             };
-            let next_w = (img.display_width_pt * factor).clamp(60.0, budget.available_width_pt);
-            let next_h = (next_w / img.intrinsic.aspect_ratio()).max(40.0);
-            if matches!(
-                check_image_fit(img.intrinsic, next_w, next_h, budget),
-                FitOutcome::Fits { .. }
-            ) {
+            let next_w = width_pt.clamp(inspector::FIGURE_MIN_W, page.available_width_pt);
+            let next_h = next_w / img.intrinsic.aspect_ratio();
+            if matches!(check_image_fit(img.intrinsic, next_w, next_h, page), FitOutcome::Fits { .. }) {
                 img.display_width_pt = next_w.round();
                 img.display_height_pt = next_h.round();
             }
         });
+    }
+
+    /// An empty page's body: what a figure placed at the top of a fresh page has.
+    pub(crate) fn empty_page_budget(&self) -> SpaceBudget {
+        SpaceBudget {
+            available_width_pt: self.document.page_setup.content_width_pt(),
+            remaining_height_pt: self.document.page_setup.content_height_pt(),
+        }
+    }
+
+    /// The page (from 0) the caret is on.
+    pub(crate) fn caret_page(&self) -> usize {
+        let (row, _, _) = self.doc_layout.locate_caret(self.sel_head);
+        self.doc_layout.rows.get(row).map_or(0, |r| r.page_idx)
+    }
+
+    /// Opens the figure sheet on `visual`, checked against the space left on the caret's page.
+    pub(crate) fn stage_figure(&mut self, visual: ImageVisualKind, window: &mut Window, cx: &mut Context<Self>) {
+        let budget = self.doc_layout.remaining_page_space_pt(self.sel_head, &self.document);
+        let caption = ImageVisualKind::ALL
+            .iter()
+            .find(|(k, _, _)| *k == visual)
+            .map_or_else(String::new, |(_, label, _)| (*label).to_string());
+        self.dispatch_image_staging(ImageStagingEvent::Open { visual, caption, budget }, window, cx);
     }
 
     pub fn dispatch_image_staging(
@@ -1965,54 +2079,21 @@ impl EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let _ = window;
         self.image_staging = transition_image_staging(self.image_staging.clone(), event);
-        if let ImageStagingState::Staging {
-            width_pt,
-            height_pt,
-            ..
-        } = self.image_staging
-        {
-            self.stage_width_spin
-                .update(cx, |s, cx| s.set_value(f64::from(width_pt), window, cx));
-            self.stage_height_spin
-                .update(cx, |s, cx| s.set_value(f64::from(height_pt), window, cx));
-        }
         cx.notify();
     }
 
-    pub(crate) fn commit_staged_image_with_flight(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let flight_seed = match self.image_staging {
-            ImageStagingState::Staging {
-                visual,
-                width_pt,
-                height_pt,
-                fit: FitOutcome::Fits { .. },
-                ..
-            } if !cx.reduce_motion() => {
-                let vw = window.viewport_size().width.as_f32().max(640.0);
-                let preview_w = 272.0_f32;
-                let preview_h = (preview_w * (height_pt / width_pt.max(1.0))).clamp(84.0, 176.0);
-                let origin_x = (vw - 336.0) * 0.5 + 32.0;
-                let origin_y = 68.0 + 44.0;
-                Some((
-                    visual,
-                    Bounds::new(
-                        point(px(origin_x), px(origin_y)),
-                        size(px(preview_w), px(preview_h)),
-                    ),
-                ))
-            }
-            _ => None,
+    /// The figure sheet's Place: the figure goes after the caret's block (or to the top of the next
+    /// page when it is too tall for this one), then flies there from its tile.
+    pub(crate) fn commit_staged_image_with_flight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let visual = match self.image_staging {
+            ImageStagingState::Staging { visual, .. } => visual,
+            ImageStagingState::Closed => return,
         };
-
-        self.commit_staged_image(window, cx);
-
-        if let Some((visual, from_bounds)) = flight_seed {
-            self.figure_flight = Some(FigureFlight {
+        let from_bounds = self.anchors.staged_tile.get();
+        if self.commit_staged_image(window, cx) && !cx.reduce_motion() {
+            self.figure_flight = Some(FigureFlight::Flying {
                 block_idx: self.sel_head.block_idx,
                 visual,
                 from_bounds,
@@ -2021,19 +2102,13 @@ impl EditorShell {
         }
     }
 
-    pub fn commit_staged_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ImageStagingState::Staging {
-            visual,
-            ref caption,
-            intrinsic,
-            width_pt,
-            height_pt,
-            align,
-            fit: FitOutcome::Fits { .. },
-            ..
-        } = self.image_staging
+    /// Places the staged figure when it fits the space left on its page, or an empty page when it does
+    /// not (the layout starts it on the next page). Returns whether it was placed.
+    pub fn commit_staged_image(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let ImageStagingState::Staging { visual, ref caption, intrinsic, width_pt, height_pt, align, ref fit, .. } =
+            self.image_staging
         else {
-            return;
+            return false;
         };
         let figure = BlockKind::Image(ImageBlock {
             asset_id: format!("fig-{visual:?}").to_lowercase(),
@@ -2044,9 +2119,17 @@ impl EditorShell {
             visual,
             align,
         });
-        self.image_staging =
-            transition_image_staging(self.image_staging.clone(), ImageStagingEvent::Commit);
+        let event = match fit {
+            FitOutcome::Fits { .. } => ImageStagingEvent::Commit,
+            FitOutcome::NotEnoughSpace { .. } => ImageStagingEvent::CommitToNextPage { page: self.empty_page_budget() },
+        };
+        self.image_staging = transition_image_staging(self.image_staging.clone(), event);
+        if self.image_staging != ImageStagingState::Closed {
+            cx.notify();
+            return false;
+        }
         self.insert_block_here("body", figure, 0, window, cx);
+        true
     }
 
     // ── Clipboard, Undo/Redo, Vault Persistence ───────────────────────────────
@@ -2140,7 +2223,10 @@ impl EditorShell {
                 if this.save_state == (SaveState::Saving { revision }) {
                     let result = prepared.and_then(|p| p.commit().map_err(|e| e.to_string()));
                     this.save_state = transition_save_state(this.save_state.clone(), match result {
-                        Ok(_) => SaveEvent::FlushSucceeded { flushed_revision: revision },
+                        Ok(_) => {
+                            this.confirm_saved(cx);
+                            SaveEvent::FlushSucceeded { flushed_revision: revision }
+                        }
                         Err(reason) => SaveEvent::FlushFailed { reason },
                     });
                     cx.notify();
@@ -2232,11 +2318,7 @@ impl EditorShell {
         };
         self.save_state = match outcome {
             Ok(()) => {
-                if !cx.reduce_motion() {
-                    self.save_feedback = SaveFeedback::Confirming {
-                        ring: Implicit::new(0.0),
-                    };
-                }
+                self.confirm_saved(cx);
                 transition_save_state(
                     self.save_state.clone(),
                     SaveEvent::FlushSucceeded {
@@ -2254,6 +2336,13 @@ impl EditorShell {
         cx.notify();
     }
 
+    /// The save dot's mint pulse, after every save.
+    fn confirm_saved(&mut self, cx: &App) {
+        if !cx.reduce_motion() {
+            self.save_feedback = SaveFeedback::Confirming { ring: Implicit::new(0.0) };
+        }
+    }
+
     fn can_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !matches!(self.save_state, SaveState::Saved { .. }) {
             self.flush_save(cx);
@@ -2268,8 +2357,7 @@ impl EditorShell {
     fn save_status_meta(&self) -> (u32, &'static str) {
         match self.save_state {
             SaveState::Saved { .. } => (ChromeColors::MINT, "Saved"),
-            SaveState::Dirty { .. } => (ChromeColors::AMBER, "Edited"),
-            SaveState::Saving { .. } => (ChromeColors::PURPLE, "Saving"),
+            SaveState::Dirty { .. } | SaveState::Saving { .. } => (ChromeColors::AMBER, "Saving"),
             SaveState::Failed { .. } => (ChromeColors::CORAL, "Save failed"),
         }
     }
@@ -2405,10 +2493,10 @@ impl EntityInputHandler for EditorShell {
     }
 }
 
+/// The inspector's body, a view of its own so its contents are only rebuilt when the editor changes.
 struct InspectorContent {
     owner: parallax::gpui::WeakEntity<EditorShell>,
     scroll: ScrollHandle,
-    width: f32,
 }
 
 impl Render for InspectorContent {
@@ -2416,456 +2504,498 @@ impl Render for InspectorContent {
         let Some(owner) = self.owner.upgrade() else {
             return div().into_any_element();
         };
-        let Ok(theme) = Theme::try_global(cx) else {
-            return div().into_any_element();
-        };
-        let body = inspector::render_inspector_sidebar(
-            owner.read(cx).inspector_mode,
-            owner.clone(),
-            (self.width - Grid::INSPECTOR_PAD * 2.).max(240.),
-            theme.colors.border, theme.colors.muted_foreground, theme.colors.foreground,
-        );
+        let mode = owner.read(cx).inspector.view();
         ScrollView::new("inspector-scroll")
             .size_full()
             .track_scroll(&self.scroll)
             .scrollbar(Scrollbars::Mode(ScrollbarMode::Scrolling))
-            .accessibility_label("Format and Document Inspector")
-            .child(div().p(px(Grid::INSPECTOR_PAD)).child(body))
+            .accessibility_label("Inspector")
+            .child(div().p(px(Grid::INSPECTOR_PAD)).child(inspector::render_inspector(mode, owner)))
             .into_any_element()
     }
 }
 
+/// What the bar shows; the bar is a cached view that only re-renders when this changes.
 #[derive(Clone, PartialEq)]
-struct ToolbarState {
-    title: String,
-    editing_title: bool,
-    mode: Option<InspectorMode>,
+struct BarState {
+    /// Wide enough for the bar's labels (`@container (max-width: 1120px)` hides them).
+    labels: bool,
+    navigator_open: bool,
+    inspector: Option<InspectorMode>,
     staging_open: bool,
     can_undo: bool,
     can_redo: bool,
     status: (u32, &'static str),
     pulse: Option<f32>,
-    fg: Hsla,
+    /// `.doc-title`'s `field-sizing: content`: the title's own width, within its limits.
+    title_w: f32,
 }
 
-struct Toolbar {
+struct Bar {
     owner: Entity<EditorShell>,
-    state: ToolbarState,
+    state: BarState,
 }
 
-impl Render for Toolbar {
+impl Render for Bar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.owner.update(cx, |shell, cx| shell.render_toolbar(&self.state, window, cx))
+        self.owner.update(cx, |shell, cx| shell.render_bar(&self.state, window, cx))
     }
 }
+
+/// An insert button in the bar's middle: id, label, accessible name, icon and what it inserts.
+type Insert = (&'static str, &'static str, &'static str, IconGlyph, fn(&mut EditorShell, &mut Window, &mut Context<EditorShell>));
+
+/// `.bar-mid`: the bar's insert buttons, in order. The figure sheet's button sits after Table.
+const INSERTS: [Insert; 6] = [
+    ("bar-text", "Text", "Insert paragraph", IconGlyph::Text, |s, w, cx| {
+        s.insert_block_here("body", BlockKind::paragraph(""), 0, w, cx)
+    }),
+    ("bar-table", "Table", "Insert table", IconGlyph::Table, |s, w, cx| s.insert_table(w, cx)),
+    ("bar-code", "Code", "Insert code block", IconGlyph::Code, |s, w, cx| s.insert_code_block(w, cx)),
+    ("bar-callout", "Callout", "Insert callout", IconGlyph::Callout, |s, w, cx| s.insert_callout(w, cx)),
+    ("bar-rule", "Rule", "Insert rule", IconGlyph::Rule, |s, w, cx| s.insert_divider(w, cx)),
+    ("bar-break", "Break", "Insert page break", IconGlyph::PageBreak, |s, w, cx| s.insert_page_break(w, cx)),
+];
+
+/// An export menu row: its label and what it exports.
+type ExportRow = (&'static str, fn() -> menus::Export);
+
+/// The export menu's rows.
+const EXPORTS: [ExportRow; 4] = [
+    ("Document…", || menus::Export::Document),
+    ("Plain text…", || menus::Export::Rendered(ExportFormat::PlainText)),
+    ("Markdown…", || menus::Export::Rendered(ExportFormat::Markdown)),
+    ("HTML…", || menus::Export::Rendered(ExportFormat::Html)),
+];
+
+/// The selection bar's buttons: the format each toggles, its glyph and how the glyph is drawn.
+const SELBAR: [(FormatFlag, &str, &str); 4] = [
+    (FormatFlag::Bold, "B", "Bold"),
+    (FormatFlag::Italic, "I", "Italic"),
+    (FormatFlag::Underline, "U", "Underline"),
+    (FormatFlag::Strikethrough, "S", "Strikethrough"),
+];
+/// `.selbar`: six 28px buttons two pixels apart inside a unit of glass.
+const SELBAR_W: f32 = Grid::CONTROL_H * 6. + 2. * 5. + Grid::U * 2.;
+const SELBAR_H: f32 = Grid::CONTROL_H + Grid::U * 2.;
+/// How far the selection bar keeps from the stage's sides (`clamp(110, x, w - 110)`).
+const SELBAR_EDGE: f32 = 110.;
 
 impl EditorShell {
-    fn render_toolbar(
-        &self,
-        state: &ToolbarState,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> parallax::gpui::AnyElement {
+    fn render_bar(&self, state: &BarState, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let labels = state.labels;
         let (status_hex, status_label) = state.status;
-        let fg = state.fg;
-        let dim_fg: Hsla = rgb(ChromeColors::DIM_FG).into();
-        let purple_soft: Hsla = rgb(ChromeColors::PURPLE_SOFT).into();
-        let view_ins_grp = cx.entity().clone();
-        let view_obj_grp = cx.entity().clone();
-        let view_hist_grp = cx.entity().clone();
-        let view_mode_grp = cx.entity().clone();
-        let selected_mode_idx = state.mode.map(|mode| match mode {
-            InspectorMode::Format => 0,
-            InspectorMode::Document => 1,
+        let close = cx.listener(|this, _: &ClickEvent, window, cx| {
+            if this.can_close(window, cx) {
+                window.remove_window();
+            }
         });
-        // Build toolbar segments using concentric borderless `action_strip` + `sliding_rail`
-        let add_strip = inspector::action_strip(
-            "tb-add-capsule",
-            [false, false],
-            ["Insert Paragraph", "Insert Page Break"],
-            [
-                vector_icon(IconGlyph::Plus, 15., fg).into_any_element(),
-                vector_icon(IconGlyph::SectionAdd, 15., fg).into_any_element(),
-            ],
-            window,
-            cx,
-            move |idx, window, cx| {
-                view_ins_grp.update(cx, |s, cx| {
-                    if idx == 0 {
-                        s.insert_block_here("body", BlockKind::paragraph(""), 0, window, cx);
+        let dots = div()
+            .group("traffic-dots")
+            .flex()
+            .items_center()
+            .gap(px(Grid::U * 2.))
+            .pl(px(Grid::U * 2.))
+            .pr(px(Grid::U * 2.5))
+            .child(traffic_dot("tl-close", ChromeColors::CORAL, "Close window", window, cx, close))
+            .child(traffic_dot("tl-minimize", ChromeColors::AMBER, "Minimize window", window, cx, |_, w, _| {
+                w.minimize_window()
+            }))
+            .child(traffic_dot("tl-zoom", ChromeColors::MINT, "Zoom window", window, cx, |_, w, _| w.zoom_window()));
+
+        // `.save`: the status dot (mint once saved, pulsing on each save) and its word.
+        let save = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(Grid::U * 1.5))
+            .text_size(px(Grid::TEXT_SMALL))
+            .text_color(rgb(ChromeColors::INK2))
+            .child(div().relative().child(ui::dot(status_hex)).when_some(state.pulse, |d, p| {
+                let (spread, alpha) = pulse(p);
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(-spread))
+                        .left(px(-spread))
+                        .size(px(Grid::U * 1.5 + spread * 2.))
+                        .rounded_full()
+                        .border(px(spread))
+                        .border_color(rgb(ChromeColors::MINT).opacity(alpha)),
+                )
+            }))
+            .child(status_label);
+        let drag_area = |id: &'static str| {
+            div()
+                .id(id)
+                .flex_1()
+                .min_w(px(Grid::U))
+                .h_full()
+                .window_control_area(WindowControlArea::Drag)
+                .on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, window, _| {
+                    if event.click_count >= 2 {
+                        window.zoom_window();
                     } else {
-                        s.insert_page_break(window, cx);
+                        window.start_window_move();
                     }
-                });
-            },
-        );
+                })
+        };
+        let left = div()
+            .flex_1()
+            .flex_basis(px(0.))
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(Grid::U))
+            .child(dots)
+            .child(
+                Btn::new("bar-navigator", Kind::Ghost)
+                    .bar()
+                    .icon(IconGlyph::Sidebar)
+                    .title("Pages and outline")
+                    .on(state.navigator_open)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.navigator = this.navigator.toggled();
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_shrink_1().min_w(px(Grid::U * 10.)).w(px(state.title_w)).child(self.title_field.clone()))
+            .when(labels, |d| d.child(save))
+            .child(drag_area("bar-drag-start"));
 
-        let object_strip = inspector::action_strip(
-            "tb-object-capsule",
-            [false, false, false, false, false, false],
-            [
-                "Page Break",
-                "Insert Table",
-                "Insert Quote",
-                "Insert Heading",
-                "Insert Code Block",
-                "Insert Horizontal Rule",
-            ],
-            [
-                vector_icon(IconGlyph::PageBreak, 15., fg).into_any_element(),
-                vector_icon(IconGlyph::Table, 15., fg).into_any_element(),
-                vector_icon(IconGlyph::Quote, 15., fg).into_any_element(),
-                vector_icon(IconGlyph::Heading, 15., fg).into_any_element(),
-                vector_icon(IconGlyph::Code, 15., fg).into_any_element(),
-                vector_icon(IconGlyph::Divider, 15., fg).into_any_element(),
-            ],
-            window,
-            cx,
-            move |idx, window, cx| {
-                view_obj_grp.update(cx, |s, cx| match idx {
-                    0 => s.insert_page_break(window, cx),
-                    1 => s.insert_table(window, cx),
-                    2 => s.insert_block_here("quote", BlockKind::paragraph(""), 0, window, cx),
-                    3 => s.insert_block_here("heading-2", BlockKind::paragraph(""), 0, window, cx),
-                    4 => s.insert_code_block(window, cx),
-                    _ => s.insert_divider(window, cx),
-                });
-            },
-        );
+        let insert = |(id, label, title, icon, run): Insert, cx: &mut Context<Self>| {
+            Btn::new(id, Kind::Ghost)
+                .bar()
+                .icon(icon)
+                .title(title)
+                .when(labels, |b| b.label(label))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| run(this, window, cx)))
+        };
+        let anchors = self.anchors.clone();
+        let figure = div()
+            .relative()
+            .child(
+                Btn::new("bar-figure", Kind::Ghost)
+                    .bar()
+                    .icon(IconGlyph::Figure)
+                    .title("Stage a figure")
+                    .when(labels, |b| b.label("Figure"))
+                    .on(state.staging_open)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        if matches!(this.image_staging, ImageStagingState::Staging { .. }) {
+                            this.dispatch_image_staging(ImageStagingEvent::Cancel, window, cx);
+                        } else {
+                            this.stage_figure(ImageVisualKind::CircuitSchematic, window, cx);
+                        }
+                    })),
+            )
+            .child(canvas(move |b, _, _| anchors.figure_button.set(b), |_, _, _, _| {}).absolute().inset_0());
+        let [text, table, rest @ ..] = INSERTS;
+        let mid = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .child(insert(text, cx))
+            .child(insert(table, cx))
+            .child(figure)
+            .children(rest.into_iter().map(|i| insert(i, cx)));
 
-        let can_undo = state.can_undo;
-        let can_redo = state.can_redo;
-        let undo_tint = if can_undo { fg } else { dim_fg };
-        let redo_tint = if can_redo { fg } else { dim_fg };
-        let history_strip = inspector::action_strip(
-            "tb-history-strip",
-            [false, false],
-            ["Undo", "Redo"],
-            [
-                vector_icon(IconGlyph::Undo, 15., undo_tint).into_any_element(),
-                vector_icon(IconGlyph::Redo, 15., redo_tint).into_any_element(),
-            ],
-            window,
-            cx,
-            move |idx, window, cx| {
-                view_hist_grp.update(cx, |s, cx| {
-                    if idx == 0 {
-                        s.step_history(true, window, cx);
-                    } else {
-                        s.step_history(false, window, cx);
-                    }
-                });
-            },
-        );
-
-        let mode_rail = inspector::sliding_rail(
-            "tb-inspector-mode",
-            selected_mode_idx,
-            68.0,
-            ["Format Inspector", "Document Setup"],
-            [
-                vector_icon(IconGlyph::Brush, 15., fg).into_any_element(),
-                vector_icon(IconGlyph::DocumentPage, 15., fg).into_any_element(),
-            ],
-            window,
-            cx,
-            move |idx, _, cx| {
-                view_mode_grp.update(cx, |s, cx| {
-                    let target = if idx == 0 {
-                        InspectorMode::Format
-                    } else {
-                        InspectorMode::Document
-                    };
-                    if s.inspector_open && s.inspector_mode == target {
-                        s.inspector_open = false;
-                    } else {
-                        s.inspector_open = true;
-                        s.inspector_mode = target;
-                    }
-                    cx.notify();
-                });
-            },
-        );
-
-        let media_icon = crossfade_icon(
-            "tb-media-icon-swap",
-            state.staging_open,
-            (IconGlyph::Image, purple_soft),
-            (IconGlyph::Close, rgb(0xffffff).into()),
-            15.0,
-            window,
-            cx,
-        );
-        let save_icon = crossfade_icon(
-            "tb-save-icon-swap",
-            state.pulse.is_some(),
-            (IconGlyph::SaveArrow, fg),
-            (IconGlyph::Check, rgb(ChromeColors::MINT).into()),
-            15.0,
-            window,
-            cx,
-        );
-
-        let close_window = cx.listener(|this, _: &ClickEvent, window, cx| {
-            if this.can_close(window, cx) { window.remove_window(); }
-        });
-        let close_dot = window_dot(
-            "tl-close",
-            ChromeColors::TRAFFIC_CLOSE,
-            "Close window",
-            window,
-            cx,
-            close_window,
-        );
-        let min_dot = window_dot(
-            "tl-minimize",
-            ChromeColors::TRAFFIC_MINIMIZE,
-            "Minimize window",
-            window,
-            cx,
-            |_, window, _| window.minimize_window(),
-        );
-        let zoom_dot = window_dot(
-            "tl-zoom",
-            ChromeColors::TRAFFIC_ZOOM,
-            "Zoom window",
-            window,
-            cx,
-            |_, window, _| window.zoom_window(),
-        );
-
-
-
-        // Layer 1: Floating Coloured-Frost Command Bar (`top: 12, left: 12, right: 12, h: 48, R: 16`)
-        apply_frost_glass(
-            continuous(div(), Grid::BAR_RADIUS),
-            cx,
-            28.0,
-            0.35,
+        let view = cx.entity();
+        let export = DropdownMenu::new("bar-export")
+            .anchor(parallax::gpui::Anchor::TopRight)
+            .trigger(Btn::new("bar-export-button", Kind::Ghost).bar().icon(IconGlyph::Export).title("Export").into_button())
+            .accessibility_label("Export")
+            .items(EXPORTS.map(|(label, export)| {
+                let view = view.clone();
+                MenuItem::new(label).on_select(move |window, cx| {
+                    view.update(cx, |this, cx| this.export(export(), window, cx));
+                })
+            }));
+        let (v_mode, v_close) = (view.clone(), view.clone());
+        let modes = Seg::new(
+            "bar-inspector",
+            "Inspector",
+            InspectorMode::ALL.map(|(_, label, icon)| (label, Some(icon))),
+            state.inspector.and_then(|m| InspectorMode::ALL.iter().position(|(mode, _, _)| *mode == m)),
         )
-        .size_full()
-        .p(px(8.))
-        .border_1()
-        .border_color(Hsla {
-            h: 0.0,
-            s: 0.0,
-            l: 1.0,
-            a: 0.07,
+        .bar()
+        .hide_text(!labels)
+        .on_change(move |ix, _, cx| {
+            v_mode.update(cx, |this, cx| {
+                if let Some(&(mode, _, _)) = InspectorMode::ALL.get(ix) {
+                    this.inspector = this.inspector.chose(mode);
+                    cx.notify();
+                }
+            });
         })
+        .on_deselect(move |_, cx| {
+            v_close.update(cx, |this, cx| {
+                this.inspector = this.inspector.toggled();
+                cx.notify();
+            });
+        })
+        .build(false);
+        let right = div()
+            .flex_1()
+            .flex_basis(px(0.))
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(Grid::U))
+            .child(drag_area("bar-drag-end"))
+            .child(
+                Btn::new("bar-undo", Kind::Ghost)
+                    .bar()
+                    .icon(IconGlyph::Undo)
+                    .title("Undo")
+                    .disabled(!state.can_undo)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.step_history(true, window, cx))),
+            )
+            .child(
+                Btn::new("bar-redo", Kind::Ghost)
+                    .bar()
+                    .icon(IconGlyph::Redo)
+                    .title("Redo")
+                    .disabled(!state.can_redo)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.step_history(false, window, cx))),
+            )
+            .child(export)
+            .child(div().ml(px(Grid::U)).child(modes));
+
+        glass(div(), cx, CHROME_GLASS, GlassEdge::Bottom)
+            .size_full()
+            .px(px(Grid::BAR_PAD))
+            .flex()
+            .items_center()
+            .gap(px(Grid::U * 3.))
+            .child(left)
+            .child(mid)
+            .child(right)
+            .into_any_element()
+    }
+
+    /// `Navigator`: page thumbnails or the outline, on docked glass at the left.
+    fn render_navigator(&self, tab: NavTab, current_page: usize, cx: &mut Context<Self>) -> AnyElement {
+        let view = cx.entity();
+        let v_tab = view.clone();
+        let tabs = Seg::new(
+            "navigator-tabs",
+            "Navigator",
+            NavTab::ALL.map(|(_, label)| (label, None)),
+            NavTab::ALL.iter().position(|(t, _)| *t == tab),
+        )
+        .on_change(move |ix, _, cx| {
+            v_tab.update(cx, |this, cx| {
+                if let Some(&(tab, _)) = NavTab::ALL.get(ix) {
+                    this.navigator = Dock::Open(tab);
+                    cx.notify();
+                }
+            });
+        })
+        .build(true);
+        let layout = self.doc_layout.clone();
+        let outline: Vec<(usize, String, StyleId)> = self
+            .document
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| matches!(b.kind, BlockKind::Paragraph { .. }) && inspector::OUTLINE_STYLES.iter().any(|(id, _)| b.style.as_str() == *id))
+            .map(|(ix, b)| (ix, b.plain_text(), b.style.clone()))
+            .collect();
+        let caret_block = self.sel_head.block_idx;
+        let body = ui::swap("navigator-swap", format!("nav-{tab:?}"), move |window, cx| {
+            let view = view.clone();
+            let rows: Vec<AnyElement> = match tab {
+                NavTab::Pages => (0..layout.page_count())
+                    .map(|page| page_thumb(page, page == current_page, layout.clone(), view.clone(), window, cx))
+                    .collect(),
+                NavTab::Outline => outline
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (block, text, style))| {
+                        outline_row(i, *block, text.clone(), style, *block == caret_block, view.clone())
+                    })
+                    .collect(),
+            };
+            div().flex().flex_col().gap(px(Grid::U)).children(rows).into_any_element()
+        });
+        glass(div(), cx, CHROME_GLASS, GlassEdge::Right)
+            .id("navigator")
+            .aria_label("Navigator")
+            .w(px(Grid::NAV_W))
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(div().flex_none().p(px(Grid::INSPECTOR_PAD)).pb(px(Grid::U)).child(tabs))
+            .child(
+                ScrollView::new("navigator-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .scrollbar(Scrollbars::Mode(ScrollbarMode::Scrolling))
+                    .accessibility_label("Pages and outline")
+                    .child(div().px(px(Grid::INSPECTOR_PAD)).pt(px(Grid::U)).pb(px(Grid::INSPECTOR_PAD)).child(body)),
+            )
+            .into_any_element()
+    }
+
+    /// Scrolls the canvas so `page` sits under the bar.
+    fn reveal_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        let Some(sheet) = self.doc_layout.pages.get(page).map(|p| p.sheet_bounds) else {
+            return;
+        };
+        let target = self.anchors.stage.get().top() + px(Grid::CANVAS_TOP_PAD);
+        let offset = self.canvas_scroll.offset();
+        self.canvas_scroll.set_offset(point(offset.x, (offset.y - (sheet.top() - target)).min(px(0.))));
+        cx.notify();
+    }
+
+    /// The page under the reading line, a third of the way down the stage.
+    fn current_page(&self) -> usize {
+        let stage = self.anchors.stage.get();
+        let line = stage.top() + stage.size.height / 3.;
+        let pages = &self.doc_layout.pages;
+        pages
+            .iter()
+            .position(|p| p.sheet_bounds.bottom() + px(Grid::PAGE_GAP) > line)
+            .unwrap_or(pages.len().saturating_sub(1))
+    }
+}
+
+/// A navigator page thumbnail: the page's shape in miniature (its rows as rules of ink, its figures
+/// and tables as wells), ringed in violet when it is the page being read.
+fn page_thumb(
+    page: usize,
+    on: bool,
+    layout: Rc<DocumentLayout>,
+    view: Entity<EditorShell>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let Some(sheet) = layout.pages.get(page).map(|p| p.sheet_bounds) else {
+        return div().into_any_element();
+    };
+    let thumb_w = Grid::NAV_W - Grid::NAV_THUMB_INSET * 2.;
+    let k = thumb_w / sheet.size.width.as_f32().max(1.);
+    let thumb_h = sheet.size.height.as_f32() * k;
+    let ring = 2. + 1.5;
+    let id = SharedString::from(format!("nav-page-{page}"));
+    let paper = canvas(
+        |_, _, _| {},
+        move |b, _, window, _| {
+            let map = |r: Bounds<Pixels>| {
+                Bounds::new(
+                    point(b.left() + (r.left() - sheet.left()) * k, b.top() + (r.top() - sheet.top()) * k),
+                    size(r.size.width * k, r.size.height * k),
+                )
+            };
+            window.paint_quad(parallax::gpui::fill(b, rgb(ChromeColors::PAPER)));
+            for deco in layout.decorations.iter().filter(|d| sheet.contains(&d.bounds.origin)) {
+                if let Some(hex) = deco.background_rgb {
+                    window.paint_quad(parallax::gpui::fill(map(deco.bounds), rgb(hex)));
+                }
+            }
+            for row in layout.rows.iter().filter(|r| r.page_idx == page) {
+                let (rect, hex) = match &row.kind {
+                    VisualRowKind::Text { text_origin, shaped, .. } => (
+                        Bounds::new(*text_origin + point(px(0.), row.line_height * 0.3), size(shaped.width, row.line_height * 0.4)),
+                        ChromeColors::GHOST,
+                    ),
+                    VisualRowKind::Image { image_bounds, .. } => (*image_bounds, ChromeColors::PAPER_WELL),
+                    VisualRowKind::TableRow { .. } | VisualRowKind::Divider { .. } => (row.row_bounds, ChromeColors::PAPER_RULE),
+                };
+                window.paint_quad(parallax::gpui::fill(map(rect), rgb(hex)));
+            }
+        },
+    )
+    .size_full();
+    let button = div()
+        .id(id.clone())
+        .role(parallax::gpui::Role::Button)
+        .aria_label(SharedString::from(format!("Page {}", page + 1)))
+        .aria_selected(on)
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(Grid::U))
+        .pt(px(Grid::U * 2.))
+        .pb(px(Grid::U))
+        .rounded(px(Grid::CONTROL_RADIUS))
+        .cursor_pointer()
+        .text_size(px(Grid::TEXT_SMALL))
+        .text_color(rgb(if on { ChromeColors::INK } else { ChromeColors::INK2 }))
+        .hover(|s| s.text_color(rgb(ChromeColors::INK)))
+        .on_click(move |_, _, cx| view.update(cx, |this, cx| this.reveal_page(page, cx)))
+        .child(
+            div()
+                .relative()
+                .w(px(thumb_w))
+                .h(px(thumb_h))
+                .rounded(px(1.))
+                .child(paper)
+                .when(on, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(-ring))
+                            .left(px(-ring))
+                            .w(px(thumb_w + ring * 2.))
+                            .h(px(thumb_h + ring * 2.))
+                            .rounded(px(1. + ring))
+                            .border(px(1.5))
+                            .border_color(rgb(ChromeColors::VIOLET)),
+                    )
+                }),
+        )
+        .child((page + 1).to_string());
+    pressable(id, false, button, window, cx)
+        .animate(SharedString::from(format!("nav-page-in-{page}")))
+        .add_effects(row_in(page))
+        .into_any_element()
+}
+
+/// An outline row: headings in ink, questions and second-level headings indented.
+fn outline_row(
+    index: usize,
+    block: usize,
+    text: String,
+    style: &StyleId,
+    on: bool,
+    view: Entity<EditorShell>,
+) -> AnyElement {
+    let level = inspector::OUTLINE_STYLES.iter().find(|(id, _)| style.as_str() == *id).map(|(_, level)| *level);
+    let (strong, indented) =
+        (level == Some(inspector::OutlineLevel::Top), level == Some(inspector::OutlineLevel::Nested));
+    div()
+        .id(SharedString::from(format!("nav-outline-{block}")))
+        .role(parallax::gpui::Role::Button)
+        .aria_label(SharedString::from(text.clone()))
+        .aria_selected(on)
+        .flex_none()
+        .h(px(Grid::CONTROL_H))
         .flex()
         .items_center()
-        .justify_between()
-        .gap(px(12.))
-        // Left zone (`flex_1`): Window controls + Document Setup button + Draggable Title & Status Dot
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(176.))
-                .h(px(Grid::CONTROL_H))
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .px(px(4.))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(close_dot)
-                        .child(min_dot)
-                        .child(zoom_dot),
-                )
-                .child(
-                    Button::new("tb-view-navigator")
-                        .w(px(Grid::CONTROL_H))
-                        .h(px(Grid::CONTROL_H))
-                        .variant(ButtonVariant::Secondary)
-                        .accessibility_label("Toggle document setup view")
-                        .child(vector_icon(IconGlyph::Sidebar, 15., fg))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.inspector_open = true;
-                            this.inspector_mode = match this.inspector_mode {
-                                InspectorMode::Document => InspectorMode::Format,
-                                InspectorMode::Format => InspectorMode::Document,
-                            };
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .id("titlebar-drag-area")
-                        .flex_1()
-                        .min_w(px(0.))
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .window_control_area(WindowControlArea::Drag)
-                        .on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, window, _| {
-                            if event.click_count >= 2 {
-                                window.zoom_window();
-                            } else {
-                                window.start_window_move();
-                            }
-                        })
-                        .child(if state.editing_title {
-                            div()
-                                .w(px(208.))
-                                .child(self.title_field.clone())
-                                .into_any_element()
-                        } else {
-                            div()
-                                .id("doc-title-stack")
-                                .h(px(Grid::CONTROL_H))
-                                .px(px(8.))
-                                .rounded(px(Grid::CONTROL_RADIUS))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(ChromeColors::CONTROL_BG)))
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    let t = this.document.title.clone();
-                                    this.title_field.update(cx, |tf, cx| {
-                                        tf.set_text(&t, window, cx);
-                                    });
-                                    this.editing_title = true;
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(GpuiFontWeight::MEDIUM)
-                                        .text_color(fg)
-                                        .child(state.title.clone()),
-                                )
-                                .child(
-                                    Presence::new("save-status-presence", div().relative().flex().items_center())
-                                        .entering(overlap_enter_effects())
-                                        .exiting(overlap_exit_effects())
-                                        .child(status_label, move |_, _| {
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .child(
-                                                    div()
-                                                        .w(px(6.))
-                                                        .h(px(6.))
-                                                        .rounded_full()
-                                                        .bg(rgb(status_hex)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.5))
-                                                        .text_color(dim_fg)
-                                                        .child(status_label),
-                                                )
-                                                .into_any_element()
-                                        }),
-                                )
-                                .into_any_element()
-                        }),
-                ),
-        )
-        // Center zone (`auto`): Symmetric 32px-tall insertion & rich-block clusters (zero `"···"` tag!)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(div().w(px(68.)).child(add_strip))
-                .child(
-                    Button::new("tb-callout-btn")
-                        .w(px(Grid::CONTROL_H))
-                        .h(px(Grid::CONTROL_H))
-                        .variant(ButtonVariant::Secondary)
-                        .accessibility_label("Insert callout")
-                        .child(vector_icon(IconGlyph::Comment, 15., purple_soft))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.insert_callout(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("tb-media-stage-btn")
-                        .w(px(Grid::CONTROL_H))
-                        .h(px(Grid::CONTROL_H))
-                        .variant(if state.staging_open {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Secondary
-                        })
-                        .accessibility_label("Insert and stage figure")
-                        .child(media_icon)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            if matches!(this.image_staging, ImageStagingState::Staging { .. }) {
-                                this.dispatch_image_staging(ImageStagingEvent::Cancel, window, cx);
-                            } else {
-                                let budget = this
-                                    .doc_layout
-                                    .remaining_page_space_pt(this.sel_head, &this.document);
-                                this.dispatch_image_staging(
-                                    ImageStagingEvent::Open {
-                                        visual: ImageVisualKind::CircuitSchematic,
-                                        caption: "Figure 1 — Four-stage MUX register".to_string(),
-                                        budget,
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }
-                        })),
-                )
-                .child(div().w(px(196.)).child(object_strip)),
-        )
-        // Right zone (`flex_1`): History + Save confirmation pulse + Sliding Inspector mode rail
-        .child(
-            div()
-                .flex_1()
-                .h(px(Grid::CONTROL_H))
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(8.))
-                .child(div().w(px(68.)).child(history_strip))
-                .child(
-                    div()
-                        .relative()
-                        .w(px(Grid::CONTROL_H))
-                        .h(px(Grid::CONTROL_H))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when_some(state.pulse, |wrap, p| {
-                            let expand = 7.0 * p;
-                            let alpha = (1.0 - p).clamp(0.0, 1.0) * 0.65;
-                            wrap.child(
-                                div()
-                                    .absolute()
-                                    .left(px(-expand))
-                                    .top(px(-expand))
-                                    .w(px(Grid::CONTROL_H + expand * 2.0))
-                                    .h(px(Grid::CONTROL_H + expand * 2.0))
-                                    .rounded(px(Grid::CONTROL_RADIUS + expand))
-                                    .border_2()
-                                    .border_color(rgb(ChromeColors::MINT).opacity(alpha)),
-                            )
-                        })
-                        .child(
-                            Button::new("tb-save-export")
-                                .w(px(Grid::CONTROL_H))
-                                .h(px(Grid::CONTROL_H))
-                                .variant(ButtonVariant::Secondary)
-                                .accessibility_label("Save document to vault")
-                                .child(save_icon)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.flush_save(cx);
-                                })),
-                        ),
-                )
-                .child(mode_rail),
-        )
+        .px(px(Grid::U * 2.))
+        .when(indented, |d| d.pl(px(Grid::U * 5.)))
+        .rounded(px(Grid::CONTROL_RADIUS))
+        .cursor_pointer()
+        .text_color(rgb(if strong || on { ChromeColors::INK } else { ChromeColors::INK2 }))
+        .when(on, |d| d.bg(Veil::at(Veil::THUMB)))
+        .hover(|s| s.bg(Veil::at(Veil::WELL)).text_color(rgb(ChromeColors::INK)))
+        .on_click(move |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.move_cursor_to(DocPos::at(block, 0), false, None, window, cx);
+                window.focus(&this.doc_focus, cx);
+                cx.notify();
+            });
+        })
+        .child(div().min_w_0().truncate().child(text))
+        .animate(SharedString::from(format!("nav-outline-in-{block}")))
+        .add_effects(row_in(index))
         .into_any_element()
-    }
 }
 
 impl Render for EditorShell {
@@ -2873,14 +3003,12 @@ impl Render for EditorShell {
         let Ok(theme) = Theme::try_global(cx) else {
             return div().child("Theme not initialized").into_any_element();
         };
-
         let theme_background = theme.colors.background;
-        let fg = theme.colors.foreground;
-        let muted_fg = theme.colors.muted_foreground;
-        let purple = theme.colors.primary;
+        let ink = theme.colors.foreground;
+        let ring = theme.size.focus_ring_width;
+        let violet: Hsla = rgb(ChromeColors::VIOLET).into();
 
-        // 1. Sync Wayland/CSD client inset + corner radii so OS blur/shadow matches our R=20 continuous shell
-        //    with zero faint square window facade!
+        // 1. The client-side frame: inset and corner radii follow tiling, so OS blur and shadow match.
         let (csd_inset, win_radii, framed_csd, resize_edges) = match window.window_decorations() {
             Decorations::Client { tiling } if !window.is_maximized() && !window.is_fullscreen() => {
                 let r = px(Grid::WINDOW_RADIUS);
@@ -2902,36 +3030,43 @@ impl Render for EditorShell {
         }
         window.set_client_corner_radii(win_radii);
 
-        // 2. Advance implicit physics:
-        //    - Inspector seam width (`1:1` direct while held, spring on release)
-        let shown_inspector_w = if matches!(self.seam_state, InspectorSeamState::Dragging { .. }) {
+        // 2. The desk the docked glass leaves: the inspector's width follows the seam 1:1 while held and
+        //    moves (260ms) otherwise; the page re-centres with it, and Fit grows the page to fill it.
+        let seam_held = matches!(self.seam_state, InspectorSeamState::Dragging { .. });
+        let shown_inspector_w = if seam_held {
             self.inspector_width
         } else {
-            self.inspector_width_anim
-                .animate(self.inspector_width, move_transition(), window, cx)
+            self.inspector_width_anim.animate(self.inspector_width, move_transition(), window, cx)
         };
-        let target_right_inset = if self.inspector_open {
-            shown_inspector_w + Grid::CHROME_MARGIN * 2.0
+        let nav_tab = self.navigator.shown();
+        let inspector_mode = self.inspector.shown();
+        let left_target = if nav_tab.is_some() { Grid::NAV_W } else { 0. };
+        let right_target = if inspector_mode.is_some() { self.inspector_width } else { 0. };
+        let left_inset = window.animated("canvas-left-inset", left_target, move_transition(), cx);
+        let right_inset = if seam_held {
+            right_target
         } else {
-            0.0
+            window.animated("canvas-right-inset", right_target, move_transition(), cx)
         };
-        let canvas_right_inset = window.animated(
-            "canvas-right-inset",
-            px(target_right_inset),
-            move_transition(),
-            cx,
-        );
+        let stage = self.anchors.stage.get();
+        let stage_w = if stage.size.width > px(0.) {
+            stage.size.width.as_f32()
+        } else {
+            window.viewport_size().width.as_f32() - csd_inset.as_f32() * 2.
+        };
+        let target_scale = self.zoom.scale(stage_w - left_target - right_target, self.document.page_setup.width_pt);
+        let scale = if seam_held {
+            target_scale
+        } else {
+            window.animated("canvas-scale", target_scale, move_transition(), cx)
+        };
+        let scale = (scale * 100.).round() / 100.;
 
-        //    - Save confirmation pulse (`PULSE_MS = 650ms` Mint `#5ED6A2` ring + `SaveArrow ↔ Check` crossfade)
+        // 3. Save pulse and figure flight.
         let pulse_progress = match &mut self.save_feedback {
             SaveFeedback::Idle => None,
             SaveFeedback::Confirming { ring } => {
-                let p = ring.animate(
-                    1.0,
-                    Timing::new(Duration::from_millis(PULSE_MS), EASE_OUT),
-                    window,
-                    cx,
-                );
+                let p = ring.animate(1.0, timing(PULSE_MS, motion::LINEAR), window, cx);
                 if ring.phase() == Phase::Ended {
                     self.save_feedback = SaveFeedback::Idle;
                     None
@@ -2940,53 +3075,60 @@ impl Render for EditorShell {
                 }
             }
         };
-
-        //    - Staged figure curved arc-flight (`ARC_FLIGHT_MS = 300ms` via `MaterialRectArcTween`)
-        let active_flight = if let Some(flight) = &mut self.figure_flight {
-            let p = flight
-                .progress
-                .animate(1.0, entrance_transition(ARC_FLIGHT_MS), window, cx);
-            if flight.progress.phase() == Phase::Ended {
-                self.figure_flight = None;
-                None
-            } else {
-                let target_bounds = self
-                    .doc_layout
-                    .rows
-                    .iter()
-                    .find_map(|r| match (&r.kind, r.block_idx == flight.block_idx) {
-                        (VisualRowKind::Image { image_bounds, .. }, true) => Some(*image_bounds),
-                        _ => None,
-                    });
-                Some((flight.block_idx, flight.visual, flight.from_bounds, target_bounds, p))
-            }
-        } else {
-            None
+        let figure_target = |layout: &DocumentLayout, block: usize| {
+            layout.rows.iter().find_map(|r| match (&r.kind, r.block_idx == block) {
+                (VisualRowKind::Image { image_bounds, .. }, true) => Some(*image_bounds),
+                _ => None,
+            })
         };
-        let hidden_flight_block = active_flight.and_then(|(b_idx, _, _, tgt, _)| tgt.map(|_| b_idx));
+        let mut flight_frame = None;
+        let mut landed_frame = None;
+        match self.figure_flight.as_mut() {
+            Some(FigureFlight::Flying { block_idx, visual, from_bounds, progress }) => {
+                let p = progress.animate(1.0, timing(ARC_MS, motion::LINEAR), window, cx);
+                let block = *block_idx;
+                if progress.phase() == Phase::Ended {
+                    self.figure_flight = Some(FigureFlight::Landed { block_idx: block, ring: Implicit::new(0.0) });
+                } else if let Some(to) = figure_target(&self.doc_layout, block) {
+                    flight_frame = Some((block, *visual, arc_bounds(*from_bounds, to, p)));
+                }
+            }
+            Some(FigureFlight::Landed { block_idx, ring }) => {
+                let p = ring.animate(1.0, timing(PULSE_MS, motion::LINEAR), window, cx);
+                if ring.phase() == Phase::Ended {
+                    self.figure_flight = None;
+                } else if let Some(at) = figure_target(&self.doc_layout, *block_idx) {
+                    landed_frame = Some((at, p));
+                }
+            }
+            None => {}
+        }
+        let hidden_flight_block = flight_frame.map(|(block, _, _)| block);
 
+        // 4. The paper, a cached view repainted only when what it shows changes.
         let is_doc_focused = self.doc_focus.is_focused(window);
         let (sel_start, sel_end) = self.ordered_selection();
         let staging_open = matches!(self.image_staging, ImageStagingState::Staging { .. });
-        let cached_source = self.layout_source.as_ref().filter(|(doc, dpi)| {
-            **doc == self.document && *dpi == window.scale_factor()
-        });
+        let cached_source = self
+            .layout_source
+            .as_ref()
+            .filter(|(doc, dpi)| **doc == self.document && *dpi == window.scale_factor());
         if cached_source.is_none() {
             self.document_counts = self.document.word_and_char_count();
         }
-        let canvas_document = cached_source
-            .map(|(doc, _)| doc.clone())
-            .unwrap_or_else(|| Rc::new(self.document.clone()));
-        let cached_layout = cached_source
-            .filter(|_| self.doc_layout.scale == (f32::from(self.zoom_percent) / 100.).clamp(0.5, 2.5))
-            .map(|_| self.doc_layout.clone());
+        let canvas_document =
+            cached_source.map(|(doc, _)| doc.clone()).unwrap_or_else(|| Rc::new(self.document.clone()));
+        let cached_layout = cached_source.filter(|_| self.doc_layout.scale == scale).map(|_| self.doc_layout.clone());
+        // The canvas scroll view keeps its focus ring's width inside its edges; the insets are the canvas's.
+        let insets = ((px(left_inset) - ring).max(px(0.)), (px(right_inset) - ring).max(px(0.)));
         let paper_canvas = DocumentCanvas {
             shell: cx.entity().clone(),
             focus_handle: self.doc_focus.clone(),
             document: canvas_document,
             cached_layout: cached_layout.clone(),
             fonts: self.fonts.clone(),
-            zoom_percent: self.zoom_percent,
+            scale,
+            insets,
             hidden_flight_block,
             edit_target: self.edit_target,
             band_caret: self.band_caret,
@@ -2994,424 +3136,315 @@ impl Render for EditorShell {
             show_caret: is_doc_focused,
             sel_start,
             sel_end,
-            selection_color: purple.opacity(0.24),
-            caret_color: purple,
+            selection_color: violet.opacity(0.28),
+            caret_color: violet,
             find_matches: match &self.find {
                 FindState::Open { matches, current } => (matches.clone(), *current),
                 FindState::Closed => (Rc::from([]), None),
             },
         };
-        let paper_view = window.use_keyed_state("cached-document-paper", cx, |_, _| {
-            editor::PaperView(paper_canvas.clone())
-        });
+        let paper_view =
+            window.use_keyed_state("cached-document-paper", cx, |_, _| editor::PaperView(paper_canvas.clone()));
         // A pending caret reveal needs a prepaint even when nothing visible changed.
-        let changed = !paper_view.read(cx).0.same_paint_inputs(&paper_canvas)
-            || self.caret_reveal == CaretReveal::Pending;
+        let changed =
+            !paper_view.read(cx).0.same_paint_inputs(&paper_canvas) || self.caret_reveal == CaretReveal::Pending;
         paper_view.update(cx, |view, cx| {
             view.0 = paper_canvas;
             if changed {
                 cx.notify();
             }
         });
-        let paper = if let Some((layout, page)) = cached_layout.as_ref()
-            .and_then(|layout| layout.pages.last().map(|page| (layout, page)))
-        {
-            let height = page.sheet_bounds.bottom() - layout.bounds.top() + px(64.);
-            paper_view.cached(parallax::gpui::StyleRefinement::default()
-                .w_full().min_w(page.sheet_bounds.size.width + px(48.)).h(height))
-                .into_any_element()
-        } else {
-            paper_view.into_any_element()
+        let paper = match cached_layout.as_ref().and_then(|layout| layout.pages.last().map(|page| (layout, page))) {
+            Some((layout, page)) => {
+                let height = page.sheet_bounds.bottom() - layout.bounds.top() + px(Grid::CANVAS_BOTTOM_PAD);
+                let width = insets.0 + page.sheet_bounds.size.width + px(Grid::PAGE_GUTTER * 2.) + insets.1;
+                paper_view
+                    .cached(parallax::gpui::StyleRefinement::default().w_full().min_w(width).h(height))
+                    .into_any_element()
+            }
+            None => paper_view.into_any_element(),
         };
-        let page_count = self.doc_layout.pages.len().max(1);
-        let (word_count, _) = self.document_counts;
-        let selected_words = (sel_start < sel_end)
-            .then(|| self.document.extract_doc_range(sel_start, sel_end).split_whitespace().count());
 
-        let toolbar_state = ToolbarState {
-            title: self.document.title.clone(),
-            editing_title: self.editing_title,
-            mode: self.inspector_open.then_some(self.inspector_mode),
+        // 5. The bar: a cached view of its own.
+        let title = self.document.title.clone();
+        let title_w = {
+            let font = Font { family: self.fonts.sans.clone(), weight: GpuiFontWeight::MEDIUM, ..Default::default() };
+            let run = TextRun { len: title.len(), font, color: ink, background_color: None, underline: None, strikethrough: None };
+            let shaped = window.text_system().shape_line(SharedString::from(title.clone()), px(Grid::TEXT_LABEL), &[run], None);
+            (shaped.width.as_f32() + Grid::U * 5.).clamp(Grid::U * 10., Grid::U * 70.)
+        };
+        let bar_state = BarState {
+            labels: stage_w >= Grid::BAR_LABELS_MIN_W,
+            navigator_open: nav_tab.is_some(),
+            inspector: inspector_mode,
             staging_open,
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
             status: self.save_status_meta(),
             pulse: pulse_progress,
-            fg,
+            title_w,
         };
         let owner = cx.entity();
-        let toolbar = window.use_keyed_state("command-bar-view", cx, |_, _| Toolbar {
-            owner, state: toolbar_state.clone(),
-        });
-        if toolbar.read(cx).state != toolbar_state {
-            toolbar.update(cx, |toolbar, cx| {
-                toolbar.state = toolbar_state;
+        let bar = window.use_keyed_state("command-bar-view", cx, |_, _| Bar { owner, state: bar_state.clone() });
+        if bar.read(cx).state != bar_state {
+            bar.update(cx, |bar, cx| {
+                bar.state = bar_state;
                 cx.notify();
             });
         }
-        let command_bar = toolbar.cached(parallax::gpui::StyleRefinement::default()
-            .absolute().top(px(Grid::CHROME_MARGIN)).left(px(Grid::CHROME_MARGIN))
-            .right(px(Grid::CHROME_MARGIN)).h(px(Grid::BAR_HEIGHT)));
-        let scroll_y = -self.canvas_scroll.offset().y.as_f32();
-
-        // Layer 2: Bottom-left quiet floating Zoom & Document count bar (`bottom: 12, left: 12, h: 36, R: 12`)
-        let bottom_hud = apply_frost_glass(
-            continuous(div(), Grid::MENU_RADIUS),
-            cx,
-            24.0,
-            0.35,
-        )
-        .absolute()
-        .bottom(px(Grid::CHROME_MARGIN))
-        .left(px(Grid::CHROME_MARGIN))
-        .h(px(36.))
-        .p(px(4.))
-        .pr(px(12.))
-        .border_1()
-        .border_color(Hsla {
-            h: 0.0,
-            s: 0.0,
-            l: 1.0,
-            a: 0.06,
-        })
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .child(
-            div().w(px(80.)).child(
-                Select::new("toolbar-zoom-select", &self.zoom_select)
-                    .w_full()
-                    .size(ControlSize::Small)
-                    .label("Zoom level")
-                    .accessibility_id("toolbar-zoom-select"),
-            ),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(muted_fg)
-                .child(format!(
-                    "{page_count} {} · {}",
-                    if page_count == 1 { "page" } else { "pages" },
-                    match selected_words {
-                        Some(n) => format!("{n} of {word_count} words selected"),
-                        None if word_count == 1 => "1 word".to_string(),
-                        None => format!("{word_count} words"),
-                    },
-                )),
+        let bar = bar.cached(
+            parallax::gpui::StyleRefinement::default().absolute().top_0().left_0().right_0().h(px(Grid::BAR_HEIGHT)),
         );
 
-        // Layer 3: Floating Coloured-Frost Inspector Drawer (`top: 72, right: 12, bottom: 12, R: 20`)
-        //          with 280ms ease-out entrance, 224ms (-20%) ease-in exit, and rubber-banded resize seam!
-        let drawer_enter = Effects::new()
-            .fade_in()
-            .duration(Duration::from_millis(PANEL_IN_MS))
-            .curve(EASE_OUT)
-            .move_x(Some(px(shown_inspector_w + 20.0)), Some(px(0.)))
-            .curve(motion::REBOUND);
-        let drawer_exit = Effects::new()
-            .fade_out()
-            .duration(Duration::from_millis(PANEL_OUT_MS))
-            .curve(EASE_IN)
-            .move_x(Some(px(0.)), Some(px(shown_inspector_w + 20.0)));
-
-        let view_drawer_host = cx.entity().clone();
-        let inspector_content = self.inspector_content.clone();
-        let seam_active = matches!(
-            self.seam_state,
-            InspectorSeamState::Hovered | InspectorSeamState::Dragging { .. }
-        );
-        let seam_dragging = matches!(self.seam_state, InspectorSeamState::Dragging { .. });
-        let mut inspector_presence = Presence::new(
-            "inspector-drawer-presence",
-            div()
-                .absolute()
-                .top(px(Grid::INSPECTOR_TOP))
-                .right(px(Grid::CHROME_MARGIN))
-                .bottom(px(Grid::CHROME_MARGIN)),
+        // 6. Docked navigator and inspector: they slide in from their window edge and back out to it.
+        let current_page = self.current_page();
+        let mut navigator = Presence::new(
+            "navigator-presence",
+            div().absolute().top(px(Grid::BAR_HEIGHT)).bottom_0().left_0(),
         )
-        .entering(drawer_enter)
-        .exiting(drawer_exit);
+        .entering(panel_in(-Grid::NAV_W))
+        .exiting(panel_out(-Grid::NAV_W));
+        if let Some(tab) = nav_tab {
+            let nav = self.render_navigator(tab, current_page, cx);
+            let nav = Rc::new(Cell::new(Some(nav)));
+            navigator = navigator.child("navigator", move |_, _| nav.take().unwrap_or_else(|| div().into_any_element()));
+        }
 
-        if self.inspector_open {
-            if inspector_content.read(cx).width != shown_inspector_w {
-                inspector_content.update(cx, |content, cx| {
-                    content.width = shown_inspector_w;
-                    cx.notify();
-                });
-            }
-            inspector_presence = inspector_presence.child("inspector-drawer", move |win, cx_app| {
-                let handle_h = win.animated(
-                    "inspector-seam-pill-h",
-                    px(if seam_dragging {
-                        64.0
-                    } else if seam_active {
-                        52.0
-                    } else {
-                        36.0
-                    }),
-                    move_transition(),
-                    cx_app,
-                );
-                let handle_color: Hsla = if seam_dragging {
-                    rgb(ChromeColors::PURPLE).into()
-                } else if seam_active {
-                    rgb(ChromeColors::PURPLE_SOFT).opacity(0.65).into()
-                } else {
-                    Hsla {
-                        h: 0.0,
-                        s: 0.0,
-                        l: 1.0,
-                        a: 0.14,
-                    }
+        let mut inspector_panel = Presence::new(
+            "inspector-presence",
+            div().absolute().top(px(Grid::BAR_HEIGHT)).bottom_0().right_0(),
+        )
+        .entering(panel_in(shown_inspector_w))
+        .exiting(panel_out(shown_inspector_w));
+        if inspector_mode.is_some() {
+            let content = self.inspector_content.clone();
+            let seam_state = self.seam_state;
+            let view = cx.entity();
+            inspector_panel = inspector_panel.child("inspector", move |_, cx| {
+                let (v_down, v_hover) = (view.clone(), view.clone());
+                // `.seam`: 8px of grip over the glass's edge; its 2px line shows on hover, violet while held.
+                let line = match seam_state {
+                    InspectorSeamState::Idle => parallax::gpui::transparent_black(),
+                    InspectorSeamState::Hovered => Veil::at(Veil::THUMB),
+                    InspectorSeamState::Dragging { .. } => rgb(ChromeColors::VIOLET).into(),
                 };
-
-                let v_seam_down = view_drawer_host.clone();
-                let v_seam_move = view_drawer_host.clone();
-                div()
+                let seam = div()
+                    .id("inspector-resize-seam")
+                    .role(parallax::gpui::Role::Splitter)
+                    .aria_label("Resize inspector")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(-Grid::U))
+                    .w(px(Grid::U * 2.))
+                    .cursor_ew_resize()
+                    .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        v_down.update(cx, |s, cx| {
+                            s.seam_state = InspectorSeamState::Dragging {
+                                start_x: event.position.x.as_f32(),
+                                start_width: s.inspector_width,
+                            };
+                            cx.notify();
+                        });
+                    })
+                    .on_hover(move |hovered: &bool, _, cx| {
+                        v_hover.update(cx, |s, cx| {
+                            if !matches!(s.seam_state, InspectorSeamState::Dragging { .. }) {
+                                s.seam_state = if *hovered { InspectorSeamState::Hovered } else { InspectorSeamState::Idle };
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .child(div().absolute().top_0().bottom_0().left(px(Grid::U - 1.)).w(px(2.)).bg(line));
+                glass(div(), cx, CHROME_GLASS, GlassEdge::Left)
                     .relative()
+                    .w(px(shown_inspector_w))
                     .h_full()
-                    .flex()
-                    .flex_row()
-                    // Interactive left resize seam (`14px` hit target, rubber-banded past bounds)
-                    .child(
-                        div()
-                            .id("inspector-resize-seam")
-                            .w(px(14.))
-                            .h_full()
-                            .mr(px(-6.))
-                            .cursor_ew_resize()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |event: &MouseDownEvent, _, cx| {
-                                    v_seam_down.update(cx, |s, cx| {
-                                        s.seam_state = InspectorSeamState::Dragging {
-                                            start_x: event.position.x.as_f32(),
-                                            start_width: s.inspector_width,
-                                        };
-                                        cx.notify();
-                                    });
-                                },
-                            )
-                            .on_hover(move |hovered: &bool, _, cx| {
-                                v_seam_move.update(cx, |s, cx| {
-                                    if !matches!(s.seam_state, InspectorSeamState::Dragging { .. }) {
-                                        s.seam_state = if *hovered {
-                                            InspectorSeamState::Hovered
-                                        } else {
-                                            InspectorSeamState::Idle
-                                        };
-                                        cx.notify();
-                                    }
-                                });
-                            })
-                            .child(
-                                div()
-                                    .w(px(4.))
-                                    .h(handle_h)
-                                    .rounded_full()
-                                    .bg(handle_color),
-                            ),
-                    )
-                    // Floating Coloured-Frost Glass Panel (`304px` default, `16px` symmetric padding)
-                    .child(
-                        apply_frost_glass(
-                            continuous(div(), Grid::INSPECTOR_RADIUS),
-                            cx_app,
-                            34.0,
-                            1.0,
-                        )
-                        .w(px(shown_inspector_w))
-                        .h_full()
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(Hsla {
-                            h: 0.0,
-                            s: 0.0,
-                            l: 1.0,
-                            a: 0.07,
-                        })
-                        .flex()
-                        .flex_col()
-                        .child(
-                            inspector_content.clone().cached(parallax::gpui::StyleRefinement::default().size_full()),
-                        ),
-                    )
+                    .child(content.clone().cached(parallax::gpui::StyleRefinement::default().size_full()))
+                    .child(seam)
                     .into_any_element()
             });
         }
 
-        // Layer 4: Trigger-anchored Figure Staging Glass Sheet (`0.95` start scale, `200ms` in, `160ms` `-20%` out)
-        let mut staging_presence = Presence::new(
-            "image-staging-presence",
-            div()
-                .absolute()
-                .top(px(68.))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center(),
-        )
-        .entering(popover_enter_effects(point(px(0.), px(-10.))))
-        .exiting(popover_exit_effects(point(px(0.), px(-10.))));
+        // 7. Floating glass: the page counter, the selection bar, the figure sheet and the find bar.
+        let (word_count, _) = self.document_counts;
+        let hud = self.render_hud(scale, current_page, word_count, cx);
+        let hud = div()
+            .absolute()
+            .bottom(px(Grid::U * 3.))
+            .left(px(left_inset))
+            .right(px(right_inset))
+            .flex()
+            .justify_center()
+            .child(hud);
 
+        let selbar_at = (self.edit_target == EditTarget::Body && sel_start < sel_end && stage.size.width > px(0.))
+            .then(|| {
+                let (a, b) = (self.doc_layout.caret_bounds(sel_start), self.doc_layout.caret_bounds(sel_end));
+                let x = if a.top() == b.top() {
+                    (a.left() + b.right()) / 2.
+                } else {
+                    self.doc_layout.pages.get(self.caret_page()).map_or(a.left(), |p| p.body_bounds.center().x)
+                };
+                let x = (x - stage.left()).clamp(px(SELBAR_EDGE), (stage.size.width - px(SELBAR_EDGE)).max(px(SELBAR_EDGE)));
+                let y = (a.top() - stage.top()).max(px(Grid::BAR_HEIGHT + Grid::HUD_HEIGHT + Grid::U * 2.))
+                    - px(Grid::FLOAT_GAP);
+                point(x - px(SELBAR_W / 2.), y - px(SELBAR_H))
+            });
+        let selbar_presence = Presence::new("selbar-presence", div().absolute().inset_0())
+            .entering(pop_in(anchor(0.5, 1.)))
+            .exiting(pop_out(anchor(0.5, 1.)));
+        let selbar_presence = match selbar_at {
+            Some(at) => {
+                let bar = self.render_selbar(cx);
+                let bar = Rc::new(Cell::new(Some(bar)));
+                selbar_presence.child("selbar", move |_, _| {
+                    div()
+                        .absolute()
+                        .left(at.x)
+                        .top(at.y)
+                        .child(bar.take().unwrap_or_else(|| div().into_any_element()))
+                        .into_any_element()
+                })
+            }
+            None => selbar_presence,
+        };
+
+        let figure_button = self.anchors.figure_button.get();
+        let sheet_left = (figure_button.center().x - stage.left() - px(Grid::STAGING_W / 2.)).max(px(Grid::FLOAT_GAP));
+        let mut staging = Presence::new(
+            "image-staging-presence",
+            div().absolute().top(px(Grid::BAR_HEIGHT + Grid::FLOAT_GAP)).left(sheet_left),
+        )
+        .entering(pop_in(anchor(0.5, 0.)))
+        .exiting(pop_out(anchor(0.5, 0.)));
         if staging_open {
-            let staged_snapshot = self.image_staging.clone();
-            let view_stage_host = cx.entity().clone();
-            staging_presence = staging_presence.child("staging-sheet", move |win, cx_app| {
-                inspector::render_image_staging_panel(
-                    &staged_snapshot,
-                    view_stage_host.clone(),
-                    muted_fg,
-                    fg,
-                    win,
-                    cx_app,
-                )
+            let snapshot = self.image_staging.clone();
+            let view = cx.entity();
+            let page = self.caret_page();
+            let page_budget = self.empty_page_budget();
+            let anchors = self.anchors.clone();
+            staging = staging.child("staging-sheet", move |window, cx| {
+                inspector::render_image_staging_panel(&snapshot, page, page_budget, anchors.clone(), view.clone(), window, cx)
             });
         }
 
-        // Inner continuous-corner window shell (`R = 20px` when windowed, `0px` when tiled/maximized)
-        let shell_radius = if framed_csd { Grid::WINDOW_RADIUS } else { 0.0 };
-        let inner_shell = apply_stage_backdrop(
-            continuous(div(), shell_radius),
-            cx,
-            scroll_y,
-        )
-        .relative()
-        .size_full()
-        .overflow_hidden()
-        .font_family(self.fonts.sans.clone())
-        .text_color(fg)
-        .when(framed_csd, |el| {
-            el.border_1()
-                .border_color(Hsla {
-                    h: 0.0,
-                    s: 0.0,
-                    l: 1.0,
-                    a: 0.07,
-                })
-        })
-        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-            this.handle_mouse_move(event, window, cx);
-        }))
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                this.is_dragging = false;
-                if matches!(this.seam_state, InspectorSeamState::Dragging { .. }) {
-                    this.seam_state = InspectorSeamState::Idle;
-                    this.inspector_width = this
-                        .inspector_width
-                        .clamp(Grid::INSPECTOR_MIN_W, Grid::INSPECTOR_MAX_W);
-                    cx.notify();
-                }
-            }),
-        )
-        // Global editor shortcuts
-        .on_action(cx.listener(|this, _: &Find, window, cx| this.open_find(window, cx)))
-        .on_action(cx.listener(|this, _: &FindNext, window, cx| this.step_find(true, window, cx)))
-        .on_action(cx.listener(|this, _: &FindPrevious, window, cx| this.step_find(false, window, cx)))
-        .on_action(cx.listener(|this, _: &Undo, window, cx| this.step_history(true, window, cx)))
-        .on_action(cx.listener(|this, _: &Redo, window, cx| this.step_history(false, window, cx)))
-        .on_action(cx.listener(|this, _: &OpenDocumentCopy, window, cx| menus::pick_document(this.vault.clone(), window, cx)))
-        .on_action(cx.listener(|this, _: &ExportDocument, window, cx| this.export(menus::Export::Document, window, cx)))
-        .on_action(cx.listener(|this, _: &ExportText, window, cx| this.export(menus::Export::Rendered(ExportFormat::PlainText), window, cx)))
-        .on_action(cx.listener(|this, _: &ExportMarkdown, window, cx| this.export(menus::Export::Rendered(ExportFormat::Markdown), window, cx)))
-        .on_action(cx.listener(|this, _: &ExportHtml, window, cx| this.export(menus::Export::Rendered(ExportFormat::Html), window, cx)))
-        .on_action(cx.listener(|this, _: &ShowVault, window, cx| match &this.vault {
-            Some(vault) => cx.reveal_path(&vault.root().join("documents")),
-            None => menus::show_error("Document vault unavailable", "The vault directory could not be opened.".into(), window, cx),
-        }))
-        .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| { this.inspector_open = !this.inspector_open; cx.notify(); }))
-        .on_action(cx.listener(|_, _: &FullScreen, window, _| window.toggle_fullscreen()))
-        .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| window.minimize_window()))
-        .on_action(cx.listener(|_, _: &ZoomWindow, window, _| window.zoom_window()))
-        .on_action(cx.listener(|this, _: &SaveDocument, _, cx| this.flush_save(cx)))
-        .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
-            if !this.document.blocks.is_empty() {
-                this.edit_target = EditTarget::Body;
-                this.sel_anchor = DocPos::default();
-                this.sel_head = this.document.end_pos(this.document.blocks.len() - 1);
-                cx.notify();
-            }
-        }))
-        .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy_selection(cx)))
-        .on_action(cx.listener(|this, _: &CutSelection, window, cx| {
-            this.cut_selection(window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &PasteClipboard, window, cx| {
-            this.paste_clipboard(window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &ToggleBold, window, cx| {
-            this.toggle_format_on_active(FormatFlag::Bold, window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &ToggleItalic, window, cx| {
-            this.toggle_format_on_active(FormatFlag::Italic, window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &ToggleUnderline, window, cx| {
-            this.toggle_format_on_active(FormatFlag::Underline, window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &ToggleStrikethrough, window, cx| {
-            this.toggle_format_on_active(FormatFlag::Strikethrough, window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &ToggleInlineCode, window, cx| {
-            this.toggle_format_on_active(FormatFlag::InlineCode, window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &ApplyHeading1, window, cx| {
-            this.select_and_apply_style(StyleId::new("heading-1"), window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &ApplyHeading2, window, cx| {
-            this.select_and_apply_style(StyleId::new("heading-2"), window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &ApplyHeading3, window, cx| {
-            this.select_and_apply_style(StyleId::new("heading-3"), window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &ApplyBody, window, cx| {
-            this.select_and_apply_style(StyleId::new("body"), window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &EditorUp, window, cx| {
-            this.nav_vertical(-1, false, window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &EditorDown, window, cx| {
-            this.nav_vertical(1, false, window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &EditorSelectUp, window, cx| {
-            this.nav_vertical(-1, true, window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &EditorSelectDown, window, cx| {
-            this.nav_vertical(1, true, window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &EditorHome, window, cx| {
-            this.nav_line_edge(false, false, false, window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &EditorEnd, window, cx| {
-            this.nav_line_edge(true, false, false, window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &EditorSelectHome, window, cx| {
-            this.nav_line_edge(false, false, true, window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &EditorSelectEnd, window, cx| {
-            this.nav_line_edge(true, false, true, window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &EditorDocHome, window, cx| {
-            this.nav_line_edge(false, true, false, window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &EditorDocEnd, window, cx| {
-            this.nav_line_edge(true, true, false, window, cx)
-        }))
-        // Keep the canvas scrollbar inside the visible document area as the inspector resizes.
-        .child(
+        let find_bar = self.render_find_bar(cx).map(|bar| {
             div()
                 .absolute()
-                .inset_0()
-                .right(canvas_right_inset + px(4.))
-                .top(px(4.))
-                .bottom(px(4.))
-                .overflow_hidden()
-                .child(
+                .top(px(Grid::BAR_HEIGHT + Grid::FLOAT_GAP))
+                .right(px(right_inset + Grid::FLOAT_GAP))
+                .child(bar)
+        });
+
+        // 8. The figure's flight onto the page and its landing pulse, painted over everything.
+        let overlay = (flight_frame.is_some() || landed_frame.is_some()).then(|| {
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    if let Some((_, visual, at)) = flight_frame {
+                        window.paint_drop_shadows(at, Corners::all(px(4.)), parallax::gpui::CornerShape::Circular, &[theme::FLOAT_SHADOW.shadow()]);
+                        paint_vector_figure(at, visual, window);
+                    }
+                    if let Some((at, p)) = landed_frame {
+                        let (spread, alpha) = pulse(p);
+                        window.paint_quad(parallax::gpui::quad(
+                            at.dilate(px(spread)),
+                            Corners::all(px(4. + spread)),
+                            parallax::gpui::transparent_black(),
+                            parallax::gpui::Edges::all(px(spread)),
+                            rgb(ChromeColors::MINT).opacity(alpha),
+                            parallax::gpui::BorderStyle::Solid,
+                        ));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+        });
+
+        let anchors = self.anchors.clone();
+        let shell_radius = if framed_csd { Grid::WINDOW_RADIUS } else { 0.0 };
+        let inner_shell = div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(theme_background)
+            .font_family(self.fonts.sans.clone())
+            .text_size(px(Grid::TEXT_LABEL))
+            .text_color(ink)
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                this.handle_mouse_move(event, window, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.is_dragging = false;
+                    if matches!(this.seam_state, InspectorSeamState::Dragging { .. }) {
+                        // The seam settles back inside its limits.
+                        this.seam_state = InspectorSeamState::Idle;
+                        this.inspector_width = this.inspector_width.clamp(Grid::INSPECTOR_MIN_W, Grid::INSPECTOR_MAX_W);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, _: &Find, window, cx| this.open_find(window, cx)))
+            .on_action(cx.listener(|this, _: &FindNext, window, cx| this.step_find(true, window, cx)))
+            .on_action(cx.listener(|this, _: &FindPrevious, window, cx| this.step_find(false, window, cx)))
+            .on_action(cx.listener(|this, _: &Undo, window, cx| this.step_history(true, window, cx)))
+            .on_action(cx.listener(|this, _: &Redo, window, cx| this.step_history(false, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenDocumentCopy, window, cx| menus::pick_document(this.vault.clone(), window, cx)))
+            .on_action(cx.listener(|this, _: &ExportDocument, window, cx| this.export(menus::Export::Document, window, cx)))
+            .on_action(cx.listener(|this, _: &ExportText, window, cx| this.export(menus::Export::Rendered(ExportFormat::PlainText), window, cx)))
+            .on_action(cx.listener(|this, _: &ExportMarkdown, window, cx| this.export(menus::Export::Rendered(ExportFormat::Markdown), window, cx)))
+            .on_action(cx.listener(|this, _: &ExportHtml, window, cx| this.export(menus::Export::Rendered(ExportFormat::Html), window, cx)))
+            .on_action(cx.listener(|this, _: &ShowVault, window, cx| match &this.vault {
+                Some(vault) => cx.reveal_path(&vault.root().join("documents")),
+                None => menus::show_error("Document vault unavailable", "The vault directory could not be opened.".into(), window, cx),
+            }))
+            .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| {
+                this.inspector = this.inspector.toggled();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_, _: &FullScreen, window, _| window.toggle_fullscreen()))
+            .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| window.minimize_window()))
+            .on_action(cx.listener(|_, _: &ZoomWindow, window, _| window.zoom_window()))
+            .on_action(cx.listener(|this, _: &SaveDocument, _, cx| this.flush_save(cx)))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                if !this.document.blocks.is_empty() {
+                    this.edit_target = EditTarget::Body;
+                    this.sel_anchor = DocPos::default();
+                    this.sel_head = this.document.end_pos(this.document.blocks.len() - 1);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy_selection(cx)))
+            .on_action(cx.listener(|this, _: &CutSelection, window, cx| this.cut_selection(window, cx)))
+            .on_action(cx.listener(|this, _: &PasteClipboard, window, cx| this.paste_clipboard(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleBold, window, cx| this.toggle_format_on_active(FormatFlag::Bold, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleItalic, window, cx| this.toggle_format_on_active(FormatFlag::Italic, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleUnderline, window, cx| this.toggle_format_on_active(FormatFlag::Underline, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleStrikethrough, window, cx| this.toggle_format_on_active(FormatFlag::Strikethrough, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleInlineCode, window, cx| this.toggle_format_on_active(FormatFlag::InlineCode, window, cx)))
+            .on_action(cx.listener(|this, _: &ApplyHeading1, window, cx| this.select_and_apply_style(StyleId::new("heading-1"), window, cx)))
+            .on_action(cx.listener(|this, _: &ApplyHeading2, window, cx| this.select_and_apply_style(StyleId::new("heading-2"), window, cx)))
+            .on_action(cx.listener(|this, _: &ApplyHeading3, window, cx| this.select_and_apply_style(StyleId::new("heading-3"), window, cx)))
+            .on_action(cx.listener(|this, _: &ApplyBody, window, cx| this.select_and_apply_style(StyleId::new("body"), window, cx)))
+            .on_action(cx.listener(|this, _: &EditorUp, window, cx| this.nav_vertical(-1, false, window, cx)))
+            .on_action(cx.listener(|this, _: &EditorDown, window, cx| this.nav_vertical(1, false, window, cx)))
+            .on_action(cx.listener(|this, _: &EditorSelectUp, window, cx| this.nav_vertical(-1, true, window, cx)))
+            .on_action(cx.listener(|this, _: &EditorSelectDown, window, cx| this.nav_vertical(1, true, window, cx)))
+            .on_action(cx.listener(|this, _: &EditorHome, window, cx| this.nav_line_edge(false, false, false, window, cx)))
+            .on_action(cx.listener(|this, _: &EditorEnd, window, cx| this.nav_line_edge(true, false, false, window, cx)))
+            .on_action(cx.listener(|this, _: &EditorSelectHome, window, cx| this.nav_line_edge(false, false, true, window, cx)))
+            .on_action(cx.listener(|this, _: &EditorSelectEnd, window, cx| this.nav_line_edge(true, false, true, window, cx)))
+            .on_action(cx.listener(|this, _: &EditorDocHome, window, cx| this.nav_line_edge(false, true, false, window, cx)))
+            .on_action(cx.listener(|this, _: &EditorDocEnd, window, cx| this.nav_line_edge(true, true, false, window, cx)))
+            .child(canvas(move |b, _, _| anchors.stage.set(b), |_, _, _, _| {}).absolute().inset_0())
+            // The desk: the canvas runs under the bar and the docked panels.
+            .child(
+                div().absolute().inset_0().child(
                     ScrollView::new("canvas-scroll")
                         .size_full()
                         .track_scroll(&self.canvas_scroll)
@@ -3424,11 +3457,9 @@ impl Render for EditorShell {
                                 .track_focus(&self.doc_focus)
                                 .w_full()
                                 .cursor_text()
-                                .on_key_down(cx.listener(
-                                    |this, event: &KeyDownEvent, window, cx| {
-                                        this.handle_key_down(event, window, cx);
-                                    },
-                                ))
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                    this.handle_key_down(event, window, cx);
+                                }))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -3438,44 +3469,31 @@ impl Render for EditorShell {
                                 .child(paper),
                         ),
                 ),
-        )
-        // Layer 1..4: Floating glass chrome islands
-        .child(command_bar)
-        .child(bottom_hud)
-        .children(self.render_find_bar(cx).map(|bar| {
-            bar.absolute()
-                .top(px(Grid::CHROME_MARGIN + Grid::BAR_HEIGHT + 8.))
-                .right(canvas_right_inset + px(Grid::CHROME_MARGIN))
-        }))
-        .child(inspector_presence)
-        .child(staging_presence)
-        // Layer 5: Law #7 & #20 curved arc-flight overlay when placing a staged figure onto the sheet
-        .when_some(
-            active_flight.and_then(|(_, vis, from_b, tgt_b, p)| tgt_b.map(|to_b| (vis, from_b, to_b, p))),
-            |shell, (vis, from_b, to_b, progress)| {
-                let scale = (f32::from(self.zoom_percent) / 100.0).clamp(0.5, 2.5);
-                let fly_bounds = arc_bounds(from_b, to_b, progress);
-                shell.child(
-                    canvas(
-                        |_, _, _| {},
-                        move |_, _, win, _| {
-                            paint_vector_figure(fly_bounds, vis, scale, win);
-                        },
-                    )
-                    .absolute()
-                    .inset_0(),
-                )
-            },
-        );
+            )
+            .child(navigator)
+            .child(inspector_panel)
+            .child(bar)
+            .child(hud)
+            .child(selbar_presence)
+            .children(find_bar)
+            .child(staging)
+            .children(overlay);
 
         div()
             .relative()
             .size_full()
             .p(csd_inset)
-            .child(continuous(div(), shell_radius).size_full().overflow_hidden().bg(theme_background)
-                .flex().flex_col()
-                .child(div().flex_none().px(px(Grid::CHROME_MARGIN)).child(parallax_native_ui::AppMenuBar::new()))
-                .child(div().relative().flex_1().min_h_0().child(inner_shell)))
+            .child(
+                continuous(div(), shell_radius)
+                    .size_full()
+                    .overflow_hidden()
+                    .bg(theme_background)
+                    .when(framed_csd, |el| el.border_1().border_color(Veil::at(CHROME_GLASS.edge)))
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_none().px(px(Grid::BAR_PAD)).child(parallax_native_ui::AppMenuBar::new()))
+                    .child(div().relative().flex_1().min_h_0().child(inner_shell)),
+            )
             .when_some(resize_edges, |frame, tiled| {
                 use parallax::gpui::{CursorStyle as Cursor, ResizeEdge as Edge};
                 // Place corners last so they win where horizontal and vertical strips meet.
@@ -3492,13 +3510,121 @@ impl Render for EditorShell {
                     (Edge::BottomRight, tiled.bottom || tiled.right, Cursor::ResizeUpLeftDownRight, div().bottom_0().right_0().size(corner)),
                 ];
                 frame.children(regions.into_iter().filter(|(_, blocked, _, _)| !blocked).map(
-                    |(edge, _, cursor, region)| region.absolute().occlude().cursor(cursor)
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    |(edge, _, cursor, region)| {
+                        region.absolute().occlude().cursor(cursor).on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
                             window.start_window_resize(edge);
-                        }),
+                        })
+                    },
                 ))
             })
+            .into_any_element()
+    }
+}
+
+impl EditorShell {
+    /// `Hud`: zoom out, the zoom, zoom in, Fit, then the page being read and the word count.
+    fn render_hud(&self, scale: f32, page: usize, words: usize, cx: &mut Context<Self>) -> AnyElement {
+        let pct = (scale * 100.).round() as u16;
+        let (zoom_out, zoom_in) = (Zoom::step(scale, false), Zoom::step(scale, true));
+        let pages = self.doc_layout.page_count();
+        fn set_zoom(zoom: Option<Zoom>, cx: &mut Context<EditorShell>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(zoom) = zoom {
+                    this.zoom = zoom;
+                    cx.notify();
+                }
+            })
+        }
+        float_glass(div(), cx, Grid::MENU_RADIUS)
+            .id("page-counter")
+            .aria_label("Zoom and page count")
+            .h(px(Grid::HUD_HEIGHT))
+            .pl(px(Grid::U))
+            .pr(px(Grid::U * 3.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .child(
+                Btn::new("hud-zoom-out", Kind::Ghost)
+                    .icon(IconGlyph::Minus)
+                    .title("Zoom out")
+                    .disabled(zoom_out.is_none())
+                    .on_click(set_zoom(zoom_out, cx)),
+            )
+            .child(div().w(px(Grid::HUD_ZOOM_W)).flex().justify_center().child(format!("{pct}%")))
+            .child(
+                Btn::new("hud-zoom-in", Kind::Ghost)
+                    .icon(IconGlyph::Plus)
+                    .title("Zoom in")
+                    .disabled(zoom_in.is_none())
+                    .on_click(set_zoom(zoom_in, cx)),
+            )
+            .child(
+                Btn::new("hud-fit", Kind::Ghost)
+                    .icon(IconGlyph::Fit)
+                    .title("Fit page to window")
+                    .on(self.zoom == Zoom::Fit)
+                    .on_click(set_zoom(Some(Zoom::Fit), cx)),
+            )
+            .child(
+                div()
+                    .ml(px(Grid::U * 2.))
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .child(format!("Page {} of {pages}", page + 1))
+                    .child(div().mx(px(Grid::U * 2.)).size(px(3.)).rounded_full().bg(rgb(ChromeColors::INK2)))
+                    .child(format!("{words} words")),
+            )
+            .into_any_element()
+    }
+
+    /// `SelBar`: bold, italic, underline and strikethrough, inline code and clear, just above the selection.
+    fn render_selbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let format = self.effective_typing_format();
+        let serif = self.fonts.serif.clone();
+        let buttons = SELBAR.map(|(flag, glyph_text, title)| {
+            let face = div()
+                .font_family(serif.clone())
+                .font_weight(GpuiFontWeight::MEDIUM)
+                .text_color(rgb(ChromeColors::INK))
+                .map(|d| match flag {
+                    FormatFlag::Bold => d.font_weight(GpuiFontWeight::BOLD),
+                    FormatFlag::Italic => d.italic(),
+                    FormatFlag::Underline => d.underline(),
+                    _ => d.line_through(),
+                })
+                .child(glyph_text);
+            Btn::new(SharedString::from(format!("selbar-{title}")), Kind::Ghost)
+                .content(face)
+                .title(title)
+                .on(format.has(flag))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.toggle_format_on_active(flag, window, cx)))
+                .into_any_element()
+        });
+        float_glass(div(), cx, Grid::MENU_RADIUS)
+            .id("selection-bar")
+            .aria_label("Text format")
+            .flex()
+            .gap(px(2.))
+            .p(px(Grid::U))
+            .children(buttons)
+            .child(
+                Btn::new("selbar-code", Kind::Ghost)
+                    .icon(IconGlyph::Code)
+                    .title("Inline code")
+                    .on(format.has(FormatFlag::InlineCode))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.toggle_format_on_active(FormatFlag::InlineCode, window, cx)
+                    })),
+            )
+            .child(
+                Btn::new("selbar-clear", Kind::Ghost)
+                    .icon(IconGlyph::Close)
+                    .title("Clear formatting")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.clear_character_overrides(window, cx))),
+            )
             .into_any_element()
     }
 }
@@ -3515,67 +3641,26 @@ fn band_text_mut(doc: &mut Document, slot: BandSlot) -> &mut String {
     }
 }
 
-/// Subtle window control dot (`#282A33` neutral at rest, semantic tint on hover, `0.97` tactile press).
-fn window_dot(
+/// `.dots i`: a window control, a quiet veil until the pointer is over the group, then its colour.
+fn traffic_dot(
     id: &'static str,
     hover_hex: u32,
     label: &'static str,
     window: &mut Window,
     cx: &mut App,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> parallax::gpui::AnyElement {
-    let held = window.use_keyed_state(SharedString::from(format!("{id}-held")), cx, |_, _| false);
-    let is_held = *held.read(cx);
-    let scale = window.animated(
-        SharedString::from(format!("{id}-scale")),
-        if is_held { PRESS_SCALE } else { 1.0_f32 },
-        Timing::new(
-            Duration::from_millis(if is_held { PRESS_IN_MS } else { PRESS_OUT_MS }),
-            EASE_OUT,
-        ),
-        cx,
-    );
-    let dot_sz = 12.0 * scale;
-    let pad = (12.0 - dot_sz) * 0.5;
-    let tint: Rgba = rgb(hover_hex);
-    let hd = held.clone();
-    let hu = held.clone();
-
-    div()
-        .id(SharedString::from(id))
+) -> AnyElement {
+    let dot = div()
+        .id(id)
         .role(parallax::gpui::Role::Button)
         .aria_label(label)
-        .w(px(12.))
-        .h(px(12.))
-        .p(px(pad))
+        .size(px(Grid::TRAFFIC_DOT))
+        .rounded_full()
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, _, cx| {
-            hd.update(cx, |v, cx| {
-                *v = true;
-                cx.notify();
-            });
-        })
-        .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, _, cx| {
-            hu.update(cx, |v, cx| {
-                *v = false;
-                cx.notify();
-            });
-        })
-        .on_mouse_up_out(MouseButton::Left, move |_: &MouseUpEvent, _, cx| {
-            held.update(cx, |v, cx| {
-                *v = false;
-                cx.notify();
-            });
-        })
-        .on_click(on_click)
-        .child(
-            div()
-                .size_full()
-                .rounded_full()
-                .bg(rgb(ChromeColors::CONTROL_HOVER))
-                .hover(move |s| s.bg(tint)),
-        )
-        .into_any_element()
+        .bg(Veil::at(Veil::THUMB))
+        .group_hover("traffic-dots", move |s| s.bg(rgb(hover_hex)))
+        .on_click(on_click);
+    pressable(id.into(), false, dot, window, cx).into_any_element()
 }
 
 fn utf8_offset_to_utf16(s: &str, utf8: usize) -> usize {
@@ -3812,6 +3897,10 @@ pub fn open_window(cx: &mut App) {
     });
     // Capture scenes (scripts/visual_capture.sh) open the editor in a staged state.
     let setup = move |s: &mut EditorShell, window: &mut Window, cx: &mut Context<EditorShell>| {
+        // The showcase scenes start in its first question, so the inspector shows paragraph styling.
+        if matches!(scene.as_str(), "rich" | "staging" | "find" | "more") {
+            s.set_caret(DocPos { block_idx: 0, cell_idx: 0, offset: 3 }, window, cx);
+        }
         match scene.as_str() {
             "staging" => s.open_image_staging_for_test(ImageVisualKind::CircuitSchematic, window, cx),
             "find" => {
@@ -3820,10 +3909,7 @@ pub fn open_window(cx: &mut App) {
                 s.open_find(window, cx);
             }
             "more" => s.format_tab = FormatTab::More,
-            "multipage" => {
-                s.zoom_percent = 75;
-                s.zoom_select.update(cx, |zs, cx| zs.set_selected_index(Some(0), cx));
-            }
+            "multipage" => s.zoom = Zoom::Percent(75),
             _ => {}
         }
     };

@@ -1,11 +1,12 @@
-//! `everyword` design tokens, `4px` + golden-ratio (`φ = 1.618`) grid metrics, Wubble coloured-frost
-//! WGSL shaders, and borderless `CreatorStudio` (`Athas`) Parallax theme.
-
-use std::time::Duration;
+//! everyword's design, as data: a 1:1 port of `the-wallpaper-project/src/everyword/design.ts`
+//! (colours, the two glass materials, veils, icon rule, type, sizes, radii, layout), the glass shader
+//! its CSS describes, and the Parallax theme every widget is restyled from.
+//!
+//! Lengths are logical px, alphas 0–1. Motion lives in `motion.rs`.
 
 use parallax::gpui::{
-    App, BackdropMaterial, BoxShadow, CornerShape, CustomMaterial, FontWeight, Global, Hsla,
-    ShaderId, Styled, point, px, relative, rgb, size, transparent_black,
+    App, BoxShadow, CornerShape, CustomMaterial, FontWeight, Global, Hsla, ShaderId, Styled, hsla,
+    point, px, rgb, transparent_black,
 };
 use parallax::motion::Timing;
 use parallax::platform::behaviour::Behaviour;
@@ -14,460 +15,377 @@ use parallax::widgets::choice_kit::ChoiceBase;
 use parallax::widgets::switch::elastic::{ElasticSwitchTokens, SwitchBase, SwitchMetrics, SwitchTuning};
 use parallax::widgets::text_field::TextFieldPart;
 use parallax::widgets::{
-    Appearance, ButtonGroupPart, ButtonPart, ButtonVariant, ControlSize, GlassTokens, Material,
-    MaterialTokens, MenuOpen, MenuPart, PopoverPart, RingTokens, ScrollbarPart, SegmentedPart, SelectPart,
+    Appearance, ButtonPart, ButtonVariant, ControlSize, GlassTokens, Material, MaterialTokens,
+    MenuOpen, MenuPart, PopoverPart, ScrollbarPart, SegmentedPart, SelectPart,
     ShadowTokens, SpinButtonPart, State, StyleSheet, Theme, TogglePart,
 };
 
 use crate::motion::{
-    DROPDOWN_CLOSE_MS, EASE_IN, KNOB_STRETCH,
-    POPOVER_START_SCALE, move_transition,
+    CLOSE_MS, EASE_IN, EASE_IN_OUT, EASE_OUT, HOVER_MS, KNOB_STRETCH, MOVE_MS, OPEN_MS, PANEL_IN_MS,
+    POPOVER_SCALE, PRESS_MS,
 };
 
-/// Exact palette tokens from `EveryAI CreatorStudio` (`studio.css`) and `Wubble` (`tokens.slint`).
+/// `design.color`: `CreatorStudio`'s palette, plus the paper.
 pub struct ChromeColors;
 
 impl ChromeColors {
-    /// Deep obsidian stage (`--ground: #0B0C0F`).
-    pub const WORKSPACE_BG: u32 = 0x0b0c0f;
-    /// Subtle studio micro-dot / ambient lift (`#1B1D25`).
-    pub const STAGE_DOT: u32 = 0x1b1d25;
-    /// Solid fallback surface (`--surface: #15161B`).
-    pub const PANEL_BG: u32 = 0x15161b;
-    /// Floating menu & popover surface (`#1B1C23`).
-    pub const MENU_BG: u32 = 0x1b1c23;
-    /// Borderless secondary button, input & segmented track fill (`--raised: #1F2027`).
-    pub const CONTROL_BG: u32 = 0x1f2027;
-    /// Hovered control & sliding segmented indicator fill (`--raised-2: #282A33`).
-    pub const CONTROL_HOVER: u32 = 0x282a33;
-    /// Subtle structural hairline (`rgba(255,255,255,0.06)` solid equivalent `#23252E`).
-    pub const BORDER: u32 = 0x23252e;
-    /// Off-state of controls that must read against the chrome (checkbox box, switch track):
-    /// 3.2:1 on `MENU_BG` (the theme's surface) and on `PANEL_BG`, WCAG 1.4.11 non-text
-    /// contrast. Parallax's generic widgets pick the first colour role that reaches 3:1.
-    pub const CONTROL_EDGE: u32 = 0x686a76;
-    /// Primary chrome ink (`--ink: #ECECF1`).
-    pub const FOREGROUND: u32 = 0xececf1;
-    /// Secondary label ink (`--ink-2: #A0A1AC`).
-    pub const MUTED_FG: u32 = 0xa0a1ac;
-    /// Quiet tertiary metadata ink (`--ink-3: #686974`).
-    pub const DIM_FG: u32 = 0x686974;
-
-    /// Primary violet accent (`--violet: #8B6CFF`) — caret, focus ring, active tile stroke.
-    pub const PURPLE: u32 = 0x8b6cff;
-    /// Primary CTA button fill (`--violet-btn: #7656FA`).
-    pub const PURPLE_ACTIVE: u32 = 0x7656fa;
-    /// Primary CTA hover fill (`#8466FF`).
-    pub const PURPLE_HOVER: u32 = 0x8466ff;
-    /// Active tile recessed fill (`--violet-on: #241E3E`).
-    pub const PURPLE_SURFACE: u32 = 0x241e3e;
-    /// Soft lilac highlight (`--lilac: #C3B5FF`).
-    pub const PURPLE_SOFT: u32 = 0xc3b5ff;
-
-    /// Semantic status dots & pulses (never pills): Mint, Amber, Coral.
+    /// The desk.
+    pub const GROUND: u32 = 0x0b0c0f;
+    /// Solid stand-in for menus when glass is off.
+    pub const SURFACE: u32 = 0x15161b;
+    pub const INK: u32 = 0xececf1;
+    pub const INK2: u32 = 0xa0a1ac;
+    /// Disabled only; too faint for labels on glass.
+    pub const INK3: u32 = 0x686974;
+    /// Caret, focus ring, selected-tile ring.
+    pub const VIOLET: u32 = 0x8b6cff;
+    /// Primary button, switch on.
+    pub const VIOLET_BTN: u32 = 0x7656fa;
+    pub const VIOLET_HOVER: u32 = 0x8466ff;
+    /// Selected-tile fill.
+    pub const VIOLET_ON: u32 = 0x241e3e;
+    /// Saved, fits.
     pub const MINT: u32 = 0x5ed6a2;
+    /// Does not fit.
     pub const AMBER: u32 = 0xf2b24c;
+    /// Close, destructive.
     pub const CORAL: u32 = 0xff7b6b;
-
-    /// Subtle window control hover accents.
-    pub const TRAFFIC_CLOSE: u32 = 0xff7b6b;
-    pub const TRAFFIC_MINIMIZE: u32 = 0xf2b24c;
-    pub const TRAFFIC_ZOOM: u32 = 0x5ed6a2;
-
-    /// Archival warm paper sheet tokens (`#FCFCFA`, borderless shadow elevation).
-    pub const PAPER_BG: u32 = 0xfcfcfa;
+    pub const PAPER: u32 = 0xfcfcfa;
     pub const PAPER_INK: u32 = 0x111827;
-    pub const TABLE_HEADER_BG: u32 = 0xf3f3ef;
-    pub const TABLE_GRID: u32 = 0xe0e0da;
+    /// Headers, footers, captions.
+    pub const PAPER_INK2: u32 = 0x4b5563;
+    /// Table header, code block, callout.
+    pub const PAPER_WELL: u32 = 0xf3f3ef;
+    /// Table grid, rules, accent bars.
+    pub const PAPER_RULE: u32 = 0xe0e0da;
+    /// Every figure placeholder stroke.
+    pub const GHOST: u32 = 0x9a9ba5;
 }
 
-/// Strict `4px` spatial lattice + Golden Ratio (`φ ≈ 1.618`) layout constants.
-/// Every margin, padding, control height, and column width is an exact multiple of `4px`.
+/// `design.size`, `design.radius`, `design.layout`, `design.type` and `design.icon`. Docked chrome: no
+/// margin between the window, the bar and the panels.
 pub struct Grid;
 
 impl Grid {
-    /// Base grid unit (`4px`).
     pub const U: f32 = 4.0;
-    /// Outer client shadow / resize inset on floating CSD windows (`12px = 3u`).
-    pub const CSD_INSET: f32 = 12.0;
-    /// Window continuous squircle corner radius (`20px = 5u`).
-    pub const WINDOW_RADIUS: f32 = 20.0;
-    /// Symmetric gap between window edge and floating glass chrome (`12px = 3u` on all 4 sides).
-    pub const CHROME_MARGIN: f32 = 12.0;
-    /// Floating Command Bar height (`48px = 12u`: `8px` pad top/bottom + `32px` controls).
-    pub const BAR_HEIGHT: f32 = 48.0;
-    /// Floating Command Bar continuous corner radius (`16px = 4u`; inner `8px` pad → `8px` controls!).
-    pub const BAR_RADIUS: f32 = 16.0;
-    /// Uniform interactive control height across Command Bar and Inspector (`32px = 8u`).
-    pub const CONTROL_H: f32 = 32.0;
-    /// Inspector row label size, px (also the generic switch and checkbox labels).
-    pub const LABEL_FONT: f32 = 13.0;
-    /// Compact secondary control height (`28px = 7u`).
-    pub const CONTROL_SM_H: f32 = 28.0;
-    /// Small control border radius (`8px = 2u`, concentric inside `16px` bar with `8px` pad).
-    pub const CONTROL_RADIUS: f32 = 8.0;
-    /// Concentric inner segment/thumb radius inside a `2px`-padded `8px` well (`6px`).
-    pub const INNER_RADIUS: f32 = 6.0;
-    /// Floating menu & popover corner radius (`12px = 3u`, `4px` pad → `8px` row radius).
-    pub const MENU_RADIUS: f32 = 12.0;
-
-    /// Top Y offset where the floating Inspector starts (`12 + 48 + 12 = 72px = 18u`).
-    pub const INSPECTOR_TOP: f32 = Self::CHROME_MARGIN + Self::BAR_HEIGHT + Self::CHROME_MARGIN;
-    /// Default floating Inspector width (`304px = 76u`).
-    pub const INSPECTOR_DEFAULT_W: f32 = 304.0;
-    pub const INSPECTOR_MIN_W: f32 = 276.0;
-    pub const INSPECTOR_MAX_W: f32 = 400.0;
-    /// Inspector continuous corner radius (`20px = 5u`).
-    pub const INSPECTOR_RADIUS: f32 = 20.0;
-    /// Symmetric 4-sided Inspector inner padding (`16px = 4u` → `272px` content column at `304px` width).
-    pub const INSPECTOR_PAD: f32 = 16.0;
-    /// Golden-ratio (`φ ≈ 1.618`) right-hand control width inside the `272px` Inspector column:
-    /// `164px` label + `12px` gap + `96px` control = `272px` (`168 / 104 ≈ 1.615 ≈ φ`).
-    pub const INSPECTOR_CTRL_W: f32 = 96.0;
+    /// Inspector and floating controls.
+    pub const CONTROL_H: f32 = 28.0;
+    /// Bar controls.
+    pub const CONTROL_BAR_H: f32 = 32.0;
+    /// `6 + 32 + 6`.
+    pub const BAR_HEIGHT: f32 = 44.0;
+    pub const BAR_PAD: f32 = 6.0;
+    pub const NAV_W: f32 = 164.0;
+    pub const INSPECTOR_DEFAULT_W: f32 = 272.0;
+    pub const INSPECTOR_MIN_W: f32 = 248.0;
+    pub const INSPECTOR_MAX_W: f32 = 360.0;
+    pub const INSPECTOR_PAD: f32 = 12.0;
     pub const INSPECTOR_ROW_GAP: f32 = 8.0;
-    pub const INSPECTOR_SECTION_GAP: f32 = 16.0;
+    pub const INSPECTOR_SECTION_GAP: f32 = 20.0;
+    pub const HUD_HEIGHT: f32 = 36.0;
+    pub const TRAFFIC_DOT: f32 = 12.0;
+    pub const SWATCH: f32 = 20.0;
+    pub const SWITCH_W: f32 = 34.0;
+    pub const SWITCH_H: f32 = 20.0;
+    pub const SWITCH_KNOB: f32 = 16.0;
+    pub const SLIDER_TRACK: f32 = 4.0;
+    pub const SLIDER_KNOB: f32 = 14.0;
 
-    /// Canvas top clearance so Page 1 sits with symmetric breathing room below the floating Command Bar (`76px = 19u`).
-    pub const CANVAS_TOP_PAD: f32 = 76.0;
-    /// Gap between consecutive physical pages (`32px = 8u`).
-    pub const PAGE_GAP: f32 = 32.0;
+    /// Small radius, flat fill (Athas).
+    pub const CONTROL_RADIUS: f32 = 7.0;
+    /// Segmented thumb, inside a 2px-padded well.
+    pub const INNER_RADIUS: f32 = 5.0;
+    /// Continuous.
+    pub const MENU_RADIUS: f32 = 12.0;
+    /// Continuous: figure sheet, page counter.
+    pub const FLOAT_RADIUS: f32 = 14.0;
+    pub const PAPER_RADIUS: f32 = 2.0;
+
+    /// Desk between the sheet and the glass, and between sheets.
+    pub const PAGE_GUTTER: f32 = 24.0;
+    pub const PAGE_GAP: f32 = Self::PAGE_GUTTER;
+    /// Desk between the bar and page 1.
+    pub const TOP_PAD: f32 = 20.0;
+    pub const CANVAS_TOP_PAD: f32 = Self::BAR_HEIGHT + Self::TOP_PAD;
+    /// Desk under the last page: room for the page counter.
+    pub const CANVAS_BOTTOM_PAD: f32 = Self::HUD_HEIGHT + Self::PAGE_GUTTER * 2.0;
+    /// A menu from its trigger, the selection bar from the selection.
+    pub const FLOAT_GAP: f32 = 8.0;
+    pub const ZOOM_FIT_MIN: f32 = 0.5;
+    pub const ZOOM_FIT_MAX: f32 = 1.6;
+    pub const ZOOM_STEPS: [u16; 6] = [50, 75, 100, 125, 150, 200];
+
+    pub const ICON: f32 = 16.0;
+    pub const ICON_STROKE: f32 = 1.6;
+    pub const TEXT_CAPTION: f32 = 11.0;
+    pub const TEXT_SMALL: f32 = 12.0;
+    /// Every control and row label; the document title in the bar (weight 500).
+    pub const TEXT_LABEL: f32 = 13.0;
+
+    /// `.row-ctl`: a labelled row's control column (`33u`).
+    pub const ROW_CTL_W: f32 = 132.0;
+    /// `.pair .stepper`: a stepper sharing a row with a select (`26u`).
+    pub const PAIR_STEPPER_W: f32 = 104.0;
+    /// `.staging`: the figure sheet's width (`86u`).
+    pub const STAGING_W: f32 = 344.0;
+    /// `.stepper button`: each − and + (`6u`).
+    pub const STEPPER_BUTTON_W: f32 = 24.0;
+    /// `.hud-zoom`: the zoom readout (`11u`).
+    pub const HUD_ZOOM_W: f32 = 44.0;
+    /// `.select-trigger`'s menu: never narrower than this.
+    pub const MENU_MIN_W: f32 = 148.0;
+    /// `.menu-list`: tallest a menu grows before it scrolls (`65u`).
+    pub const MENU_MAX_H: f32 = 260.0;
+    /// `@container (max-width: …)`: below this window width the bar shows icons without labels.
+    pub const BAR_LABELS_MIN_W: f32 = 1120.0;
+    /// The navigator's page thumbnails keep `20px` of glass each side.
+    pub const NAV_THUMB_INSET: f32 = 20.0;
+
+    /// The client-side window frame (not part of the design, which lives inside a window).
+    pub const CSD_INSET: f32 = 12.0;
+    pub const WINDOW_RADIUS: f32 = 12.0;
 }
 
-/// Concentric inner radius helper (`R_inner = max(R_outer - inset, 0)`), preventing corner bleed.
-pub const fn concentric_radius(outer: f32, inset: f32) -> f32 {
-    let r = outer - inset;
-    if r > 0.0 { r } else { 0.0 }
+/// `design.veil`: controls on glass are white at these alphas, so they hold their step over desk and
+/// paper alike.
+pub struct Veil;
+
+impl Veil {
+    pub const WELL: f32 = 0.08;
+    pub const WELL_HOVER: f32 = 0.14;
+    pub const THUMB: f32 = 0.16;
+    pub const TRACK: f32 = 0.06;
+
+    pub fn at(alpha: f32) -> Hsla {
+        hsla(0., 0., 1., alpha)
+    }
 }
 
-/// Applies iOS/CreatorStudio continuous superellipse corners (`CornerShape::Continuous`).
-pub fn continuous<S: Styled>(el: S, radius_px: f32) -> S {
-    el.rounded(px(radius_px))
-        .corner_shape(CornerShape::Continuous)
+/// One of `design.glass`: `tint` at `alpha` laid over the backdrop blurred by `frost` and saturated by
+/// `saturation`; `edge` is the alpha of the 1px white light on the edge that faces the canvas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassSpec {
+    pub tint: u32,
+    pub alpha: f32,
+    pub frost: f32,
+    pub saturation: f32,
+    pub edge: f32,
+    pub fallback: u32,
 }
 
-/// Registered GPU shader handles stored in a GPUI global (`None` if headless/unsupported).
+/// Bar, navigator, inspector.
+pub const CHROME_GLASS: GlassSpec =
+    GlassSpec { tint: 0x25262f, alpha: 0.84, frost: 40., saturation: 1.7, edge: 0.08, fallback: 0x21222a };
+/// Menus, selection bar, page counter, figure sheet. A little denser because it always sits on paper.
+pub const FLOAT_GLASS: GlassSpec =
+    GlassSpec { tint: 0x25262f, alpha: 0.88, frost: 36., saturation: 1.7, edge: 0.1, fallback: 0x22232b };
+
+/// A drop shadow as `(y, blur, alpha)` of black.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowSpec {
+    pub y: f32,
+    pub blur: f32,
+    pub alpha: f32,
+}
+
+impl ShadowSpec {
+    pub fn shadow(self) -> BoxShadow {
+        BoxShadow {
+            color: hsla(0., 0., 0., self.alpha),
+            offset: point(px(0.), px(self.y)),
+            blur_radius: px(self.blur),
+            spread_radius: px(0.),
+            inset: false,
+        }
+    }
+}
+
+/// Floating glass.
+pub const FLOAT_SHADOW: ShadowSpec = ShadowSpec { y: 12., blur: 32., alpha: 0.4 };
+/// Paper.
+pub const SHEET_SHADOW: ShadowSpec = ShadowSpec { y: 1., blur: 3., alpha: 0.3 };
+
+/// Where glass carries its 1px edge light: docked glass on the edge that faces the canvas,
+/// floating glass all round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlassEdge {
+    Bottom,
+    Right,
+    Left,
+    All,
+}
+
+/// The registered glass shader (`None` where the renderer cannot draw it).
 #[derive(Clone, Copy, Default)]
 pub struct RegisteredShaders {
-    pub frost: Option<ShaderId>,
-    pub stage: Option<ShaderId>,
+    pub glass: Option<ShaderId>,
 }
 
 impl Global for RegisteredShaders {}
 
-/// Ported directly from `wubble/slint/shaders/glass.wgsl` (`FROST = vec3(0.115, 0.85, 2.7)`):
-/// Two deep blur pyramid taps, dark obsidian frosted floor with lifted background chroma,
-/// fixed broad soft light, and a `1px` soft inner material rim.
-const WUBBLE_FROST_WGSL: &str = "// material prelude 1
+/// The design's glass, as its stylesheet draws it: `backdrop-filter: blur(frost) saturate(saturation)`
+/// under `background: rgb(tint / alpha)`. Nothing else: no refraction, rim or grain.
+/// `params[0]` is the tint (sRGB) and its alpha, `params[1].xy` the frost and saturation.
+pub const GLASS_WGSL: &str = "// material prelude 1
 fn material(i: MaterialInput) -> vec4<f32> {
-    let lp = i.size * vec2<f32>(0.35, 0.15);
-    let blur_px = max(i.params[0].z, 18.0);
-    let tier = clamp(i.params[0].w, 0.0, 2.0);
-    let tint = i.params[1].xyz;
-    let tint_amt = i.params[1].w;
-
-    let half_sz = i.size * 0.5;
-    let bezel = clamp(min(half_sz.x, half_sz.y) * 0.35, 6.0, 18.0);
-    let edge_t = clamp(1.0 + i.sdf / bezel, 0.0, 1.0);
-    let refract_off = -i.normal * edge_t * edge_t * bezel * 0.22;
-
-    let b_near = backdrop(i.local + refract_off, blur_px);
-    let b_deep = backdrop(i.local + refract_off, blur_px * 1.85);
-    let b_mix = mix(b_near, b_deep, clamp(0.45 + tier * 0.25, 0.0, 1.0));
-
-    let luma_w = vec3<f32>(0.2126, 0.7152, 0.0722);
-    let bg_l = dot(b_mix, luma_w);
-    let chroma = b_mix - vec3<f32>(bg_l);
-    let floor_l = 0.078 + 0.012 * tier;
-    var col = vec3<f32>(floor_l + bg_l * 0.16) + chroma * 1.65;
-    col = mix(col, tint, tint_amt);
-
-    let gs = max(i.size.x, i.size.y) * 0.55;
-    let dp = i.local - lp;
-    let glow_k = exp(-dot(dp, dp) / max(2.0 * gs * gs, 1.0));
-    col = col + vec3<f32>(glow_k * 0.026);
-
-    let to_light = lp - i.local;
-    let dir_len = sqrt(dot(to_light, to_light) + 0.001);
-    let facing = max(0.0, dot(-i.normal, to_light / dir_len));
-    let rim_k = exp(i.sdf / 1.35) * step(i.sdf, 0.0);
-    col = col + vec3<f32>(rim_k * (0.052 + 0.048 * facing * facing));
-
-    let grain = (fract(sin(dot(i.local * i.scale, vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
-    col = clamp(col + vec3<f32>(grain), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(col, 0.90 + 0.03 * tier);
+    let tint = i.params[0];
+    let look = i.params[1];
+    let seen = backdrop(i.local, look.x);
+    let grey = vec3<f32>(dot(seen, vec3<f32>(0.2126, 0.7152, 0.0722)));
+    let vivid = clamp(mix(grey, seen, look.y), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(mix(vivid, tint.rgb, tint.a), 1.0);
 }
 ";
 
-/// Obsidian architectural stage shader (`CreatorStudio` `#0B0C0F` ground + `24px` anti-aliased
-/// micro-grid + subtle top-center studio spotlight).
-const STUDIO_STAGE_WGSL: &str = "// material prelude 1
-fn material(i: MaterialInput) -> vec4<f32> {
-    let scroll_y = i.params[0].z;
-
-    let base = vec3<f32>(0.0431, 0.0471, 0.0588);
-    let top_center = vec2<f32>(i.size.x * 0.5, i.size.y * 0.18);
-    let dc = (i.local - top_center) / max(i.size, vec2<f32>(1.0));
-    let vignette = exp(-dot(dc, dc) * 2.6) * 0.026;
-
-    let grid_step = 24.0;
-    let gp = vec2<f32>(i.local.x, i.local.y + scroll_y);
-    let cell = gp - floor(gp / grid_step) * grid_step - vec2<f32>(grid_step * 0.5);
-    let dist = sqrt(dot(cell, cell));
-    let aa = 0.85 / max(i.scale, 1.0);
-    let dot_mask = 1.0 - smoothstep(1.05 - aa, 1.05 + aa, dist);
-    let dot_col = vec3<f32>(0.118, 0.125, 0.160);
-
-    var col = base + vec3<f32>(vignette);
-    col = mix(col, dot_col, dot_mask * 0.65);
-
-    let grain = (fract(sin(dot(i.local * i.scale, vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
-    return vec4<f32>(clamp(col + vec3<f32>(grain), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
-}
-";
-
-/// Registers `everyword`'s custom WGSL shaders once at startup.
+/// Registers the glass shader once at startup.
 pub fn register_shaders(cx: &mut App) {
-    let frost = match cx.register_material_shader(WUBBLE_FROST_WGSL) {
-        Ok(id) => Some(id),
-        Err(err) => {
-            log::warn!("frost shader fallback active: {err}");
-            None
-        }
-    };
-    let stage = match cx.register_material_shader(STUDIO_STAGE_WGSL) {
-        Ok(id) => Some(id),
-        Err(err) => {
-            log::warn!("stage shader fallback active: {err}");
-            None
-        }
-    };
-    cx.set_global(RegisteredShaders { frost, stage });
+    let glass = cx
+        .register_material_shader(GLASS_WGSL)
+        .inspect_err(|err| log::warn!("glass shader unavailable, drawing the solid fallback: {err}"))
+        .ok();
+    cx.set_global(RegisteredShaders { glass });
 }
 
-/// Applies Wubble's coloured-frost glass material to `el` (`tier`: `0.0` command bar, `1.0` drawer/sheet),
-/// with a fixed directional edge and surface light, with clean fallback to `BackdropMaterial::glass()`.
-pub fn apply_frost_glass<S: Styled>(
-    el: S,
-    cx: &App,
-    blur_px: f32,
-    tier: f32,
-) -> S {
-    let fallback: Hsla = rgb(ChromeColors::PANEL_BG).opacity(0.94).into();
-    let shaders = cx.try_global::<RegisteredShaders>().copied().unwrap_or_default();
-    if let Some(shader_id) = shaders.frost {
-        let custom = CustomMaterial::new(shader_id, fallback)
-            .reach(blur_px * 2.0)
-            .param(
-                0,
-                [
-                    0.,
-                    0.,
-                    blur_px,
-                    tier,
-                ],
+/// Lays `spec`'s glass on `el` with its edge light on `edge`. Where the shader cannot draw, the glass is
+/// its solid `fallback`.
+pub fn glass<S: Styled>(el: S, cx: &App, spec: GlassSpec, edge: GlassEdge) -> S {
+    let fallback: Hsla = rgb(spec.fallback).into();
+    let light = Veil::at(spec.edge);
+    let el = match cx.try_global::<RegisteredShaders>().and_then(|s| s.glass) {
+        Some(shader) => {
+            let tint = rgb(spec.tint);
+            el.backdrop(
+                CustomMaterial::new(shader, fallback)
+                    .reach(spec.frost)
+                    .param(0, [tint.r, tint.g, tint.b, spec.alpha])
+                    .param(1, [spec.frost, spec.saturation, 0., 0.]),
             )
-            .param(1, [0.090, 0.094, 0.122, 0.42]);
-        el.backdrop(custom)
-    } else {
-        el.backdrop(frosted_backdrop(fallback, blur_px, 0.28))
+        }
+        None => el.bg(fallback),
+    };
+    match edge {
+        GlassEdge::Bottom => el.border_b_1(),
+        GlassEdge::Right => el.border_r_1(),
+        GlassEdge::Left => el.border_l_1(),
+        GlassEdge::All => el.border_1(),
     }
+    .border_color(light)
 }
 
-/// Applies the obsidian architectural stage shader behind the paginated canvas.
-pub fn apply_stage_backdrop<S: Styled>(
-    el: S,
-    cx: &App,
-    scroll_y: f32,
-) -> S {
-    let fallback: Hsla = rgb(ChromeColors::WORKSPACE_BG).into();
-    let shaders = cx.try_global::<RegisteredShaders>().copied().unwrap_or_default();
-    if let Some(shader_id) = shaders.stage {
-        let custom = CustomMaterial::new(shader_id, fallback).param(
-            0,
-            [0., 0., scroll_y, 0.],
-        );
-        el.backdrop(custom)
-    } else {
-        el.bg(fallback)
-    }
+/// Floating glass: continuous corners of `radius`, the float material, its edge all round and its
+/// shadow (`ui.tsx`'s `Float`).
+pub fn float_glass<S: Styled>(el: S, cx: &App, radius: f32) -> S {
+    glass(continuous(el, radius), cx, FLOAT_GLASS, GlassEdge::All).shadow(vec![FLOAT_SHADOW.shadow()])
 }
 
-/// Elevated glass drop shadow (`CreatorStudio` floating panel elevation).
-pub fn floating_panel_shadows() -> Vec<BoxShadow> {
-    vec![BoxShadow {
-        color: rgb(0x000000).opacity(0.18).into(),
-        offset: point(px(0.), px(2.)),
-        blur_radius: px(4.),
-        spread_radius: px(0.),
-        inset: false,
-    }]
+/// iOS / `CreatorStudio` continuous corners.
+pub fn continuous<S: Styled>(el: S, radius_px: f32) -> S {
+    el.rounded(px(radius_px)).corner_shape(CornerShape::Continuous)
 }
 
-/// Short contact shadow keeps the paper edge distinct from the desk.
-pub fn paper_sheet_shadows() -> [BoxShadow; 1] {
-    [BoxShadow {
-        color: rgb(0x000000).opacity(0.2).into(),
-        offset: point(px(0.), px(1.)),
-        blur_radius: px(3.),
-        spread_radius: px(0.),
-        inset: false,
-    }]
-}
-
-/// Builds the unified `everyword` theme via Parallax tokens:
-/// - Borderless (`border: 0`) `#1F2027` / `#282A33` Athas controls
-/// - Restrained `#7656FA` / `#8B6CFF` violet accent
-/// - `200ms` ease-out open / `160ms` ease-in close (`-20%` exits) from `0.95` trigger anchor
-/// - `28%` knob and indicator stretch with an underdamped spring
+/// The everyword theme: every Parallax widget restyled from the data above. Controls on glass are
+/// white veils, never fixed greys; violet appears only on a selected tile, the primary button, the
+/// caret, the focus ring and the text selection.
 pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
     let mut theme = Theme::neutral(Appearance::Dark, behaviour);
 
-    let ground: Hsla = rgb(ChromeColors::WORKSPACE_BG).into();
-    let surface: Hsla = rgb(ChromeColors::PANEL_BG).into();
-    let menu_bg: Hsla = rgb(ChromeColors::MENU_BG).into();
-    let raised: Hsla = rgb(ChromeColors::CONTROL_BG).into();
-    let raised_hover: Hsla = rgb(ChromeColors::CONTROL_HOVER).into();
-    let border_rim: Hsla = Hsla {
-        h: 0.0,
-        s: 0.0,
-        l: 1.0,
-        a: 0.06,
-    };
-    let ink: Hsla = rgb(ChromeColors::FOREGROUND).into();
-    let ink_2: Hsla = rgb(ChromeColors::MUTED_FG).into();
-    let violet: Hsla = rgb(ChromeColors::PURPLE).into();
-    let violet_btn: Hsla = rgb(ChromeColors::PURPLE_ACTIVE).into();
-    let violet_hover: Hsla = rgb(ChromeColors::PURPLE_HOVER).into();
-    let violet_on: Hsla = rgb(ChromeColors::PURPLE_SURFACE).into();
+    let ink: Hsla = rgb(ChromeColors::INK).into();
+    let ink_2: Hsla = rgb(ChromeColors::INK2).into();
+    let ink_3: Hsla = rgb(ChromeColors::INK3).into();
+    let violet: Hsla = rgb(ChromeColors::VIOLET).into();
+    let violet_btn: Hsla = rgb(ChromeColors::VIOLET_BTN).into();
+    let violet_hover: Hsla = rgb(ChromeColors::VIOLET_HOVER).into();
+    let violet_on: Hsla = rgb(ChromeColors::VIOLET_ON).into();
+    let (well, well_hover, thumb, track) =
+        (Veil::at(Veil::WELL), Veil::at(Veil::WELL_HOVER), Veil::at(Veil::THUMB), Veil::at(Veil::TRACK));
     let none = transparent_black();
 
-    theme.colors.background = ground;
-    theme.colors.surface = menu_bg;
-    theme.colors.surface_foreground = ink;
-    theme.colors.muted = raised;
-    theme.colors.muted_foreground = ink_2;
-    theme.colors.border = border_rim;
-    theme.colors.input = rgb(ChromeColors::CONTROL_EDGE).into();
-    theme.colors.foreground = ink;
-    theme.colors.primary = violet_btn;
-    theme.colors.primary_hover = violet_hover;
-    theme.colors.primary_active = violet;
-    theme.colors.primary_foreground = rgb(0xffffff).into();
-    theme.colors.secondary = raised;
-    theme.colors.secondary_hover = raised_hover;
-    theme.colors.secondary_active = raised_hover;
-    theme.colors.secondary_foreground = ink;
-    theme.colors.accent = raised;
-    theme.colors.accent_foreground = ink;
-    theme.colors.danger = rgb(ChromeColors::CORAL).into();
-    theme.colors.ring = violet;
-    theme.colors.selection = violet.opacity(0.28);
-    theme.colors.shadow = Hsla {
-        h: 0.0,
-        s: 0.0,
-        l: 0.0,
-        a: 0.48,
-    };
+    let c = &mut theme.colors;
+    c.background = rgb(ChromeColors::GROUND).into();
+    c.surface = rgb(FLOAT_GLASS.fallback).into();
+    c.surface_foreground = ink;
+    c.foreground = ink;
+    c.muted = well;
+    c.muted_foreground = ink_2;
+    c.border = Veil::at(FLOAT_GLASS.edge);
+    c.input = thumb;
+    c.primary = violet_btn;
+    c.primary_hover = violet_hover;
+    c.primary_active = violet_btn;
+    c.primary_foreground = ink;
+    c.secondary = thumb;
+    c.secondary_hover = well_hover;
+    c.secondary_active = well_hover;
+    c.secondary_foreground = ink;
+    c.accent = well;
+    c.accent_foreground = ink;
+    c.danger = rgb(ChromeColors::CORAL).into();
+    c.ring = violet;
+    c.selection = violet.opacity(0.28);
+    c.shadow = hsla(0., 0., 0., FLOAT_SHADOW.alpha);
 
-    // Strict 4px grid control sizes (`28px` Small, `32px` Medium, `36px` Large).
-    theme.size.list_max_height = px(224.);
-    theme.size.min_touch_target = px(Grid::CONTROL_SM_H);
-    theme.size.border_width = px(0.);
-    theme.size.focus_ring_width = px(1.5);
-    theme.size.overlay_offset = px(6.);
-    theme.size.overlay_margin = px(12.);
-    theme.size.overlay_padding = px(4.);
-
-    let mut small = theme.size.control(ControlSize::Small);
-    small.height = px(Grid::CONTROL_SM_H);
-    small.padding_x = px(8.);
-    small.gap = px(4.);
-    small.icon_size = px(14.);
-    theme.size.controls[ControlSize::Small as usize] = small;
-
-    let mut medium = theme.size.control(ControlSize::Medium);
-    medium.height = px(Grid::CONTROL_H);
-    medium.padding_x = px(12.);
-    medium.gap = px(8.);
-    medium.icon_size = px(16.);
-    theme.size.controls[ControlSize::Medium as usize] = medium;
-
-    // Toggle metrics (`CreatorStudio` `42×24` proportion scaled to `40×24` on the `4px` grid, `18px` knob -> `+12%` = `20.2px` when pressed/moving).
-    for t in &mut theme.size.toggles {
-        t.indicator = px(16.);
-        t.mark = px(8.);
-        t.mark_stroke = px(2.);
-        t.switch_width = px(40.);
-        t.switch_height = px(24.);
-        t.switch_inset = px(3.);
+    // Sizes: Small is the inspector's 28px control, Medium the bar's 32px.
+    let s = &mut theme.size;
+    s.min_touch_target = px(Grid::CONTROL_H);
+    s.border_width = px(0.);
+    s.focus_ring_width = px(2.);
+    s.overlay_offset = px(Grid::FLOAT_GAP);
+    s.overlay_margin = px(Grid::FLOAT_GAP);
+    s.overlay_padding = px(Grid::U);
+    s.list_max_height = px(Grid::MENU_MAX_H);
+    for (size, height) in [(ControlSize::Small, Grid::CONTROL_H), (ControlSize::Medium, Grid::CONTROL_BAR_H)] {
+        let mut m = s.control(size);
+        m.height = px(height);
+        m.padding_x = px(Grid::U * 2.5);
+        m.gap = px(Grid::U * 1.5);
+        m.icon_size = px(Grid::ICON);
+        s.controls[size as usize] = m;
     }
-    theme.parts.switch_thumb.off = Some(size(px(18.), px(18.)));
-    theme.parts.switch_thumb.on = Some(size(px(18.), px(18.)));
-    theme.parts.switch_thumb.pressed = Some(size(px(20.2), px(18.)));
+    s.nav.segmented_height = px(Grid::CONTROL_H);
+    s.nav.segmented_inset = px(2.);
 
-    theme.size.nav.segmented_height = px(36.);
-    theme.size.nav.segmented_inset = px(4.);
-
-    // Concentric radii (`6px`, `8px`, `12px`).
     theme.radius.sm = px(Grid::INNER_RADIUS);
     theme.radius.md = px(Grid::CONTROL_RADIUS);
     theme.radius.lg = px(Grid::MENU_RADIUS);
 
-    // Harmonic φ^(1/3) type scale: 11 · 13 · 15 · 20px, zero negative kerning.
-    theme.text.caption.size = px(11.);
-    theme.text.label_small.size = px(12.);
-    theme.text.label.size = px(13.);
-    theme.text.body_small.size = px(12.);
-    theme.text.body.size = px(13.);
-    theme.text.title.size = px(15.);
-    theme.text.display.size = px(20.);
+    let t = &mut theme.text;
+    t.caption.size = px(Grid::TEXT_CAPTION);
+    t.label_small.size = px(Grid::TEXT_SMALL);
+    t.label.size = px(Grid::TEXT_LABEL);
+    t.body_small.size = px(Grid::TEXT_SMALL);
+    t.body.size = px(Grid::TEXT_LABEL);
+    t.title.size = px(Grid::TEXT_LABEL);
+    t.display.size = px(Grid::TEXT_LABEL);
 
     theme.shadow = ShadowTokens::elevations(theme.colors.shadow);
 
-    // 20-Law Motion tokens on all Parallax widgets:
-    // - Law #1, #2, #10, #11, #15: 200ms ease-out open from 0.95 anchor, 160ms (-20%) ease-in close
-    theme.motion.open = move_transition();
-    theme.motion.close = Timing::new(Duration::from_millis(DROPDOWN_CLOSE_MS), EASE_IN).into();
-    theme.motion.hover = move_transition();
-    theme.motion.toggle = move_transition();
-    theme.motion.fast_spatial = move_transition();
-    theme.motion.indicator = move_transition();
-    theme.motion.sheet = move_transition();
-    theme.motion.dialog = Some(move_transition());
+    // Motion: CreatorStudio's curves and timings; exits 20% shorter than entrances.
+    let ms = |ms: u64, curve| Timing::new(std::time::Duration::from_millis(ms), curve).into();
+    let m = &mut theme.motion;
+    m.open = ms(OPEN_MS, EASE_OUT);
+    m.close = ms(CLOSE_MS, EASE_IN);
+    m.hover = ms(HOVER_MS, EASE_OUT);
+    m.toggle = ms(MOVE_MS, EASE_IN_OUT);
+    m.fast_spatial = ms(PRESS_MS, EASE_OUT);
+    m.indicator = ms(MOVE_MS, EASE_IN_OUT);
+    m.sheet = ms(PANEL_IN_MS, EASE_OUT);
+    m.dialog = Some(ms(OPEN_MS, EASE_OUT));
+    theme.parts.menu_open = MenuOpen::FromAnchor { start_scale: POPOVER_SCALE };
+    theme.parts.stepper.enabled = false;
+    theme.parts.pill.enabled = false;
+    theme.parts.ring.width = Some(px(2.));
+    theme.parts.ring.offset = px(2.);
 
-    theme.parts.menu_open = MenuOpen::FromAnchor {
-        start_scale: POPOVER_START_SCALE,
-    };
-    theme.parts.stepper.enabled = true;
-    theme.parts.pill.enabled = true;
-    theme.parts.ring = {
-        let mut ring: RingTokens = theme.parts.ring;
-        ring.width = Some(px(1.5));
-        ring.offset = px(2.);
-        ring.animate = true;
-        ring
-    };
-
-    // Frosted glass material tokens with morph-from-trigger (Law #11), 28% indicator stretch (Law #5), and edge fade (Law #17).
+    // Menus, popovers and sheets are floating glass; the segmented thumb is a veil that stretches as
+    // it travels.
     let mut materials = MaterialTokens::solid(&theme.colors);
-    let glass_tint = surface.opacity(0.72);
-    let menu_glass = Material::Backdrop(frosted_backdrop(glass_tint, 28., 0.28));
-    materials.surface = menu_glass;
-    materials.bar = menu_glass;
-    materials.menu = menu_glass;
-    materials.popover = menu_glass;
-    materials.sheet = menu_glass;
-    materials.sidebar = menu_glass;
-    materials.glass = {
-        let mut g = GlassTokens::NEUTRAL;
-        g.morph = true;
-        g.stretch = KNOB_STRETCH;
-        g.edge_fade = 0.65;
-        g
-    };
+    materials.glass = GlassTokens::NEUTRAL;
+    materials.glass.morph = true;
+    materials.glass.stretch = KNOB_STRETCH;
+    materials.control = Material::Solid(thumb);
     theme.material = materials;
 
-    // ── Borderless CreatorStudio (`Athas`) Widget StyleSheets ──────────────────
+    // `.btn`: Primary, Secondary (the design's `well`) and Ghost; `on` is `selected`.
     theme.styles.button = theme
         .styles
         .button
@@ -475,203 +393,158 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
             s.part(ButtonPart::Surface, move |s| {
                 s.rounded(px(Grid::CONTROL_RADIUS))
                     .border_0()
-                    .border_color(none)
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::NORMAL)
+                    .text_size(px(Grid::TEXT_LABEL))
             })
+            .part_state(ButtonPart::Surface, State::Disabled, move |s| s.text_color(ink_3))
+            // `design.icon`: ink-2 at rest, ink on hover and when on, ink-3 disabled. Never violet.
+            .part(ButtonPart::Icon, move |s| s.text_color(ink_2))
+            .part_state(ButtonPart::Icon, State::Hovered, move |s| s.text_color(ink))
+            .part_state(ButtonPart::Icon, State::Selected, move |s| s.text_color(ink))
+            .part_state(ButtonPart::Icon, State::Disabled, move |s| s.text_color(ink_3))
         })
         .variant(ButtonVariant::Primary, move |s| {
-            s.part(ButtonPart::Surface, move |s| {
-                s.bg(violet_btn).text_color(rgb(0xffffff))
-            })
-            .part_state(ButtonPart::Surface, State::Hovered, move |s| {
-                s.bg(violet_hover)
-            })
+            s.part(ButtonPart::Surface, move |s| s.bg(violet_btn).text_color(ink).font_weight(FontWeight::MEDIUM))
+                .part_state(ButtonPart::Surface, State::Hovered, move |s| s.bg(violet_hover))
+                // Not in the design (its Place never disables): ink-3 needs a well, not violet, to be read.
+                .part_state(ButtonPart::Surface, State::Disabled, move |s| s.bg(well).text_color(ink_3))
+                .part(ButtonPart::Icon, move |s| s.text_color(ink))
         })
         .variant(ButtonVariant::Secondary, move |s| {
-            s.part(ButtonPart::Surface, move |s| s.bg(raised).text_color(ink))
-                .part_state(ButtonPart::Surface, State::Hovered, move |s| {
-                    s.bg(raised_hover)
+            s.part(ButtonPart::Surface, move |s| s.bg(well).text_color(ink))
+                .part_state(ButtonPart::Surface, State::Hovered, move |s| s.bg(well_hover))
+                .part_state(ButtonPart::Surface, State::Selected, move |s| {
+                    s.bg(violet_on).border_1().border_color(violet)
                 })
         })
         .variant(ButtonVariant::Ghost, move |s| {
-            s.part(ButtonPart::Surface, move |s| s.bg(none).text_color(ink_2))
-                .part_state(ButtonPart::Surface, State::Hovered, move |s| {
-                    s.bg(raised).text_color(ink)
-                })
+            s.part(ButtonPart::Surface, move |s| s.bg(none).text_color(ink))
+                .part_state(ButtonPart::Surface, State::Hovered, move |s| s.bg(well))
+                .part_state(ButtonPart::Surface, State::Selected, move |s| s.bg(thumb))
         });
 
-    // SegmentedControl (`Style | Layout | More`): quiet `#1F2027` track + sliding `#282A33` thumb (`R=10` outer, `4px` inset -> `R=6` thumb).
+    // `.seg`: a 2px-padded track veil, a thumb veil that slides and stretches, ink-2 labels that turn ink.
     theme.styles.segmented = StyleSheet::default()
-        .part(SegmentedPart::Track, move |s| {
-            s.bg(raised).rounded(px(10.)).border_0()
-        })
-        .part(SegmentedPart::Thumb, move |s| {
-            s.bg(raised_hover).rounded(px(6.))
-        })
+        .part(SegmentedPart::Track, move |s| s.bg(track).rounded(px(Grid::CONTROL_RADIUS)).border_0())
+        .part(SegmentedPart::Thumb, move |s| s.bg(thumb).rounded(px(Grid::INNER_RADIUS)))
+        .part(SegmentedPart::Segment, move |s| s.px(px(Grid::U * 2.5)))
         .part(SegmentedPart::Label, move |s| {
-            s.text_size(px(13.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(ink_2)
+            s.text_size(px(Grid::TEXT_LABEL)).font_weight(FontWeight::NORMAL).text_color(ink_2)
         })
-        .part_state(SegmentedPart::Label, State::Selected, move |s| {
-            s.text_color(ink)
-        });
+        .part_state(SegmentedPart::Label, State::Selected, move |s| s.text_color(ink))
+        .part(SegmentedPart::Icon, move |s| s.text_color(ink_2))
+        .part_state(SegmentedPart::Icon, State::Selected, move |s| s.text_color(ink));
 
-    // Connected ButtonGroup: borderless `#1F2027` well, `#241E3E` + `1.5px` `#8B6CFF` ring when selected.
-    theme.styles.button_group = StyleSheet::default()
-        .part(ButtonGroupPart::Item, move |s| {
-            s.bg(raised).border_0().text_color(ink_2)
-        })
-        .part_state(ButtonGroupPart::Item, State::Hovered, move |s| {
-            s.bg(raised_hover).text_color(ink)
-        })
-        .part_state(ButtonGroupPart::Item, State::Selected, move |s| {
-            s.bg(violet_on).text_color(ink)
-        });
-
-    // Select dropdowns: borderless `#1F2027` trigger (`32px`, `R=8`), `#1B1C23` floating menu (`R=12` continuous, `4px` pad -> `R=8` rows).
-    // The scrollbar overlays the menu as a sibling of its rounded surface.
-    // Let that surface paint the gutter so the track cannot square off its corners.
-    theme.styles.scrollbar = theme.styles.scrollbar.part(ScrollbarPart::Track, move |s| s.bg(none));
-    let menu_pad = theme.size.overlay_padding;
-    let scroll_track = theme.lists.scrollbar_thumb_active + theme.lists.scrollbar_inset * 2.;
+    // `.select-trigger` and `.menu`: a well that opens floating glass from the trigger; rows are 28px,
+    // hover a veil, the chosen one marked by a check, never a fill.
+    theme.styles.scrollbar = theme
+        .styles
+        .scrollbar
+        .part(ScrollbarPart::Track, move |s| s.bg(none))
+        .part(ScrollbarPart::Thumb, move |s| s.bg(thumb).rounded(px(Grid::INNER_RADIUS)));
+    let menu_pad = px(Grid::U);
     theme.styles.select = StyleSheet::default()
         .part(SelectPart::Trigger, move |s| {
-            s.bg(raised)
-                .rounded(px(Grid::CONTROL_RADIUS))
-                .border_0()
-                .text_color(ink)
-        })
-        .part_state(SelectPart::Trigger, State::Hovered, move |s| {
-            s.bg(raised_hover)
-        })
-        .part(SelectPart::Value, |s| s.line_height(relative(1.5)))
-        .part(SelectPart::Option, |s| {
-            s.w_full().line_height(relative(1.5))
-        })
-        // Parallax marks the hovered or keyboard-active row Selected, and the saved choice Checked.
-        .part_state(SelectPart::Option, State::Selected, move |s| {
-            s.bg(violet_btn.opacity(0.18)).text_color(ink)
-        })
-        .part_state(SelectPart::Option, State::Checked, move |s| {
-            s.bg(violet_btn).text_color(rgb(0xffffff))
-        })
-        .part(SelectPart::Surface, move |s| {
-            continuous(s, Grid::MENU_RADIUS)
-                .p(menu_pad)
-                .pr(menu_pad + scroll_track)
-                .bg(menu_bg)
-                .border_1()
-                .border_color(border_rim)
-                .shadow(floating_panel_shadows())
-        });
-
-    // SpinButton (`96px × 32px` standard Inspector numeric field): borderless `#1F2027` well, focus ring on active edit.
-    theme.styles.spin_button = StyleSheet::default()
-        .part(SpinButtonPart::Root, move |s| {
-            s.bg(raised)
+            s.bg(well)
                 .rounded(px(Grid::CONTROL_RADIUS))
                 .border_0()
                 .h(px(Grid::CONTROL_H))
+                .pl(px(Grid::U * 2.5))
+                .pr(px(Grid::U * 1.5))
+                .text_color(ink)
+                .text_size(px(Grid::TEXT_LABEL))
+        })
+        .part_state(SelectPart::Trigger, State::Hovered, move |s| s.bg(well_hover))
+        .part(SelectPart::Option, move |s| {
+            s.w_full().h(px(Grid::CONTROL_H)).px(px(Grid::U * 2.)).rounded(px(Grid::CONTROL_RADIUS))
+        })
+        .part_state(SelectPart::Option, State::Selected, move |s| s.bg(well_hover).text_color(ink))
+        .part_state(SelectPart::Option, State::Checked, move |s| s.text_color(ink))
+        .part(SelectPart::Surface, move |s| {
+            continuous(s, Grid::MENU_RADIUS)
+                .p(menu_pad)
+                .min_w(px(Grid::MENU_MIN_W))
+                .bg(rgb(FLOAT_GLASS.fallback))
+                .border_1()
+                .border_color(Veil::at(FLOAT_GLASS.edge))
+                .shadow(vec![FLOAT_SHADOW.shadow()])
+        });
+
+    // `.stepper`: − value + in one well; the value is typed into the middle.
+    let stepper = px(Grid::STEPPER_BUTTON_W);
+    theme.styles.spin_button = StyleSheet::default()
+        .part(SpinButtonPart::Root, move |s| {
+            s.relative()
+                .justify_between()
+                .bg(well)
+                .rounded(px(Grid::CONTROL_RADIUS))
+                .h(px(Grid::CONTROL_H))
+                .gap(px(0.))
                 .overflow_hidden()
         })
-        .part_state(SpinButtonPart::Root, State::Hovered, move |s| {
-            s.bg(raised_hover)
-        })
         .part(SpinButtonPart::Entry, move |s| {
-            s.text_size(px(13.)).text_color(ink)
-        });
+            s.absolute().top_0().bottom_0().left(stepper).right(stepper).min_w(px(0.)).flex().items_center().text_center()
+        })
+        .part(SpinButtonPart::Stepper, move |s| {
+            s.w(stepper).min_w(stepper).h(px(Grid::CONTROL_H)).px(px(0.)).bg(none).text_color(ink_2)
+        })
+        .part_state(SpinButtonPart::Stepper, State::Hovered, move |s| s.bg(none).text_color(ink))
+        .part_state(SpinButtonPart::Stepper, State::Disabled, move |s| s.text_color(ink_3));
 
-    // TextField: borderless `#1F2027`, `1.5px` `#8B6CFF` ring only when focused (`studio.css:158-160`).
+    // `.doc-title`, the design's one text field: bare at rest, a well under the pointer, a violet
+    // inset ring while focused. A stepper's value is one too, centred between its buttons.
     theme.styles.text_field = StyleSheet::default()
         .part(TextFieldPart::Field, move |s| {
-            s.bg(raised)
-                .rounded(px(Grid::CONTROL_RADIUS))
-                .border_1()
-                .border_color(none)
+            s.bg(none).rounded(px(Grid::INNER_RADIUS)).border_1().border_color(none).px(px(2.)).py(px(0.))
         })
-        .part_state(TextFieldPart::Field, State::Focused, move |s| {
-            s.border_color(violet)
-        });
+        .part(TextFieldPart::Input, move |s| s.text_size(px(Grid::TEXT_LABEL)))
+        .part_state(TextFieldPart::Field, State::Hovered, move |s| s.bg(well_hover))
+        .part_state(TextFieldPart::Field, State::Focused, move |s| s.bg(well).border_color(violet));
 
-    // Checkbox & Switch (`CreatorStudio` `#282A33` off track, `#7656FA` on track, crisp white knob).
     theme.styles.checkbox = StyleSheet::default()
-        .part(TogglePart::Indicator, move |s| {
-            s.rounded(px(5.)).bg(raised_hover).border_0()
-        })
-        .part_state(TogglePart::Indicator, State::Checked, move |s| {
-            s.bg(violet_btn)
-        });
-
+        .part(TogglePart::Indicator, move |s| s.rounded(px(Grid::INNER_RADIUS)).bg(thumb).border_0())
+        .part_state(TogglePart::Indicator, State::Checked, move |s| s.bg(violet_btn));
     theme.styles.switch = StyleSheet::default()
-        .part(TogglePart::Indicator, move |s| {
-            s.rounded_full().bg(raised_hover).border_0()
-        })
-        .part_state(TogglePart::Indicator, State::Checked, move |s| {
-            s.bg(violet_btn)
-        })
-        .part(TogglePart::Thumb, move |s| s.rounded_full().bg(rgb(0xffffff)));
+        .part(TogglePart::Indicator, move |s| s.rounded_full().bg(thumb).border_0())
+        .part_state(TogglePart::Indicator, State::Checked, move |s| s.bg(violet_btn))
+        .part(TogglePart::Thumb, move |s| s.rounded_full().bg(ink));
 
-    // Menus & Popovers: continuous `R=12` dark frost surface + subtle `rgba(255,255,255,0.06)` material rim.
-    theme.styles.menu = StyleSheet::default()
-        .part(MenuPart::Surface, move |s| {
-            continuous(s, Grid::MENU_RADIUS)
-                .bg(menu_bg)
-                .border_1()
-                .border_color(border_rim)
-                .shadow(floating_panel_shadows())
-        })
-        .part(MenuPart::Item, move |s| {
-            s.rounded(px(Grid::CONTROL_RADIUS)).h(px(32.))
-        });
-
-    theme.styles.popover = StyleSheet::default().part(PopoverPart::Surface, move |s| {
+    fn menu_surface<S: Styled>(s: S) -> S {
         continuous(s, Grid::MENU_RADIUS)
-            .bg(menu_bg)
+            .bg(rgb(FLOAT_GLASS.fallback))
             .border_1()
-            .border_color(border_rim)
-            .shadow(floating_panel_shadows())
-    });
+            .border_color(Veil::at(FLOAT_GLASS.edge))
+            .shadow(vec![FLOAT_SHADOW.shadow()])
+    }
+    theme.styles.menu = StyleSheet::default()
+        .part(MenuPart::Surface, menu_surface)
+        .part(MenuPart::Item, move |s| s.rounded(px(Grid::CONTROL_RADIUS)).h(px(Grid::CONTROL_H)));
+    theme.styles.popover = StyleSheet::default().part(PopoverPart::Surface, menu_surface);
 
-    // Generic (elastic) switch and checkbox: derived from Parallax's bases with the inspector's
-    // control height as the touch target and its label size, so every size and spring follows.
-    let switch_metrics = SwitchMetrics::derive(SwitchBase {
+    // `.toggle`: 34 × 20 with a 16px knob that stretches as it travels; off is the thumb veil, on the
+    // primary violet. The off track is a veil, as the design draws it, so the contrast floor is the
+    // knob's (ink on either track), not the track's.
+    let switch_base = SwitchBase {
         target: Grid::CONTROL_H,
-        font: Grid::LABEL_FONT,
+        font: Grid::TEXT_LABEL,
+        stretch_max: KNOB_STRETCH,
+        settle_time: MOVE_MS as f32 / 1000.,
+        contrast: 1.,
         ..SwitchBase::DEFAULT
-    });
-    theme.parts.elastic_switch = ElasticSwitchTokens {
-        metrics: switch_metrics,
-        tuning: SwitchTuning::derive(&switch_metrics),
     };
-    let choice = ChoiceBase {
-        target: Grid::CONTROL_H,
-        font: Grid::LABEL_FONT,
-        ..ChoiceBase::DEFAULT
-    };
-    let checkbox_metrics = CheckboxMetrics::derive(choice);
-    theme.parts.elastic_checkbox = ElasticCheckboxTokens {
-        metrics: checkbox_metrics,
-        tuning: CheckboxTuning::derive(&checkbox_metrics),
-    };
+    let mut switch_metrics = SwitchMetrics::derive(switch_base);
+    switch_metrics.track_w = Grid::SWITCH_W;
+    switch_metrics.track_h = Grid::SWITCH_H;
+    switch_metrics.inset = (Grid::SWITCH_H - Grid::SWITCH_KNOB) / 2.;
+    switch_metrics.press_w = Grid::SWITCH_KNOB * (1. + KNOB_STRETCH);
+    switch_metrics.font = Grid::TEXT_LABEL;
+    theme.parts.elastic_switch =
+        ElasticSwitchTokens { metrics: switch_metrics, tuning: SwitchTuning::derive(&switch_metrics) };
+    let checkbox_metrics =
+        CheckboxMetrics::derive(ChoiceBase { target: Grid::CONTROL_H, font: Grid::TEXT_LABEL, ..ChoiceBase::DEFAULT });
+    theme.parts.elastic_checkbox =
+        ElasticCheckboxTokens { metrics: checkbox_metrics, tuning: CheckboxTuning::derive(&checkbox_metrics) };
     theme
-}
-
-/// Built-in Parallax `BackdropMaterial` fallback tuned to Wubble's translucent frost optics.
-pub fn frosted_backdrop(tint: Hsla, frost: f32, milk: f32) -> BackdropMaterial {
-    BackdropMaterial::glass()
-        .bezel(6.)
-        .depth(6.)
-        .frost(frost)
-        .milk(milk)
-        .saturation(1.65)
-        .dispersion(0.)
-        .shine(0.45)
-        .soft(1.)
-        .edge(0.35)
-        .grain(0.03)
-        .tint(tint)
-        .fallback(rgb(ChromeColors::PANEL_BG).into())
 }
 
 #[cfg(test)]
@@ -679,52 +552,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn grid_and_golden_ratio_metrics_table() {
-        // Every layout token snaps cleanly to the 4px base lattice (zero odd-pixel outliers).
-        let multiples_of_4 = [
-            ("CSD_INSET", Grid::CSD_INSET),
-            ("WINDOW_RADIUS", Grid::WINDOW_RADIUS),
-            ("CHROME_MARGIN", Grid::CHROME_MARGIN),
-            ("BAR_HEIGHT", Grid::BAR_HEIGHT),
-            ("BAR_RADIUS", Grid::BAR_RADIUS),
+    fn chrome_paddings_sit_on_the_4px_unit() {
+        // `everyword.css`: every chrome length is a multiple of the 4px unit or the design's 2px inset.
+        for (name, v) in [
             ("CONTROL_H", Grid::CONTROL_H),
-            ("CONTROL_SM_H", Grid::CONTROL_SM_H),
-            ("CONTROL_RADIUS", Grid::CONTROL_RADIUS),
-            ("MENU_RADIUS", Grid::MENU_RADIUS),
-            ("INSPECTOR_TOP", Grid::INSPECTOR_TOP),
+            ("CONTROL_BAR_H", Grid::CONTROL_BAR_H),
+            ("BAR_HEIGHT", Grid::BAR_HEIGHT),
+            ("NAV_W", Grid::NAV_W),
             ("INSPECTOR_DEFAULT_W", Grid::INSPECTOR_DEFAULT_W),
             ("INSPECTOR_MIN_W", Grid::INSPECTOR_MIN_W),
             ("INSPECTOR_MAX_W", Grid::INSPECTOR_MAX_W),
-            ("INSPECTOR_RADIUS", Grid::INSPECTOR_RADIUS),
             ("INSPECTOR_PAD", Grid::INSPECTOR_PAD),
-            ("INSPECTOR_CTRL_W", Grid::INSPECTOR_CTRL_W),
             ("INSPECTOR_ROW_GAP", Grid::INSPECTOR_ROW_GAP),
             ("INSPECTOR_SECTION_GAP", Grid::INSPECTOR_SECTION_GAP),
-            ("CANVAS_TOP_PAD", Grid::CANVAS_TOP_PAD),
-            ("PAGE_GAP", Grid::PAGE_GAP),
-        ];
-        for (name, val) in multiples_of_4 {
-            assert_eq!(
-                val % Grid::U,
-                0.0,
-                "{name} ({val}px) must be an exact multiple of 4px"
-            );
+            ("HUD_HEIGHT", Grid::HUD_HEIGHT),
+            ("PAGE_GUTTER", Grid::PAGE_GUTTER),
+            ("TOP_PAD", Grid::TOP_PAD),
+            ("FLOAT_GAP", Grid::FLOAT_GAP),
+            ("ROW_CTL_W", Grid::ROW_CTL_W),
+            ("STAGING_W", Grid::STAGING_W),
+        ] {
+            assert_eq!(v % Grid::U, 0.0, "{name} ({v}px) is a multiple of the 4px unit");
         }
-
-        // Concentric corner law: R_inner = R_outer - inset.
-        assert_eq!(concentric_radius(Grid::BAR_RADIUS, 8.0), Grid::CONTROL_RADIUS);
-        assert_eq!(concentric_radius(Grid::CONTROL_RADIUS, 2.0), Grid::INNER_RADIUS);
-        assert_eq!(concentric_radius(Grid::MENU_RADIUS, 4.0), Grid::CONTROL_RADIUS);
-
-        // Golden ratio check on the 272px Inspector content column: (164 + 12 + 96 = 272), 164 / (96 + 6) ≈ φ.
-        let inner_w = Grid::INSPECTOR_DEFAULT_W - Grid::INSPECTOR_PAD * 2.0;
-        assert_eq!(inner_w, 272.0);
-        let left_col = inner_w - 12.0 - Grid::INSPECTOR_CTRL_W;
-        assert_eq!(left_col, 164.0);
-        let ratio = left_col / (Grid::INSPECTOR_CTRL_W + 6.0);
-        assert!(
-            (ratio - 1.618).abs() < 0.02,
-            "Inspector column split ratio {ratio:.3} must approximate golden ratio φ (1.618)"
-        );
+        // The bar is its pad, a bar control and its pad; the segmented thumb is concentric in its 2px well.
+        assert_eq!(Grid::BAR_PAD * 2. + Grid::CONTROL_BAR_H, Grid::BAR_HEIGHT);
+        assert_eq!(Grid::CONTROL_RADIUS - 2., Grid::INNER_RADIUS);
+        assert_eq!(Grid::SWITCH_H - Grid::SWITCH_KNOB, 4.);
     }
 }

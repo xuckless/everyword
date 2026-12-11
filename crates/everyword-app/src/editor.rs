@@ -20,7 +20,7 @@ use parallax::gpui::{
     rgb, size, transparent_black,
 };
 
-use crate::theme::{ChromeColors, Grid, paper_sheet_shadows};
+use crate::theme::{ChromeColors, Grid, SHEET_SHADOW};
 use crate::{BandSlot, CaretReveal, EditTarget, EditorShell};
 
 /// Installed system fonts resolved once at startup for zero-fallback shaping and Font `Select`.
@@ -316,6 +316,8 @@ pub struct BlockSliceDecoration {
 #[derive(Clone, Default)]
 pub struct DocumentLayout {
     pub bounds: Bounds<Pixels>,
+    /// The desk the docked panels cover, left and right, when this was laid out.
+    pub insets: (Pixels, Pixels),
     pub scale: f32,
     pub pages: Vec<PageVisual>,
     pub rows: Vec<VisualRow>,
@@ -366,6 +368,7 @@ impl DocumentLayout {
         }).collect();
         Self {
             bounds: rect(self.bounds),
+            insets: self.insets,
             scale: self.scale,
             pages: self.pages.iter().map(|p| PageVisual {
                 page_idx: p.page_idx,
@@ -714,7 +717,10 @@ pub struct DocumentCanvas {
     pub document: Rc<Document>,
     pub cached_layout: Option<Rc<DocumentLayout>>,
     pub fonts: FontCatalog,
-    pub zoom_percent: u16,
+    /// Paper px per point: 1.0 at 100% zoom.
+    pub scale: f32,
+    /// The desk the docked navigator (left) and inspector (right) cover; pages centre in the rest.
+    pub insets: (Pixels, Pixels),
     pub hidden_flight_block: Option<usize>,
     pub edit_target: EditTarget,
     pub band_caret: usize,
@@ -740,7 +746,8 @@ impl parallax::gpui::Render for PaperView {
 impl DocumentCanvas {
     pub(crate) fn same_paint_inputs(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.document, &other.document)
-            && self.zoom_percent == other.zoom_percent
+            && self.scale == other.scale
+            && self.insets == other.insets
             && self.hidden_flight_block == other.hidden_flight_block
             && self.edit_target == other.edit_target
             && self.band_caret == other.band_caret
@@ -781,7 +788,7 @@ impl Element for DocumentCanvas {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let doc = self.document.clone();
         let fonts = self.fonts.clone();
-        let scale = (f32::from(self.zoom_percent) / 100.0).clamp(0.5, 2.5);
+        let (scale, insets) = (self.scale, self.insets);
         let cached = self.cached_layout.clone();
 
         let mut layout_style = Style::default();
@@ -798,21 +805,21 @@ impl Element for DocumentCanvas {
                     })
                     .unwrap_or(px(820.));
                 let page_w = px(doc.page_setup.width_pt * scale);
-                let width = avail_w.max(page_w + px(48.));
+                let width = avail_w.max(insets.0 + page_w + px(Grid::PAGE_GUTTER * 2.) + insets.1);
                 // Pagination uses physical page margins. Only page centering depends on viewport width.
                 let measured;
                 let layout = match cached.as_deref() {
                     Some(layout) => layout,
                     None => {
                         measured = build_document_layout(
-                            &doc, &fonts, scale, px(0.),
+                            &doc, &fonts, scale, insets,
                             Bounds::new(point(px(0.), px(0.)), size(width, px(900.))), window,
                         );
                         &measured
                     }
                 };
                 let total_h = layout.pages.last()
-                    .map(|p| p.sheet_bounds.bottom() - layout.bounds.top() + px(64.))
+                    .map(|p| p.sheet_bounds.bottom() - layout.bounds.top() + px(Grid::CANVAS_BOTTOM_PAD))
                     .unwrap_or(px(900.));
                 Size {
                     width,
@@ -832,13 +839,19 @@ impl Element for DocumentCanvas {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let scale = (f32::from(self.zoom_percent) / 100.0).clamp(0.5, 2.5);
+        let (scale, insets) = (self.scale, self.insets);
+        // Scrolling moves the canvas and the panels move the page: both only translate the layout.
         let layout = match self.cached_layout.as_ref() {
-            Some(cached) if cached.bounds == bounds => cached.clone(),
-            Some(cached) if cached.bounds.size == bounds.size => {
-                Rc::new(cached.translated(bounds.origin - cached.bounds.origin))
+            Some(cached) if cached.bounds == bounds && cached.insets == insets => cached.clone(),
+            Some(cached) if cached.bounds.size == bounds.size && cached.scale == scale => {
+                let page_w = px(self.document.page_setup.width_pt * scale);
+                let shift = page_left(bounds, insets, page_w) - page_left(cached.bounds, cached.insets, page_w);
+                let mut moved = cached.translated(point(shift, bounds.origin.y - cached.bounds.origin.y));
+                moved.bounds = bounds;
+                moved.insets = insets;
+                Rc::new(moved)
             }
-            _ => Rc::new(build_document_layout(&self.document, &self.fonts, scale, px(0.), bounds, window)),
+            _ => Rc::new(build_document_layout(&self.document, &self.fonts, scale, insets, bounds, window)),
         };
         // Ask the canvas scroll view to reveal a moved caret, padded to stay clear of the floating
         // toolbar above and the bottom bar below (the scroll applies from the next frame).
@@ -849,8 +862,9 @@ impl Element for DocumentCanvas {
             (pending && shell.edit_target == EditTarget::Body).then(|| layout.caret_bounds(shell.sel_head))
         });
         if let Some(caret) = reveal {
-            let above = px(Grid::CHROME_MARGIN + Grid::BAR_HEIGHT + 16.);
-            let below = px(Grid::CHROME_MARGIN + 36. + 16.);
+            // Clear of the docked bar above and the page counter below.
+            let above = px(Grid::CANVAS_TOP_PAD);
+            let below = px(Grid::CANVAS_BOTTOM_PAD);
             window.request_autoscroll(Bounds::from_corners(
                 point(caret.left(), caret.top() - above),
                 point(caret.right(), caret.bottom() + below),
@@ -893,10 +907,11 @@ impl Element for DocumentCanvas {
         );
 
         let scale = prepaint.layout.scale;
-        let band_lh = px((15.0 * scale).max(12.0));
-        let paper_bg: Hsla = rgb(ChromeColors::PAPER_BG).into();
-        let purple: Hsla = rgb(ChromeColors::PURPLE).into();
-        let shadows = paper_sheet_shadows();
+        let band_lh = px((16.0 * scale).max(12.0));
+        let paper_bg: Hsla = rgb(ChromeColors::PAPER).into();
+        let violet: Hsla = rgb(ChromeColors::VIOLET).into();
+        let shadows = [SHEET_SHADOW.shadow()];
+        let sheet_corners = Corners::all(px(Grid::PAPER_RADIUS));
         let viewport = window.content_mask().bounds;
 
         // 1. Paint archival warm paper sheets with short contact shadows
@@ -906,16 +921,11 @@ impl Element for DocumentCanvas {
             if !viewport.intersects(&page.sheet_bounds.dilate(px(6.))) {
                 continue;
             }
-            window.paint_drop_shadows(
-                page.sheet_bounds,
-                Corners::all(px(3.)),
-                CornerShape::Continuous,
-                &shadows,
-            );
+            window.paint_drop_shadows(page.sheet_bounds, sheet_corners, CornerShape::Circular, &shadows);
             window.paint_quad(
                 quad(
                     page.sheet_bounds,
-                    Corners::all(px(3.)),
+                    sheet_corners,
                     paper_bg,
                     Edges::all(px(0.)),
                     transparent_black(),
@@ -938,7 +948,7 @@ impl Element for DocumentCanvas {
                 self.hovered_band,
                 self.band_caret,
                 self.show_caret,
-                purple,
+                violet,
                 window,
                 cx,
             );
@@ -956,7 +966,7 @@ impl Element for DocumentCanvas {
                 self.hovered_band,
                 self.band_caret,
                 self.show_caret,
-                purple,
+                violet,
                 window,
                 cx,
             );
@@ -1112,8 +1122,8 @@ impl Element for DocumentCanvas {
                     }
                 }
                 VisualRowKind::TableRow { cols, is_header } => {
-                    let grid_color: Hsla = rgb(ChromeColors::TABLE_GRID).into();
-                    let hdr_bg: Hsla = rgb(ChromeColors::TABLE_HEADER_BG).into();
+                    let grid_color: Hsla = rgb(ChromeColors::PAPER_RULE).into();
+                    let hdr_bg: Hsla = rgb(ChromeColors::PAPER_WELL).into();
                     for cell in cols {
                         let is_active_cell = self.edit_target == EditTarget::Body
                             && self.sel_end.block_idx == row.block_idx
@@ -1129,7 +1139,7 @@ impl Element for DocumentCanvas {
                             fill_color,
                             Edges::all(px(1.)),
                             if is_active_cell {
-                                purple.opacity(0.65)
+                                violet
                             } else {
                                 grid_color
                             },
@@ -1155,7 +1165,7 @@ impl Element for DocumentCanvas {
                     // Law #20: while a staged figure is mid-arc flight onto this block, hide the landing
                     // placeholder so the single shared-ID figure shuttle lands without double-painting.
                     if self.hidden_flight_block != Some(row.block_idx) {
-                        paint_vector_figure(*image_bounds, *visual, scale, window);
+                        paint_vector_figure(*image_bounds, *visual, window);
                     }
                     if let Some((c_pt, c_line)) = caption {
                         let _ = c_line.paint(
@@ -1175,13 +1185,13 @@ impl Element for DocumentCanvas {
                 } => {
                     window.paint_quad(fill(
                         Bounds::new(point(*x_start, *y_mid), size(*width, px(1.))),
-                        rgb(0xd1d5db),
+                        rgb(ChromeColors::PAPER_RULE),
                     ));
                 }
             }
         }
 
-        // 4. Paint crisp 2px purple caret in the document body
+        // 4. Paint crisp 2px violet caret in the document body
         if self.edit_target == EditTarget::Body && self.show_caret && self.sel_start == self.sel_end
         {
             let caret_bounds = prepaint.layout.caret_bounds(self.sel_end);
@@ -1201,7 +1211,7 @@ fn paint_band_cells(
     hovered_band: Option<(usize, BandSlot)>,
     band_caret: usize,
     show_caret: bool,
-    purple: Hsla,
+    violet: Hsla,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -1229,15 +1239,15 @@ fn paint_band_cells(
                 cell,
                 Corners::all(px(3.)),
                 if is_this_active {
-                    purple.opacity(0.06)
+                    violet.opacity(0.06)
                 } else {
                     transparent_black()
                 },
                 Edges::all(px(1.)),
                 if is_this_active {
-                    purple
+                    violet
                 } else {
-                    rgb(0xd1d5db).into()
+                    rgb(ChromeColors::PAPER_RULE).into()
                 },
                 BorderStyle::Solid,
             ));
@@ -1265,7 +1275,7 @@ fn paint_band_cells(
             let cx_pos = base_x + shaped[i].x_for_index(clamped);
             window.paint_quad(fill(
                 Bounds::new(point(cx_pos, inner_y), size(px(1.8), lh)),
-                purple,
+                violet,
             ));
         }
     }
@@ -1280,7 +1290,8 @@ fn shape_all_band_lines(
     edit_target: EditTarget,
     window: &mut Window,
 ) -> Vec<ShapedBandPair> {
-    let font_size = px((11.0 * scale).max(9.0));
+    // `.band`: 12.5px sans in the second paper ink.
+    let font_size = px((12.5 * scale).max(9.0));
     let mut out = Vec::with_capacity(total_pages);
 
     for p in 0..total_pages {
@@ -1326,12 +1337,12 @@ fn shape_all_band_lines(
                 vec![TextRun {
                     len: text.len(),
                     font: Font {
-                        family: fonts.serif.clone(),
+                        family: fonts.sans.clone(),
                         weight: GpuiFontWeight::NORMAL,
-                        style: FontStyle::Italic,
+                        style: FontStyle::Normal,
                         ..Default::default()
                     },
-                    color: rgb(0x1f2937).into(),
+                    color: rgb(ChromeColors::PAPER_INK2).into(),
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -1425,7 +1436,7 @@ pub fn build_document_layout(
     doc: &Document,
     fonts: &FontCatalog,
     scale: f32,
-    right_inset: Pixels,
+    insets: (Pixels, Pixels),
     bounds: Bounds<Pixels>,
     window: &mut Window,
 ) -> DocumentLayout {
@@ -1433,8 +1444,7 @@ pub fn build_document_layout(
     let page_gap = px(Grid::PAGE_GAP);
     let page_w = px(doc.page_setup.width_pt * scale);
     let page_h = px(doc.page_setup.height_pt * scale);
-    let visible_stage_w = (bounds.size.width - right_inset).max(page_w + px(32.));
-    let page_x = bounds.origin.x + ((visible_stage_w - page_w).max(px(16.))) * 0.5;
+    let page_x = page_left(bounds, insets, page_w);
 
     let m_top = px(doc.page_setup.margins.top_pt * scale);
     let m_bot = px(doc.page_setup.margins.bottom_pt * scale);
@@ -1579,11 +1589,11 @@ pub fn build_document_layout(
                                 len: text.len(),
                                 font: Font {
                                     family: fonts.serif.clone(),
-                                    weight: if is_header { GpuiFontWeight::BOLD } else { GpuiFontWeight::NORMAL },
+                                    weight: if is_header { GpuiFontWeight::SEMIBOLD } else { GpuiFontWeight::NORMAL },
                                     style: FontStyle::Normal,
                                     ..Default::default()
                                 },
-                                color: rgb(0x111827).into(),
+                                color: rgb(ChromeColors::PAPER_INK).into(),
                                 background_color: None,
                                 underline: None,
                                 strikethrough: None,
@@ -1675,19 +1685,19 @@ pub fn build_document_layout(
                     let cap_runs = vec![TextRun {
                         len: img.alt_text.len(),
                         font: Font {
-                            family: fonts.serif.clone(),
+                            family: fonts.sans.clone(),
                             weight: GpuiFontWeight::NORMAL,
-                            style: FontStyle::Italic,
+                            style: FontStyle::Normal,
                             ..Default::default()
                         },
-                        color: rgb(0x4b5563).into(),
+                        color: rgb(ChromeColors::PAPER_INK2).into(),
                         background_color: None,
                         underline: None,
                         strikethrough: None,
                     }];
                     let shaped = Arc::new(window.text_system().shape_line(
                         SharedString::from(img.alt_text.clone()),
-                        px(10.0 * scale),
+                        px(12.5 * scale),
                         &cap_runs,
                         None,
                     ));
@@ -1783,6 +1793,7 @@ pub fn build_document_layout(
 
     DocumentLayout {
         bounds,
+        insets,
         scale,
         pages,
         rows,
@@ -2051,7 +2062,7 @@ fn layout_paragraph_or_code(
                         style: FontStyle::Normal,
                         ..Default::default()
                     },
-                    color: rgb(0x94a3b8).into(),
+                    color: rgb(ChromeColors::GHOST).into(),
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -2196,12 +2207,12 @@ fn append_styled_runs_for_slice(
             let italic = base_italic || fmt.has(FormatFlag::Italic);
             let background_color: Option<Hsla> = fmt
                 .highlight_rgb
-                .or(is_code.then_some(0xf1f5f9))
+                .or(is_code.then_some(ChromeColors::PAPER_WELL))
                 .map(|hex| rgb(hex).into());
             let color: Hsla = if let Some(hex) = fmt.text_rgb {
                 rgb(hex).into()
             } else if fmt.char_style == CharacterStyle::Accent {
-                rgb(0x7c3aed).into()
+                rgb(ChromeColors::VIOLET_BTN).into()
             } else {
                 base_color
             };
@@ -2217,7 +2228,7 @@ fn append_styled_runs_for_slice(
                         style: FontStyle::Normal,
                         ..Default::default()
                     },
-                    color: rgb(0x7c3aed).into(),
+                    color: rgb(ChromeColors::VIOLET_BTN).into(),
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -2388,7 +2399,7 @@ fn paint_row_selection(
                 Corners::all(px(4.)),
                 color,
                 Edges::all(px(2.)),
-                rgb(ChromeColors::PURPLE_ACTIVE),
+                rgb(ChromeColors::VIOLET),
                 BorderStyle::Solid,
             ));
         }
@@ -2405,124 +2416,125 @@ fn paint_row_selection(
     }
 }
 
-/// Paints crisp in-house vector diagrams (`CircuitSchematic`, `ArchitectureDiagram`, `WaveformPlot`)
-/// for `BlockKind::Image` so placed figures look publication-grade on the page.
-pub(crate) fn paint_vector_figure(
-    bounds: Bounds<Pixels>,
-    visual: ImageVisualKind,
-    scale: f32,
-    window: &mut Window,
-) {
-    let dark_canvas: Hsla = rgb(0x141619).into();
-    let stroke_white: Hsla = rgb(0xe5e7eb).into();
-    let accent_purple: Hsla = rgb(0xa78bfa).into();
+/// `paper.tsx`'s `Ghost` drawings, in a 200 × 112 box: each figure kind is a few rectilinear strokes.
+/// `(origin, path)` pairs: an SVG-style path of `M`, `h`, `v`, `H`, `V` and `z` commands drawn at a
+/// vertical offset.
+const GHOSTS: [(ImageVisualKind, &[(f32, &str)]); 3] = [
+    (
+        ImageVisualKind::CircuitSchematic,
+        &[
+            (12., "M24 10h28M82 10h26M138 10h38M52 2h30v16H52zM108 2h30v16h-30z"),
+            (36., "M24 10h28M82 10h26M138 10h38M52 2h30v16H52zM108 2h30v16h-30z"),
+            (60., "M24 10h28M82 10h26M138 10h38M52 2h30v16H52zM108 2h30v16h-30z"),
+            (84., "M24 10h28M82 10h26M138 10h38M52 2h30v16H52zM108 2h30v16h-30z"),
+        ],
+    ),
+    (
+        ImageVisualKind::ArchitectureDiagram,
+        &[(0., "M82 12h36v20H82zM26 76h36v20H26zM82 76h36v20H82zM138 76h36v20h-36zM100 32v22M44 76V54h112v22M100 54v22")],
+    ),
+    (
+        ImageVisualKind::WaveformPlot,
+        &[
+            (16., "M20 18h20V2h24v16h28V2h16v16h36V2h20v16h16"),
+            (46., "M20 18h36V2h40v16h20V2h44v16"),
+            (76., "M20 2h28v16h52V2h24v16h36V2h20"),
+        ],
+    ),
+];
+const GHOST_BOX: (f32, f32) = (200., 112.);
+/// `.fig svg`: ghost strokes 1.4 wide at the drawing's own scale.
+const GHOST_STROKE: f32 = 1.4;
 
+/// The polylines of one ghost path: `M` starts a line, `h`/`v`/`H`/`V` extend it, `z` closes it.
+fn ghost_polylines(path: &str) -> Vec<Vec<(f32, f32)>> {
+    let mut lines: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut chars = path.chars().peekable();
+    let number = |chars: &mut std::iter::Peekable<std::str::Chars>| -> f32 {
+        let mut text = String::new();
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_digit() || c == '.' || (c == '-' && text.is_empty()) {
+                text.push(c);
+                chars.next();
+            } else if c == ' ' && text.is_empty() {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        text.parse().unwrap_or(0.)
+    };
+    while let Some(cmd) = chars.next() {
+        let at = lines.last().and_then(|l| l.last()).copied().unwrap_or((0., 0.));
+        match cmd {
+            'M' => {
+                let x = number(&mut chars);
+                let y = number(&mut chars);
+                lines.push(vec![(x, y)]);
+            }
+            'h' | 'H' | 'v' | 'V' => {
+                let n = number(&mut chars);
+                let next = match cmd {
+                    'h' => (at.0 + n, at.1),
+                    'H' => (n, at.1),
+                    'v' => (at.0, at.1 + n),
+                    _ => (at.0, n),
+                };
+                if let Some(line) = lines.last_mut() {
+                    line.push(next);
+                }
+            }
+            'z' => {
+                if let Some(line) = lines.last_mut()
+                    && let Some(&first) = line.first()
+                {
+                    line.push(first);
+                }
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
+/// Paints a figure as the design draws it: the ghost drawing in `.fig`'s paper well, fitted to
+/// `bounds` (`xMidYMid meet`).
+pub(crate) fn paint_vector_figure(bounds: Bounds<Pixels>, visual: ImageVisualKind, window: &mut Window) {
     window.paint_quad(quad(
         bounds,
         Corners::all(px(4.)),
-        dark_canvas,
-        Edges::all(px(1.)),
-        rgb(0x374151),
+        rgb(ChromeColors::PAPER_WELL),
+        Edges::all(px(0.)),
+        transparent_black(),
         BorderStyle::Solid,
     ));
-
-    let stroke_line = |pts: &[(f32, f32)], color: Hsla, window: &mut Window| {
-        let mut pb = PathBuilder::stroke(px((1.35 * scale).max(1.0)));
-        for (i, &(nx, ny)) in pts.iter().enumerate() {
-            let p = point(
-                bounds.origin.x + bounds.size.width * nx,
-                bounds.origin.y + bounds.size.height * ny,
-            );
-            if i == 0 {
-                pb.move_to(p);
-            } else {
-                pb.line_to(p);
-            }
-        }
-        if let Ok(path) = pb.build() {
-            window.paint_path(path, color);
-        }
+    let fit = (bounds.size.width.as_f32() / GHOST_BOX.0).min(bounds.size.height.as_f32() / GHOST_BOX.1);
+    let origin = point(
+        bounds.origin.x + (bounds.size.width - px(GHOST_BOX.0 * fit)) * 0.5,
+        bounds.origin.y + (bounds.size.height - px(GHOST_BOX.1 * fit)) * 0.5,
+    );
+    let stroke: Hsla = rgb(ChromeColors::GHOST).into();
+    let Some((_, paths)) = GHOSTS.iter().find(|(kind, _)| *kind == visual) else {
+        return;
     };
-
-    match visual {
-        ImageVisualKind::CircuitSchematic => {
-            for stage in 0..4 {
-                let y0 = 0.08 + (stage as f32) * 0.22;
-                let y1 = y0 + 0.15;
-                let ym = (y0 + y1) * 0.5;
-                // 4x1 MUX block
-                stroke_line(
-                    &[(0.24, y0), (0.38, y0), (0.38, y1), (0.24, y1), (0.24, y0)],
-                    stroke_white,
-                    window,
-                );
-                // D Flip-Flop block
-                stroke_line(
-                    &[(0.52, y0), (0.68, y0), (0.68, y1), (0.52, y1), (0.52, y0)],
-                    accent_purple,
-                    window,
-                );
-                // Interconnects + feedback bus
-                stroke_line(&[(0.38, ym), (0.52, ym)], stroke_white, window);
-                stroke_line(&[(0.68, y0 + 0.04), (0.88, y0 + 0.04)], stroke_white, window);
-                stroke_line(&[(0.10, y1 - 0.03), (0.24, y1 - 0.03)], stroke_white, window);
-                stroke_line(
-                    &[
-                        (0.76, y0 + 0.04),
-                        (0.76, y0 - 0.03),
-                        (0.19, y0 - 0.03),
-                        (0.19, y0 + 0.03),
-                        (0.24, y0 + 0.03),
-                    ],
-                    stroke_white.opacity(0.75),
-                    window,
-                );
+    for (dy, path) in *paths {
+        for line in ghost_polylines(path) {
+            let mut pb = PathBuilder::stroke(px((GHOST_STROKE * fit).max(0.75)));
+            for (i, &(x, y)) in line.iter().enumerate() {
+                let p = point(origin.x + px(x * fit), origin.y + px((y + dy) * fit));
+                if i == 0 { pb.move_to(p) } else { pb.line_to(p) }
             }
-        }
-        ImageVisualKind::ArchitectureDiagram => {
-            for i in 0..3 {
-                let x0 = 0.08 + (i as f32) * 0.30;
-                stroke_line(
-                    &[(x0, 0.28), (x0 + 0.22, 0.28), (x0 + 0.22, 0.72), (x0, 0.72), (x0, 0.28)],
-                    if i == 1 { accent_purple } else { stroke_white },
-                    window,
-                );
-                if i < 2 {
-                    stroke_line(&[(x0 + 0.22, 0.50), (x0 + 0.30, 0.50)], stroke_white, window);
-                }
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, stroke);
             }
-        }
-        ImageVisualKind::WaveformPlot => {
-            stroke_line(
-                &[
-                    (0.08, 0.35),
-                    (0.20, 0.35),
-                    (0.20, 0.20),
-                    (0.35, 0.20),
-                    (0.35, 0.35),
-                    (0.50, 0.35),
-                    (0.50, 0.20),
-                    (0.65, 0.20),
-                    (0.65, 0.35),
-                    (0.90, 0.35),
-                ],
-                stroke_white,
-                window,
-            );
-            stroke_line(
-                &[
-                    (0.08, 0.75),
-                    (0.35, 0.75),
-                    (0.35, 0.55),
-                    (0.65, 0.55),
-                    (0.65, 0.75),
-                    (0.90, 0.75),
-                ],
-                accent_purple,
-                window,
-            );
         }
     }
+}
+
+/// `.sheets`: pages centre in the desk the docked panels leave, never closer than a gutter to them.
+fn page_left(bounds: Bounds<Pixels>, (left, right): (Pixels, Pixels), page_w: Pixels) -> Pixels {
+    let free = bounds.size.width - left - right;
+    bounds.origin.x + left + ((free - page_w) * 0.5).max(px(Grid::PAGE_GUTTER))
 }
 
 fn aligned_x(origin_x: Pixels, align_width: Pixels, line_width: Pixels, align: CoreAlign) -> Pixels {
