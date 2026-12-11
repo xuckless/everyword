@@ -19,7 +19,7 @@ use crate::motion::row_in;
 use crate::theme::{ChromeColors, Grid, float_glass};
 use crate::ui::{
     Btn, Kind, Seg, Slider, Swatches, Tile, col, cols, empty, fit_status, group, pair, row, row_ctl, section,
-    select, stepper, swap, toggle, toggles, value,
+    disclosure, select, stepper, swap, toggle, toggles, value,
 };
 use crate::{Anchors, EditorShell, FormatTab, InspectorMode};
 
@@ -230,9 +230,9 @@ fn paragraph_panel(view: Entity<EditorShell>, _window: &mut Window, cx: &mut App
         .flex_col()
         .child(div().flex().mb(px(Grid::INSPECTOR_ROW_GAP)).child(select("paragraph-style", &style_select, "Paragraph style")))
         .child(tabs)
-        .child(div().pt(px(Grid::INSPECTOR_SECTION_GAP)).child(swap("format-tab-swap", format!("tab-{tab:?}"), move |_, cx| {
+        .child(div().pt(px(Grid::INSPECTOR_SECTION_GAP)).child(swap("format-tab-swap", format!("tab-{tab:?}"), move |window, cx| {
             match tab {
-                FormatTab::Style => style_tab(&view, cx),
+                FormatTab::Style => style_tab(&view, window, cx),
                 FormatTab::Layout => layout_tab(&view, cx),
                 FormatTab::More => more_tab(&view, cx),
             }
@@ -245,7 +245,7 @@ fn active_style(shell: &EditorShell) -> StyleDef {
     shell.document.styles.get(&shell.selected_style).cloned().unwrap_or_else(StyleDef::body)
 }
 
-fn style_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
+fn style_tab(view: &Entity<EditorShell>, window: &mut Window, cx: &mut App) -> AnyElement {
     let shell = view.read(cx);
     let style = active_style(shell);
     let fmt = shell.effective_typing_format();
@@ -257,8 +257,23 @@ fn style_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
         shell.font_weight_select.clone(),
         shell.char_style_select.clone(),
     );
-    let (line, before, after) =
-        (shell.line_height_spin.clone(), shell.space_before_spin.clone(), shell.space_after_spin.clone());
+    let (line, before, after, list) = (
+        shell.line_height_spin.clone(),
+        shell.space_before_spin.clone(),
+        shell.space_after_spin.clone(),
+        shell.list_kind_select.clone(),
+    );
+    // Pages' spacing rows: a short stepper, so the longer labels keep one line.
+    let short = |stepper: parallax::widgets::SpinButton| div().flex().w(px(Grid::PAIR_STEPPER_W)).child(stepper);
+    // A list item's level: out and in a step.
+    let levels = [(-1, IconGlyph::Outdent, "Outdent"), (1, IconGlyph::Indent, "Indent")].map(|(by, icon, label)| {
+        Btn::new(SharedString::from(format!("indent-{label}")), Kind::Well)
+            .icon(icon)
+            .title(label)
+            .wide()
+            .on_click(on_shell(view, move |this, window, cx| this.adjust_paragraph_indent(by, window, cx)))
+            .into_any_element()
+    });
     let ink = fmt.text_rgb.unwrap_or(style.text_rgb);
 
     let flip = view.clone();
@@ -326,13 +341,35 @@ fn style_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
             section("Alignment")
                 .child(aligns)
                 .into_any_element(),
-            section("Spacing")
-                .child(cols([
-                    col("Line", stepper("line-height", &line, "Line height")),
-                    col("Before", stepper("space-before", &before, "Space before")),
-                    col("After", stepper("space-after", &after, "Space after")),
-                ]))
-                .into_any_element(),
+            // From here down, Pages' Text inspector: Spacing, Bullets & Lists (its list in the header,
+            // its levels inside), then Drop Cap.
+            disclosure(
+                "spacing",
+                "Spacing",
+                true,
+                None,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(Grid::INSPECTOR_ROW_GAP))
+                    .child(row("Lines", short(stepper("line-height", &line, "Line spacing in lines"))))
+                    .child(row("Before paragraph", short(stepper("space-before", &before, "Space before paragraph"))))
+                    .child(row("After paragraph", short(stepper("space-after", &after, "Space after paragraph")))),
+                window,
+                cx,
+            )
+            .into_any_element(),
+            disclosure(
+                "bullets-and-lists",
+                "Bullets & Lists",
+                false,
+                Some(select("list-kind", &list, "List").into_any_element()),
+                row("Level", row_ctl(group(levels))),
+                window,
+                cx,
+            )
+            .into_any_element(),
+            style_toggle("drop-cap", "Drop cap", style.drop_cap, style.id.clone(), view, |d, on| d.drop_cap = on),
         ],
     )
 }
@@ -340,15 +377,7 @@ fn style_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
 fn layout_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
     let shell = view.read(cx);
     let style = active_style(shell);
-    let (first, inset, list) = (shell.indent_pt_spin.clone(), shell.padding_pt_spin.clone(), shell.list_kind_select.clone());
-    let indents = [(-1, IconGlyph::Outdent, "Outdent"), (1, IconGlyph::Indent, "Indent")].map(|(by, icon, label)| {
-        Btn::new(SharedString::from(format!("indent-{label}")), Kind::Well)
-            .icon(icon)
-            .label(label)
-            .wide()
-            .on_click(on_shell(view, move |this, window, cx| this.adjust_paragraph_indent(by, window, cx)))
-            .into_any_element()
-    });
+    let (first, inset) = (shell.indent_pt_spin.clone(), shell.padding_pt_spin.clone());
     let decorations: Vec<AnyElement> = DECORATIONS
         .iter()
         .map(|&(label, has, apply)| style_toggle(label, label, has(&style), style.id.clone(), view, apply))
@@ -361,13 +390,8 @@ fn layout_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
                     col("First line", stepper("first-line-indent", &first, "First line indent")),
                     col("Inset", stepper("block-inset", &inset, "Block inset")),
                 ]))
-                .child(group(indents))
                 .into_any_element(),
-            section("Decoration")
-                .children(decorations)
-                .child(style_toggle("Drop cap", "Drop cap", style.drop_cap, style.id.clone(), view, |d, on| d.drop_cap = on))
-                .into_any_element(),
-            section("List").child(row("List", row_ctl(select("list-kind", &list, "List")))).into_any_element(),
+            section("Decoration").children(decorations).into_any_element(),
         ],
     )
 }

@@ -25,7 +25,7 @@ use parallax::widgets::{
 use crate::icons::{IconGlyph, glyph};
 use parallax_style::transition::{Props, TransitionExt as _, Transitioned};
 
-use crate::motion::{EASE_OUT, HOVER_MS, KNOB_STRETCH, PRESS_SCALE, hover, overlap_in, overlap_out, press, timing};
+use crate::motion::{EASE_OUT, HOVER_MS, OPEN_MS, KNOB_STRETCH, PRESS_SCALE, hover, overlap_in, overlap_out, press, timing};
 use crate::theme::{ChromeColors, Grid, Veil};
 
 type Handler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -669,7 +669,7 @@ pub fn row(label: impl Into<SharedString>, control: impl IntoElement) -> Div {
         .justify_between()
         .gap(px(Grid::U * 3.))
         .min_h(px(Grid::CONTROL_H))
-        .child(div().text_color(rgb(ChromeColors::INK2)).child(label.into()))
+        .child(div().whitespace_nowrap().text_color(rgb(ChromeColors::INK2)).child(label.into()))
         .child(control)
 }
 
@@ -732,6 +732,61 @@ pub fn section(title: impl Into<SharedString>) -> Div {
                 .text_color(rgb(ChromeColors::INK))
                 .child(title.into()),
         )
+}
+
+/// A section that folds, as Pages' inspector sections do: the title behind a chevron that turns to point
+/// at it while folded, an optional control at the header's end (it stays while folded), and the body
+/// while open. The window keeps whether it is open (`{id}-open`); it starts as `open`.
+pub fn disclosure(
+    id: &'static str,
+    title: &'static str,
+    open: bool,
+    control: Option<AnyElement>,
+    body: impl IntoElement,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let state = window.use_keyed_state(SharedString::from(format!("{id}-open")), cx, move |_, _| open);
+    let open = *state.read(cx);
+    let turn = if open { 0. } else { -std::f32::consts::FRAC_PI_2 };
+    let chevron = div()
+        .id(SharedString::from(format!("{id}-chevron")))
+        .flex()
+        .text_color(rgb(ChromeColors::INK2))
+        .rotate(parallax::gpui::radians(turn))
+        .child(glyph(IconGlyph::Chevron))
+        .transition(Props::ROTATE, timing(OPEN_MS, EASE_OUT));
+    let header = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(title)
+        .aria_expanded(open)
+        .flex()
+        .items_center()
+        .gap(px(Grid::U))
+        .min_h(px(Grid::CONTROL_H))
+        .cursor_pointer()
+        .on_click(move |_, _, cx| {
+            state.update(cx, |open, cx| {
+                *open = !*open;
+                cx.notify();
+            })
+        })
+        .child(chevron)
+        .child(
+            div()
+                .text_size(px(Grid::TEXT_LABEL))
+                .font_weight(parallax::gpui::FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .text_color(rgb(ChromeColors::INK))
+                .child(title),
+        );
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(Grid::INSPECTOR_ROW_GAP))
+        .child(div().flex().items_center().justify_between().gap(px(Grid::U * 3.)).child(header).children(control.map(|c| div().flex().w(px(Grid::PAIR_STEPPER_W)).child(c))))
+        .when(open, |d| d.child(div().flex().flex_col().gap(px(Grid::INSPECTOR_ROW_GAP)).child(body)))
 }
 
 /// `.empty`: what a panel says when there is nothing to edit.
