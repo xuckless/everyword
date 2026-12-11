@@ -294,14 +294,20 @@ fn style_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
             this.apply_char_format(EditGroup::Discrete, window, cx, |f| f.highlight_rgb = hex);
         });
     });
-    let aligns = ALIGNS.map(|(a, icon, title)| {
-        Btn::new(SharedString::from(format!("align-{a:?}")), Kind::Well)
-            .icon(icon)
-            .title(title)
-            .on(align == a)
-            .on_click(on_shell(view, move |this, window, cx| this.apply_paragraph_align(a, window, cx)))
-            .into_any_element()
-    });
+    let set_align = view.clone();
+    let aligns = Seg::new(
+        "paragraph-alignment",
+        "Paragraph alignment",
+        ALIGNS.map(|(_, icon, title)| (title, Some(icon))),
+        ALIGNS.iter().position(|(a, ..)| *a == align),
+    )
+    .hide_text(true)
+    .on_change(move |ix, window, cx| {
+        if let Some(&(a, ..)) = ALIGNS.get(ix) {
+            set_align.update(cx, |this, cx| this.apply_paragraph_align(a, window, cx));
+        }
+    })
+    .build(true);
     sections(
         "style-tab",
         vec![
@@ -317,7 +323,7 @@ fn style_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
                 .child(row("Emphasis", row_ctl(select("emphasis", &emphasis, "Emphasis"))))
                 .into_any_element(),
             section("Alignment")
-                .child(group(aligns).id("paragraph-alignment").role(Role::Group).aria_label("Paragraph alignment"))
+                .child(aligns)
                 .into_any_element(),
             section("Spacing")
                 .child(cols([
@@ -583,16 +589,20 @@ pub fn render_image_staging_panel(
         ),
     };
     let fits = matches!(fit, FitOutcome::Fits { .. });
-    let aligns = STAGE_ALIGNS.map(|(a, icon, title)| {
-        Btn::new(SharedString::from(format!("stage-align-{a:?}")), Kind::Well)
-            .icon(icon)
-            .title(title)
-            .on(align == a)
-            .on_click(on_shell(&view, move |this, window, cx| {
-                this.dispatch_image_staging(ImageStagingEvent::SetAlign(a), window, cx)
-            }))
-            .into_any_element()
-    });
+    let set_align = view.clone();
+    let aligns = Seg::new(
+        "stage-align",
+        "Figure alignment",
+        STAGE_ALIGNS.map(|(_, icon, title)| (title, Some(icon))),
+        STAGE_ALIGNS.iter().position(|(a, ..)| *a == align),
+    )
+    .hide_text(true)
+    .on_change(move |ix, window, cx| {
+        if let Some(&(a, ..)) = STAGE_ALIGNS.get(ix) {
+            set_align.update(cx, |this, cx| this.dispatch_image_staging(ImageStagingEvent::SetAlign(a), window, cx));
+        }
+    })
+    .build(false);
     let resize = view.clone();
     let _ = window;
     float_glass(div(), cx, Grid::FLOAT_RADIUS)
@@ -626,7 +636,7 @@ pub fn render_image_staging_panel(
                         resize.update(cx, |this, cx| this.dispatch_image_staging(ImageStagingEvent::SetWidth(w), window, cx));
                     },
                 ))
-                .child(row("Align", div().flex().gap(px(Grid::U)).children(aligns)))
+                .child(row("Align", aligns))
                 .child(status.id("figure-fit").role(Role::Status))
                 .child(
                     div()
