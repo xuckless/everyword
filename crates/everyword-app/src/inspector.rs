@@ -596,6 +596,7 @@ pub fn render_image_staging_panel(
     let resize = view.clone();
     let _ = window;
     float_glass(div(), cx, Grid::FLOAT_RADIUS)
+        .block_mouse_except_scroll()
         .id("figure-sheet")
         .aria_label("Figure")
         .w(px(Grid::STAGING_W))

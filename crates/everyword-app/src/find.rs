@@ -42,8 +42,10 @@ pub(crate) fn new_field(id: &'static str, placeholder: &'static str, cx: &mut Ap
     })
 }
 
-/// The find bar's width (`100u`).
-const FIND_W: f32 = Grid::U * 100.;
+/// The find bar's width (`100u`) and height (two control rows, a unit around and between them): other
+/// floating glass keeps clear of it.
+pub(crate) const FIND_W: f32 = Grid::U * 100.;
+pub(crate) const FIND_H: f32 = Grid::CONTROL_H * 2. + Grid::U * 3.;
 
 impl EditorShell {
     pub(crate) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -161,9 +163,11 @@ impl EditorShell {
         let field = |field: &Entity<TextField>| div().flex_1().min_w_0().child(field.clone());
         Some(
             float_glass(div(), cx, Grid::MENU_RADIUS)
+                .block_mouse_except_scroll()
                 .id("find-bar")
                 .aria_label("Find and replace")
                 .w(px(FIND_W))
+                .h(px(FIND_H))
                 .p(px(Grid::U))
                 .flex()
                 .flex_col()

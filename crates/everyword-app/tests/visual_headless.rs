@@ -12,7 +12,7 @@
 use everyword_app::editor::VisualRowKind;
 use everyword_app::theme::{Grid, RegisteredShaders};
 use everyword_app::{EditorShell, launch, showcase_document};
-use everyword_core::{DocPos, Document, StyleSet, TemplateKind, TextAlign};
+use everyword_core::{DocPos, Document, ImageVisualKind, StyleSet, TemplateKind, TextAlign};
 use parallax::gpui::{
     AppContext as _, HeadlessAppContext, TestAppContext, accesskit::Role, point, px, size,
 };
@@ -451,4 +451,93 @@ fn table_cells_wrap_and_the_caret_walks_their_lines() {
         let (up, _) = layout.move_vertical(start, -1, None);
         assert_eq!(up.cell_idx, 1, "Up from the first line reaches the header row");
     });
+}
+
+/// One state of the editor to lay out: what the window shows besides the showcase document with the
+/// caret in its first question.
+type Scene = (&'static str, fn(&mut EditorShell, &mut parallax::gpui::Window, &mut parallax::gpui::Context<EditorShell>));
+
+const SCENES: [Scene; 6] = [
+    ("format style", |s, _, _| s.format_tab = everyword_app::FormatTab::Style),
+    ("format layout", |s, _, _| s.format_tab = everyword_app::FormatTab::Layout),
+    ("format more", |s, _, _| s.format_tab = everyword_app::FormatTab::More),
+    ("document", |s, _, _| s.inspector = everyword_app::Dock::Open(everyword_app::InspectorMode::Document)),
+    ("figure sheet", |s, w, cx| s.open_image_staging_for_test(ImageVisualKind::CircuitSchematic, w, cx)),
+    // A find selects its match, which raises the selection bar under the open find bar.
+    ("find with a match", |_, _, _| {}),
+];
+
+/// The docked and floating chrome never lets two controls cover parts of each other (a hit box that
+/// spills into its neighbour, glass over glass) or run out of the window, whatever the panel, the
+/// floating sheet and the window's width. The inspector's resize seam straddles the inspector's edge
+/// by design, so it is the one control left out.
+#[parallax::gpui::test]
+fn controls_never_overlap_or_leave_the_window(cx: &mut TestAppContext) {
+    use parallax::gpui::accesskit::Rect;
+    cx.update(|cx| {
+        launch(cx);
+        cx.set_reduce_motion(true);
+    });
+    let partly = |a: &Rect, b: &Rect| {
+        let meet = a.x0 < b.x1 - 0.5 && b.x0 < a.x1 - 0.5 && a.y0 < b.y1 - 0.5 && b.y0 < a.y1 - 0.5;
+        let holds = |a: &Rect, b: &Rect| a.x0 <= b.x0 + 0.5 && a.y0 <= b.y0 + 0.5 && a.x1 >= b.x1 - 0.5 && a.y1 >= b.y1 - 0.5;
+        meet && !holds(a, b) && !holds(b, a)
+    };
+    for width in [1360f32, 1100., 900.] {
+        for (scene, setup) in SCENES {
+            let mut shell_slot = None;
+            let (_, vcx) = cx.add_window_view(|window, cx| {
+                let shell = cx.new(|cx| EditorShell::with_vault(showcase_document(), None, window, cx));
+                shell_slot = Some(shell.clone());
+                Root::new(shell, window, cx)
+            });
+            let shell = shell_slot.expect("editor opened");
+            vcx.simulate_resize(size(px(width), px(900.)));
+            vcx.update(|window, cx| {
+                shell.update(cx, |s, cx| {
+                    s.set_caret_for_test(DocPos::at(0, 2), window, cx);
+                    setup(s, window, cx);
+                    cx.notify();
+                })
+            });
+            if scene == "find with a match" {
+                vcx.dispatch_action(everyword_app::Find);
+                vcx.simulate_input("stage");
+            }
+            vcx.simulate_accessibility_activation();
+            for _ in 0..3 {
+                vcx.update(|window, cx| window.draw(cx).clear(cx));
+                vcx.run_until_parked();
+            }
+            let scale = f64::from(vcx.update(|window, _| window.scale_factor()));
+            let mut nodes = std::collections::HashMap::new();
+            for update in vcx.a11y_tree_updates() {
+                nodes.extend(update.nodes.iter().cloned());
+            }
+            let controls: Vec<(String, Rect)> = nodes
+                .values()
+                .filter(|n| n.role() != Role::Splitter)
+                .filter_map(|n| {
+                    let b = n.bounds()?;
+                    let rect = Rect { x0: b.x0 / scale, y0: b.y0 / scale, x1: b.x1 / scale, y1: b.y1 / scale };
+                    Some((format!("{:?} {:?}", n.role(), n.label().unwrap_or_default()), rect))
+                })
+                .collect();
+            if scene == "find with a match" {
+                assert!(
+                    controls.iter().any(|(name, _)| name.contains("Text format")),
+                    "{width}px: the find's match raises the selection bar"
+                );
+            }
+            for (i, (a_name, a)) in controls.iter().enumerate() {
+                assert!(
+                    a.x0 >= -0.5 && a.x1 <= f64::from(width) + 0.5,
+                    "{width}px {scene}: {a_name} {a:?} leaves the window"
+                );
+                for (b_name, b) in &controls[i + 1..] {
+                    assert!(!partly(a, b), "{width}px {scene}: {a_name} {a:?} overlaps {b_name} {b:?}");
+                }
+            }
+        }
+    }
 }

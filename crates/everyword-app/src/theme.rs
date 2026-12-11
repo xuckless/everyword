@@ -128,8 +128,11 @@ impl Grid {
     pub const PAIR_STEPPER_W: f32 = 104.0;
     /// `.staging`: the figure sheet's width (`86u`).
     pub const STAGING_W: f32 = 344.0;
-    /// `.stepper button`: each − and + (`6u`).
+    /// `.stepper button`: each − and + (`6u`), the design's smallest pointer target.
     pub const STEPPER_BUTTON_W: f32 = 24.0;
+    /// The smallest hit box a button gets: WCAG 2.5.8's 24px minimum, which the stepper's buttons meet
+    /// exactly. Every other control is a control height or more by its own size.
+    pub const MIN_TARGET: f32 = Self::STEPPER_BUTTON_W;
     /// `.hud-zoom`: the zoom readout (`11u`).
     pub const HUD_ZOOM_W: f32 = 44.0;
     /// `.select-trigger`'s menu: never narrower than this.
@@ -326,7 +329,7 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
 
     // Sizes: Small is the inspector's 28px control, Medium the bar's 32px.
     let s = &mut theme.size;
-    s.min_touch_target = px(Grid::CONTROL_H);
+    s.min_touch_target = px(Grid::MIN_TARGET);
     s.border_width = px(0.);
     s.focus_ring_width = px(2.);
     s.overlay_offset = px(Grid::FLOAT_GAP);
@@ -470,8 +473,11 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
                 .shadow(vec![FLOAT_SHADOW.shadow()])
         });
 
-    // `.stepper`: − value + in one well; the value is typed into the middle.
+    // `.stepper`: − value + in one well; the value is typed into the middle. A button's outer box adds
+    // the focus ring's width on each side to its surface, so the surface is the column less the ring:
+    // the hit box then fills the column exactly, inside the well's height, clear of the value.
     let stepper = px(Grid::STEPPER_BUTTON_W);
+    let ring = theme.size.focus_ring_width;
     theme.styles.spin_button = StyleSheet::default()
         .part(SpinButtonPart::Root, move |s| {
             s.relative()
@@ -486,7 +492,13 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
             s.absolute().top_0().bottom_0().left(stepper).right(stepper).min_w(px(0.)).flex().items_center().text_center()
         })
         .part(SpinButtonPart::Stepper, move |s| {
-            s.w(stepper).min_w(stepper).h(px(Grid::CONTROL_H)).px(px(0.)).bg(none).text_color(ink_2)
+            s.w(stepper - ring * 2.)
+                .min_w(px(0.))
+                .h(px(Grid::CONTROL_H) - ring * 2.)
+                .min_h(px(0.))
+                .px(px(0.))
+                .bg(none)
+                .text_color(ink_2)
         })
         .part_state(SpinButtonPart::Stepper, State::Hovered, move |s| s.bg(none).text_color(ink))
         .part_state(SpinButtonPart::Stepper, State::Disabled, move |s| s.text_color(ink_3));
@@ -495,7 +507,14 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
     // inset ring while focused. A stepper's value is one too, centred between its buttons.
     theme.styles.text_field = StyleSheet::default()
         .part(TextFieldPart::Field, move |s| {
-            s.bg(none).rounded(px(Grid::INNER_RADIUS)).border_1().border_color(none).px(px(2.)).py(px(0.))
+            // A control's height, not the theme's taller field: a stepper's value fits its well.
+            s.bg(none)
+                .rounded(px(Grid::INNER_RADIUS))
+                .border_1()
+                .border_color(none)
+                .px(px(2.))
+                .py(px(0.))
+                .min_h(px(Grid::CONTROL_H))
         })
         .part(TextFieldPart::Input, move |s| s.text_size(px(Grid::TEXT_LABEL)))
         .part_state(TextFieldPart::Field, State::Hovered, move |s| s.bg(well_hover))

@@ -309,9 +309,9 @@ pub struct EditorShell {
     pub(crate) document: Document,
     pub(crate) history: EditHistory,
     pub(crate) save_state: SaveState,
-    pub(crate) inspector: Dock<InspectorMode>,
+    pub inspector: Dock<InspectorMode>,
     pub format_tab: FormatTab,
-    pub(crate) navigator: Dock<NavTab>,
+    pub navigator: Dock<NavTab>,
     pub(crate) inspector_width: f32,
     inspector_width_anim: Implicit<f32>,
     seam_state: InspectorSeamState,
@@ -2777,7 +2777,10 @@ impl EditorShell {
             .child(export)
             .child(div().ml(px(Grid::U)).child(modes));
 
+        // Chrome over the desk takes the pointer (the canvas under it never shows its I-beam or takes a
+        // click here); the wheel still scrolls the canvas that runs under the bar.
         glass(div(), cx, CHROME_GLASS, GlassEdge::Bottom)
+            .block_mouse_except_scroll()
             .size_full()
             .px(px(Grid::BAR_PAD))
             .flex()
@@ -2833,6 +2836,7 @@ impl EditorShell {
             div().flex().flex_col().gap(px(Grid::U)).children(rows).into_any_element()
         });
         glass(div(), cx, CHROME_GLASS, GlassEdge::Right)
+            .occlude()
             .id("navigator")
             .aria_label("Navigator")
             .w(px(Grid::NAV_W))
@@ -3275,6 +3279,7 @@ impl Render for EditorShell {
                             .transition(Props::COLORS, motion::hover()),
                     );
                 glass(div(), cx, CHROME_GLASS, GlassEdge::Left)
+                    .occlude()
                     .relative()
                     .w(px(shown_inspector_w))
                     .h_full()
@@ -3296,6 +3301,14 @@ impl Render for EditorShell {
             .justify_center()
             .child(hud);
 
+        // `.selbar` sits a gap above the selection; where that would run under the bar or the find bar,
+        // it sits a gap below instead, and grows from the side that faces the selection.
+        let find_rect = matches!(self.find, FindState::Open { .. }).then(|| {
+            Bounds::new(
+                point(stage.size.width - px(right_inset + Grid::FLOAT_GAP + find::FIND_W), px(Grid::BAR_HEIGHT + Grid::FLOAT_GAP)),
+                size(px(find::FIND_W), px(find::FIND_H)),
+            )
+        });
         let selbar_at = (self.edit_target == EditTarget::Body && sel_start < sel_end && stage.size.width > px(0.))
             .then(|| {
                 let (a, b) = (self.doc_layout.caret_bounds(sel_start), self.doc_layout.caret_bounds(sel_end));
@@ -3305,13 +3318,22 @@ impl Render for EditorShell {
                     self.doc_layout.pages.get(self.caret_page()).map_or(a.left(), |p| p.body_bounds.center().x)
                 };
                 let x = (x - stage.left()).clamp(px(SELBAR_EDGE), (stage.size.width - px(SELBAR_EDGE)).max(px(SELBAR_EDGE)));
-                let y = (a.top() - stage.top()).max(px(Grid::BAR_HEIGHT + Grid::HUD_HEIGHT + Grid::U * 2.))
-                    - px(Grid::FLOAT_GAP);
-                point(x - px(SELBAR_W / 2.), y - px(SELBAR_H))
+                let left = x - px(SELBAR_W / 2.);
+                let above = a.top() - stage.top() - px(Grid::FLOAT_GAP + SELBAR_H);
+                let clear = |top: Pixels| {
+                    let rect = Bounds::new(point(left, top), size(px(SELBAR_W), px(SELBAR_H)));
+                    top >= px(Grid::BAR_HEIGHT + Grid::FLOAT_GAP) && find_rect.is_none_or(|f| !f.intersects(&rect))
+                };
+                match clear(above) {
+                    true => (point(left, above), anchor(0.5, 1.)),
+                    false => (point(left, b.bottom() - stage.top() + px(Grid::FLOAT_GAP)), anchor(0.5, 0.)),
+                }
             });
+        let grow_from = selbar_at.map_or(anchor(0.5, 1.), |(_, from)| from);
+        let selbar_at = selbar_at.map(|(at, _)| at);
         let selbar_presence = Presence::new("selbar-presence", div().absolute().inset_0())
-            .entering(pop_in(anchor(0.5, 1.)))
-            .exiting(pop_out(anchor(0.5, 1.)));
+            .entering(pop_in(grow_from))
+            .exiting(pop_out(grow_from));
         let selbar_presence = match selbar_at {
             Some(at) => {
                 let bar = self.render_selbar(cx);
@@ -3473,7 +3495,6 @@ impl Render for EditorShell {
                                 .key_context("Editor")
                                 .track_focus(&self.doc_focus)
                                 .w_full()
-                                .cursor_text()
                                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                                     this.handle_key_down(event, window, cx);
                                 }))
@@ -3554,6 +3575,7 @@ impl EditorShell {
             })
         }
         float_glass(div(), cx, Grid::MENU_RADIUS)
+            .block_mouse_except_scroll()
             .id("page-counter")
             .aria_label("Zoom and page count")
             .h(px(Grid::HUD_HEIGHT))
@@ -3621,7 +3643,9 @@ impl EditorShell {
                 .into_any_element()
         });
         float_glass(div(), cx, Grid::MENU_RADIUS)
+            .block_mouse_except_scroll()
             .id("selection-bar")
+            .role(parallax::gpui::Role::Toolbar)
             .aria_label("Text format")
             .flex()
             .gap(px(2.))
@@ -3890,7 +3914,7 @@ pub fn open_window(cx: &mut App) {
     };
     let doc = document.unwrap_or_else(|| {
         let mut doc = match scene.as_str() {
-                "rich" | "staging" | "find" | "more" => showcase_document(),
+                "rich" | "staging" | "find" | "more" | "document" => showcase_document(),
                 "multipage" => {
                     let mut d = showcase_document();
                     for section in 2..=5 {
@@ -3922,7 +3946,7 @@ pub fn open_window(cx: &mut App) {
     // Capture scenes (scripts/visual_capture.sh) open the editor in a staged state.
     let setup = move |s: &mut EditorShell, window: &mut Window, cx: &mut Context<EditorShell>| {
         // The showcase scenes start in its first question, so the inspector shows paragraph styling.
-        if matches!(scene.as_str(), "rich" | "staging" | "find" | "more") {
+        if matches!(scene.as_str(), "rich" | "staging" | "find" | "more" | "document") {
             s.set_caret(DocPos { block_idx: 0, cell_idx: 0, offset: 3 }, window, cx);
         }
         match scene.as_str() {
@@ -3933,6 +3957,7 @@ pub fn open_window(cx: &mut App) {
                 s.open_find(window, cx);
             }
             "more" => s.format_tab = FormatTab::More,
+            "document" => s.inspector = Dock::Open(InspectorMode::Document),
             "multipage" => s.zoom = Zoom::Percent(75),
             _ => {}
         }

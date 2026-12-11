@@ -2,20 +2,23 @@
 # Headless GPU visual screenshot capture & pixel verification harness for `everyword`.
 # Renders `everyword-app` inside an isolated off-screen `mutter --headless --virtual-monitor`
 # compositor (zero windows opened on the host desktop) and captures real GPU-rendered PNGs.
+# Usage: scripts/visual_capture.sh [out_dir]   (MONITOR=1100x800 for another size)
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-$ROOT_DIR/target/visual-tests}"
+# The virtual monitor the app fills; narrower ones exercise the bar's and inspector's tight layouts.
+MONITOR="${MONITOR:-1360x960}"
 mkdir -p "$OUT_DIR"
 
 cargo build -p everyword-app --quiet
 BIN="$ROOT_DIR/target/debug/everyword-app"
 
-mutter --headless --virtual-monitor 1360x960 -- bash -c '
+mutter --headless --virtual-monitor "$MONITOR" -- bash -c '
     set -euo pipefail
     export WAYLAND_DISPLAY=""
-    for scene in default rich multipage staging find more; do
+    for scene in default rich multipage staging find more document; do
         out_png="'"$OUT_DIR"'/${scene}.png"
         rm -f "$out_png"
         EVERYWORD_SCENE="$scene" "'"$BIN"'" >/dev/null 2>&1 &
@@ -35,7 +38,7 @@ mutter --headless --virtual-monitor 1360x960 -- bash -c '
     done
 ' >/dev/null 2>&1
 
-for scene in default rich multipage staging find more; do
+for scene in default rich multipage staging find more document; do
     out_png="$OUT_DIR/${scene}.png"
     if [ ! -s "$out_png" ]; then
         echo "FAIL: missing screenshot for scene '$scene'" >&2

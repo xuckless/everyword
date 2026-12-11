@@ -13,7 +13,7 @@ use everyword_core::{
     InlineRun, StyleDef, TextAlign as CoreAlign, highlight_code_line,
 };
 use parallax::gpui::{
-    App, BorderStyle, Bounds, CornerShape, Corners, Edges, Element, ElementId, ElementInputHandler,
+    App, BorderStyle, Bounds, CornerShape, CursorStyle, Hitbox, HitboxBehavior, Corners, Edges, Element, ElementId, ElementInputHandler,
     Entity, FocusHandle, Font, FontStyle, FontWeight as GpuiFontWeight, GlobalElementId, Hsla,
     InspectorElementId, LayoutId, PathBuilder, Pixels, Point, SharedString, ShapedLine, Size,
     StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, quad,
@@ -765,6 +765,8 @@ type ShapedBandPair = ([Arc<ShapedLine>; 3], [Arc<ShapedLine>; 3]);
 pub struct CanvasPrepaint {
     layout: Rc<DocumentLayout>,
     band_lines: Vec<ShapedBandPair>,
+    /// One per page: text is edited on paper, so the I-beam shows there and the desk keeps the arrow.
+    sheets: Vec<Hitbox>,
 }
 
 impl Element for DocumentCanvas {
@@ -887,7 +889,8 @@ impl Element for DocumentCanvas {
             shell.layout_source = Some((self.document.clone(), window.scale_factor()));
         });
 
-        CanvasPrepaint { layout, band_lines }
+        let sheets = layout.pages.iter().map(|p| window.insert_hitbox(p.sheet_bounds, HitboxBehavior::Normal)).collect();
+        CanvasPrepaint { layout, band_lines, sheets }
     }
 
     fn paint(
@@ -900,6 +903,9 @@ impl Element for DocumentCanvas {
         window: &mut Window,
         cx: &mut App,
     ) {
+        for sheet in &prepaint.sheets {
+            window.set_cursor_style(CursorStyle::IBeam, sheet);
+        }
         window.handle_input(
             &self.focus_handle,
             ElementInputHandler::new(bounds, self.shell.clone()),
