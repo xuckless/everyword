@@ -161,6 +161,9 @@ pub enum ImageStagingEvent {
     ShrinkToFit,
     Cancel,
     Commit,
+    /// Places a figure too tall for the space left on its page at the top of the next one: closes only
+    /// when the staged size fits `page`, an empty page's body.
+    CommitToNextPage { page: SpaceBudget },
 }
 
 /// Pure transition table for [`ImageStagingState`]. Every transition is handled here; add a variant
@@ -211,6 +214,13 @@ pub fn transition_image_staging(
             },
             ImageStagingEvent::Commit,
         ) => s,
+        (
+            s @ ImageStagingState::Staging { intrinsic, width_pt, height_pt, .. },
+            ImageStagingEvent::CommitToNextPage { page },
+        ) => match check_image_fit(intrinsic, width_pt, height_pt, page) {
+            FitOutcome::Fits { .. } => ImageStagingState::Closed,
+            FitOutcome::NotEnoughSpace { .. } => s,
+        },
         (
             ImageStagingState::Staging {
                 visual,
@@ -456,6 +466,20 @@ mod tests {
         ));
         let committed = transition_image_staging(fitted, ImageStagingEvent::Commit);
         assert_eq!(committed, ImageStagingState::Closed);
+    }
+
+    #[test]
+    fn next_page_placement_needs_a_page_the_figure_fits() {
+        let short = SpaceBudget { available_width_pt: 900.0, remaining_height_pt: 100.0 };
+        let opened = transition_image_staging(
+            ImageStagingState::Closed,
+            ImageStagingEvent::Open { visual: ImageVisualKind::CircuitSchematic, caption: String::new(), budget: short },
+        );
+        for (page_height, closes) in [(720.0, true), (200.0, false)] {
+            let page = SpaceBudget { available_width_pt: 900.0, remaining_height_pt: page_height };
+            let next = transition_image_staging(opened.clone(), ImageStagingEvent::CommitToNextPage { page });
+            assert_eq!(next == ImageStagingState::Closed, closes, "a {page_height}pt page");
+        }
     }
 
     #[test]
