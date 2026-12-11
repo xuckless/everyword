@@ -13,20 +13,19 @@ use std::rc::Rc;
 
 use parallax::gpui::{
     AnyElement, App, Bounds, ClickEvent, Div, ElementId, Hsla, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderOnce, Role, SharedString, Window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderOnce, Role, SharedString, Stateful, Window,
     canvas, div, point, prelude::*, px, rgb,
 };
-use parallax::motion::chain::ScaleEffect;
-use parallax::motion::{AnimateExt as _, Chain as _, Controlled as _, ImplicitExt as _, Presence};
+use parallax::motion::Presence;
 use parallax::widgets::{
     Button, ButtonVariant, ControlSize, SegmentItem, SegmentedControl, SegmentedPart, Select, SelectState,
     SpinButton, SpinButtonState, generic,
 };
 
 use crate::icons::{IconGlyph, glyph};
-use crate::motion::{
-    EASE_OUT, HOVER_MS, KNOB_STRETCH, PRESS_MS, PRESS_SCALE, overlap_in, overlap_out, timing,
-};
+use parallax_style::transition::{Props, TransitionExt as _, Transitioned};
+
+use crate::motion::{EASE_OUT, HOVER_MS, KNOB_STRETCH, PRESS_SCALE, hover, overlap_in, overlap_out, press, timing};
 use crate::theme::{ChromeColors, Grid, Veil};
 
 type Handler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -174,18 +173,22 @@ impl Btn {
 impl RenderOnce for Btn {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (id, disabled, wide) = (self.id.clone(), self.disabled, self.wide);
-        pressable(id, disabled, self.into_button(), window, cx).when(wide, |d| d.w_full())
+        let button = self.into_button();
+        pressable(id, disabled, button, move |d| d.when(wide, |d| d.w_full()), window, cx)
     }
 }
 
-/// `:active { scale: 0.97 }`: `child` scales while the pointer holds it.
+/// `:active { scale: 0.97 }`: `child` scales while the pointer holds it, down at the press's speed
+/// and back at the open's (a CSS transform: layout stays put, the hit box follows). `layout` sizes the
+/// pressed box in its parent.
 pub fn pressable(
     id: SharedString,
     disabled: bool,
     child: impl IntoElement + 'static,
+    layout: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
     window: &mut Window,
     cx: &mut App,
-) -> Div {
+) -> Transitioned<Stateful<Div>> {
     let held = window.use_keyed_state(SharedString::from(format!("{id}-held")), cx, |_, _| false);
     let pressed = *held.read(cx) && !disabled;
     let set = move |to: bool| {
@@ -197,18 +200,32 @@ pub fn pressable(
     };
     let down = set(true);
     div()
+        .id(SharedString::from(format!("{id}-press")))
         .flex()
         .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, w, cx| down(&MouseUpEvent::default(), w, cx))
         .on_mouse_up(MouseButton::Left, set(false))
         .on_mouse_up_out(MouseButton::Left, set(false))
-        .child(
-            child
-                .animate(SharedString::from(format!("{id}-press")))
-                .add_effect(ScaleEffect { begin: 1.0, end: PRESS_SCALE, alignment: point(0.5, 0.5) })
-                .duration(std::time::Duration::from_millis(PRESS_MS))
-                .curve(EASE_OUT)
-                .target(if pressed { 1.0 } else { 0.0 }),
-        )
+        .map(layout)
+        .scale(if pressed { PRESS_SCALE } else { 1.0 })
+        .child(child)
+        .transition(Props::SCALE, press(pressed))
+}
+
+/// `:hover` as a value, so a transition can animate what it changes (GPUI's `.hover` styles apply at
+/// paint and cannot): whether the pointer is over `id`, and the `on_hover` handler that keeps it.
+pub fn hovered(
+    id: &SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) -> (bool, impl Fn(&bool, &mut Window, &mut App) + 'static) {
+    let state = window.use_keyed_state(SharedString::from(format!("{id}-hover")), cx, |_, _| false);
+    let over = *state.read(cx);
+    (over, move |over: &bool, _: &mut Window, cx: &mut App| {
+        state.update(cx, |s, cx| {
+            *s = *over;
+            cx.notify();
+        })
+    })
 }
 
 /// `ui.tsx`'s `Seg`: one choice of a few; `None` shows no thumb. Clicking the chosen item calls
@@ -366,12 +383,6 @@ impl RenderOnce for Slider {
         });
         let focus = focus.read(cx).clone();
         let held = state.read(cx).hold == Hold::Held;
-        let stretch = window.animated(
-            SharedString::from(format!("{}-stretch", self.id)),
-            if held { 1. + KNOB_STRETCH } else { 1. },
-            timing(HOVER_MS, EASE_OUT),
-            cx,
-        );
         let (min, max) = (self.min, self.max.max(self.min + 1.));
         let f = ((self.value - min) / (max - min)).clamp(0., 1.);
         let at = move |x: Pixels, b: Bounds<Pixels>| {
@@ -420,15 +431,18 @@ impl RenderOnce for Slider {
             .child(rail(parallax::gpui::relative(1.), Veil::at(Veil::THUMB)))
             .child(rail(parallax::gpui::relative(f), ink_2))
             .child(
+                // `.slider.moving .slider-knob { scale: var(--stretch) 1 }`.
                 div()
+                    .id(SharedString::from(format!("{}-knob", self.id)))
                     .absolute()
                     .top(px((Grid::U * 5. - knob) / 2.))
                     .left(parallax::gpui::relative(f))
-                    .ml(px(-knob * stretch / 2.))
-                    .w(px(knob * stretch))
-                    .h(px(knob))
+                    .ml(px(-knob / 2.))
+                    .size(px(knob))
                     .rounded_full()
-                    .bg(ink),
+                    .bg(ink)
+                    .scale_x(if held { 1. + KNOB_STRETCH } else { 1. })
+                    .transition(Props::SCALE, timing(HOVER_MS, EASE_OUT)),
             )
             .child(
                 canvas(
@@ -492,7 +506,7 @@ impl Swatches {
 impl RenderOnce for Swatches {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let ring = 2. + 1.5;
-        let wells: Vec<Div> = self
+        let wells: Vec<_> = self
             .colors
             .into_iter()
             .enumerate()
@@ -532,7 +546,7 @@ impl RenderOnce for Swatches {
                         )
                     })
                     .on_click(move |_, w, cx| pick(color, w, cx));
-                pressable(id, false, well, window, cx)
+                pressable(id, false, well, |d| d, window, cx)
             })
             .collect();
         div()
@@ -573,6 +587,7 @@ impl Tile {
 impl RenderOnce for Tile {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let click = self.on_click;
+        let (over, on_hover) = hovered(&self.id, window, cx);
         let tile = div()
             .id(self.id.clone())
             .role(Role::RadioButton)
@@ -591,17 +606,18 @@ impl RenderOnce for Tile {
             .cursor_pointer()
             .text_size(px(Grid::TEXT_SMALL))
             .text_color(rgb(ChromeColors::INK))
-            .map(|d| match self.on {
-                true => d.bg(rgb(ChromeColors::VIOLET_ON)).border_color(rgb(ChromeColors::VIOLET)),
-                false => d
-                    .bg(Veil::at(Veil::WELL))
-                    .border_color(parallax::gpui::transparent_black())
-                    .hover(|s| s.bg(Veil::at(Veil::WELL_HOVER))),
+            .map(|d| match (self.on, over) {
+                (true, _) => d.bg(rgb(ChromeColors::VIOLET_ON)).border_color(rgb(ChromeColors::VIOLET)),
+                (false, over) => d
+                    .bg(Veil::at(if over { Veil::WELL_HOVER } else { Veil::WELL }))
+                    .border_color(parallax::gpui::transparent_black()),
             })
+            .on_hover(on_hover)
             .on_click(move |e, w, cx| click(e, w, cx))
             .child(self.paper)
-            .child(self.label);
-        pressable(self.id, false, tile, window, cx).flex_1().min_w_0()
+            .child(self.label)
+            .transition(Props::COLORS, hover());
+        pressable(self.id, false, tile, |d| d.flex_1().min_w_0(), window, cx)
     }
 }
 

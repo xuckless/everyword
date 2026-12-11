@@ -41,24 +41,25 @@ Follow `.agents/skills/caveman-code/SKILL.md` on every change:
 4. **Pure core, thin shell.** Document edits (including keyboard edits in `editing.rs`), style resolution, auto-numbering, search/replace, export rendering, and image-fit math live in `everyword-core` as pure functions with zero UI or filesystem I/O.
 5. **One mutation path in the app.** Every document change goes through `EditorShell::edit(group, cx, |doc| ..)`, which records undo only when the document changed (coalescing `EditGroup::Typing`/`Deleting`/`Adjusting` runs), refreshes find matches, and schedules autosave. Never write `self.document` directly or call `history.record` by hand.
 
-### Parallax 0.7 Rules & Design Strategy
-- **Read the local Parallax docs first:** The Parallax 0.7 guide lives in `docs/parallax/` (start at `.agents/skills/parallax/SKILL.md`, `docs/parallax/README.md`, `docs/parallax/glass.md`). Reference pages this app relies on (generic widgets, fluid sizing, layout stacks, icons, the 0.7 migration) are vendored in `docs/parallax/reference/`. The skill's `../../docs/*.md` links point into the Parallax repo: read them at `https://github.com/xuckless/parallax/tree/v0.7.0/docs`.
+### Parallax 0.8 Rules & Design Strategy
+- **Read the local Parallax docs first:** The Parallax 0.8 guide lives in `docs/parallax/` (start at `.agents/skills/parallax/SKILL.md`, `docs/parallax/README.md`, `docs/parallax/glass.md`). Reference pages this app relies on (generic widgets, fluid sizing, layout stacks, icons, `parallax-style` transitions and morphs, CSS transforms, the 0.8 migration) are vendored in `docs/parallax/reference/`. The skill's `../../docs/*.md` links point into the Parallax repo: read them at `https://github.com/xuckless/parallax/tree/v0.8.0/docs`.
 - **One unified look across all platforms:** `everyword` has one consistent brand look everywhere — do **not** adopt OS-specific looks (`Doors11`, `Donux`, `LaptopLiquid27`). The only exception is calling OS-native dialogs/pickers/functions (file open/save, image pickers, alerts, share) via `parallax-native-ui`.
 - **The design is data, ported 1:1:** the look comes from the design export `xuckless/the-wallpaper-project` `src/everyword` (`design.ts`, `parallax.ts`, `ui.tsx`, `everyword.css`). Its tokens live in `theme.rs` (`ChromeColors`, `Grid`, `Veil`, `GlassSpec`, `ShadowSpec`), its curves and durations in `motion.rs`, and its widget vocabulary in `ui.rs`. Change a token there, never at a call site.
 - **Build every control from `ui.rs`, including features the design does not draw:** `Btn` (`Kind::{Primary, Well, Ghost}`, `.bar()`, `.icon()`, `.on()`), `Seg`, `select`, `stepper`, `Slider`, `toggle`, `Swatches`, `Tile`, and the layout pieces `row`, `col`/`cols`, `group`, `pair`, `section`, `empty`, `swap`. They wrap Parallax's widgets, restyled by data in `theme.styles`/`theme.parts` on `Theme::neutral`, or the generic value-in builders. Never hand-roll `div()` chrome or fork an OS look.
   - **Toggles are the generic value-in builders** (`parallax::widgets::generic::Switch` through `ui::toggle`): pass the document's value each render, apply the change in `on_change`, and give each a visible label (it is also the accessible name). Their metrics in `theme.rs` are the design's 34×20 track and 16px knob, with a contrast floor of 1 so the off track is the design's thumb veil (`theme.parts.elastic_switch`).
   - **Selects, steppers and segmented tabs stay on the themed widgets.** The generic `Select` is a two-row floating-label field that does not fit the inspector's label-left rows, the generic `SpinButton` is `i32`-only (font size and line height are fractional), and the generic `Segmented` paints its track in the ring colour.
   - **Icons follow `design.icon`:** ink-2 at rest, ink on hover and when on, ink-3 disabled, never violet. They inherit the text colour, so the rule lives in the button and segmented part-state colours.
-  - **Motion comes from `motion.rs`:** `pop_in`/`pop_out` for popovers, the HUD and the selection bar; `panel_in`/`panel_out` for the docked panels; `overlap_in`/`overlap_out` through `ui::swap` for panel and tab switches; `row_in` for staggered rows; `move_transition` for layout moves (insets, Fit zoom); `pulse` for the save and landing rings; `arc_bounds` for the figure's flight onto the page; and `rubber` for the inspector seam. Press feedback is `ui::pressable`.
+  - **A CSS `transition` in the design is a `parallax-style` transition:** `.transition(Props::COLORS, motion::hover())` after the element's other builder calls, on an element with an id. Hover that changes colour is a value from `ui::hovered` (GPUI's `.hover`/`.group_hover` styles apply at paint and never animate). Press feedback is `ui::pressable` (a CSS `scale` that goes down at `--t-press` and back at `--t-open`); stretch and turn with GPUI's CSS transforms (`.scale_x`, `.rotate`), never by resizing. A restart (the save ring) is a new id with a `starting_style`.
+  - **Motion comes from `motion.rs`:** `pop_in`/`pop_out` for popovers, the HUD and the selection bar; `panel_in`/`panel_out` for the docked panels; `overlap_in`/`overlap_out` through `ui::swap` for panel and tab switches; `row_in` for staggered rows; `move_transition` for layout moves (insets, Fit zoom); `pulse` for the save and landing rings; `arc_bounds` for the figure's flight onto the page; and `rubber` for the inspector seam.
 - **Icons:** name icons by role in `icons::IconGlyph`; its table maps each role to a Lucide icon from `parallax::icons` (2,500 names; see `docs/parallax/reference/icons.md`). Never draw icon paths by hand.
 - **Glass is the design's shader:** `theme::GLASS_WGSL` blurs the backdrop, saturates it and mixes it with the tint, at the strengths in `GlassSpec`. Docked chrome (bar, navigator, inspector) uses `theme::glass(.., CHROME_GLASS, GlassEdge::..)`; floating chrome (HUD, selection bar, figure sheet, find bar) uses `theme::float_glass`. Both fall back to the spec's solid colour when the shader is unavailable. The window uses client-side decorations and a `Transparent` background, over the design's ground colour.
-- **Depend on `parallax` (and `parallax-native-ui` when needed) only.** Never depend directly on `gpui`, `parallax-gpui*`, `parallax-widgets`, `parallax-motion`, or `parallax-platform`. Import GPUI via `parallax::gpui` and common UI types via `parallax::prelude`.
+- **Depend on `parallax` and its plugins (`parallax-native-ui`, `parallax-style`) only.** Never depend directly on `gpui`, `parallax-gpui*`, `parallax-widgets`, `parallax-motion`, or `parallax-platform`. Import GPUI via `parallax::gpui` and common UI types via `parallax::prelude`.
 - **Startup:** Call `parallax::widgets::init(cx)` once, then install `everyword_theme(&behaviour).set(cx)`. The chrome theme is dark-only today; a light appearance synced via `Theme::sync_system_appearance` is a Roadmap item. Never hard-code raw UI chrome colors outside `ChromeColors` tokens. (Document content colors come from `StyleDef` data.)
 - **Overlays:** Wrap the root window view in `Root` when using popovers, menus, dialogs, or sheets.
 - **Accessibility:** Give interactive controls `.accessibility_label(..)` and custom elements an id + `.role(..)`.
-- **Run with the CLI:** `cargo run -p everyword-app` (or `(cd crates/everyword-app && cargo parallax run)` with `cargo-parallax ^0.7`; config lives in `crates/everyword-app/parallax.toml`).
+- **Run with the CLI:** `cargo run -p everyword-app` (or `(cd crates/everyword-app && cargo parallax run)` with `cargo-parallax ^0.8`; config lives in `crates/everyword-app/parallax.toml`).
 - **Platform focus:** Desktop is primary; keep `everyword-core` platform-agnostic so Web remains viable via Parallax without extra complexity.
-- **Windows open asynchronously (0.7):** `cx.open_window(..)` returns a task; detach it with `.detach_and_log_err(cx)` and configure the new editor inside the open closure (see `open_document_window`'s `setup`). Tests that open windows through app code run `run_until_parked()` before reading them.
+- **Windows open asynchronously (since 0.7):** `cx.open_window(..)` returns a task; detach it with `.detach_and_log_err(cx)` and configure the new editor inside the open closure (see `open_document_window`'s `setup`). Tests that open windows through app code run `run_until_parked()` before reading them.
 - **Layout inspector (debug builds):** Ctrl+Shift+I (Cmd+Shift+I on macOS) opens Parallax's layout inspector over any window wrapped in `Root`: padding, gaps, baselines, overflow, small tap targets and low contrast. Use it before guessing at a layout bug; keep the shortcut free.
 - **Caret and scroll reveal:** to scroll something into view from prepaint, call `window.request_autoscroll(bounds)`; the canvas uses it for the caret.
 
@@ -83,13 +84,13 @@ everyword/
 └── crates/
     ├── everyword-core/         # Pure domain model: Document, 3-col HeaderFooter, Styles, Flow, keyboard edits, undo history, search, export, Image fit
     ├── everyword-store/        # Local-first vault: auto-save state machine, atomic writes, global style library, JSON/file I/O
-    └── everyword-app/          # Parallax 0.7 UI shell (toolbar, paginated canvas, inspector, find bar, image staging)
+    └── everyword-app/          # Parallax 0.8 UI shell (toolbar, paginated canvas, inspector, find bar, image staging)
 ```
 
 ### Dependency Direction
 ```text
 everyword-app ──▶ everyword-store ──▶ everyword-core
-              └──▶ parallax (0.7)
+              └──▶ parallax (0.8) + parallax-style, parallax-native-ui
 ```
 `everyword-core` must **never** depend on `parallax` or perform filesystem I/O.
 
@@ -106,7 +107,7 @@ cargo clippy --workspace --all-targets
 
 # Run the desktop app (from workspace root, or via Parallax CLI inside crates/everyword-app)
 cargo run -p everyword-app
-# or (requires cargo-parallax ^0.7):
+# or (requires cargo-parallax ^0.8):
 (cd crates/everyword-app && cargo parallax run)
 
 # Render real GPU screenshots of the app scenes (default, rich, multipage, staging, find, more) in an

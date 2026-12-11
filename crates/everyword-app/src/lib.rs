@@ -43,6 +43,7 @@ use parallax::widgets::{
 
 use crate::editor::{DocumentCanvas, DocumentLayout, FontCatalog, VisualRowKind, paint_vector_figure, word_range_at};
 use crate::find::FindState;
+use parallax_style::transition::{Props, TransitionExt as _};
 use crate::icons::IconGlyph;
 use crate::motion::{
     ARC_MS, PULSE_MS, arc_bounds, move_transition, panel_in, panel_out, pop_in, pop_out, pulse, row_in, rubber,
@@ -257,12 +258,6 @@ pub enum InspectorSeamState {
     Dragging { start_x: f32, start_width: f32 },
 }
 
-/// The save dot's confirmation: a mint ring after every save, autosave included.
-pub(crate) enum SaveFeedback {
-    Idle,
-    Confirming { ring: Implicit<f32> },
-}
-
 /// A placed figure's arrival: it flies from the figure sheet onto the page along an arc, then pulses
 /// where it landed.
 pub(crate) enum FigureFlight {
@@ -320,7 +315,8 @@ pub struct EditorShell {
     pub(crate) inspector_width: f32,
     inspector_width_anim: Implicit<f32>,
     seam_state: InspectorSeamState,
-    save_feedback: SaveFeedback,
+    /// Saves confirmed so far, autosave included: each one restarts the save dot's mint ring.
+    saves: u32,
     figure_flight: Option<FigureFlight>,
     pub(crate) zoom: Zoom,
     pub(crate) anchors: Rc<Anchors>,
@@ -903,7 +899,7 @@ impl EditorShell {
             inspector_width: Grid::INSPECTOR_DEFAULT_W,
             inspector_width_anim: Implicit::new(Grid::INSPECTOR_DEFAULT_W),
             seam_state: InspectorSeamState::Idle,
-            save_feedback: SaveFeedback::Idle,
+            saves: 0,
             figure_flight: None,
             zoom: Zoom::Fit,
             anchors: Rc::default(),
@@ -2337,10 +2333,8 @@ impl EditorShell {
     }
 
     /// The save dot's mint pulse, after every save.
-    fn confirm_saved(&mut self, cx: &App) {
-        if !cx.reduce_motion() {
-            self.save_feedback = SaveFeedback::Confirming { ring: Implicit::new(0.0) };
-        }
+    fn confirm_saved(&mut self, _cx: &App) {
+        self.saves = self.saves.wrapping_add(1);
     }
 
     fn can_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -2526,7 +2520,8 @@ struct BarState {
     can_undo: bool,
     can_redo: bool,
     status: (u32, &'static str),
-    pulse: Option<f32>,
+    /// Restarts the save dot's ring when it changes.
+    saves: u32,
     /// `.doc-title`'s `field-sizing: content`: the title's own width, within its limits.
     title_w: f32,
 }
@@ -2590,18 +2585,22 @@ impl EditorShell {
                 window.remove_window();
             }
         });
+        let (dots_hot, on_dots_hover) = ui::hovered(&"traffic-dots".into(), window, cx);
         let dots = div()
-            .group("traffic-dots")
+            .id("traffic-dots")
+            .on_hover(on_dots_hover)
             .flex()
             .items_center()
             .gap(px(Grid::U * 2.))
             .pl(px(Grid::U * 2.))
             .pr(px(Grid::U * 2.5))
-            .child(traffic_dot("tl-close", ChromeColors::CORAL, "Close window", window, cx, close))
-            .child(traffic_dot("tl-minimize", ChromeColors::AMBER, "Minimize window", window, cx, |_, w, _| {
+            .child(traffic_dot("tl-close", ChromeColors::CORAL, "Close window", dots_hot, window, cx, close))
+            .child(traffic_dot("tl-minimize", ChromeColors::AMBER, "Minimize window", dots_hot, window, cx, |_, w, _| {
                 w.minimize_window()
             }))
-            .child(traffic_dot("tl-zoom", ChromeColors::MINT, "Zoom window", window, cx, |_, w, _| w.zoom_window()));
+            .child(traffic_dot("tl-zoom", ChromeColors::MINT, "Zoom window", dots_hot, window, cx, |_, w, _| {
+                w.zoom_window()
+            }));
 
         // `.save`: the status dot (mint once saved, pulsing on each save) and its word.
         let save = div()
@@ -2611,19 +2610,31 @@ impl EditorShell {
             .gap(px(Grid::U * 1.5))
             .text_size(px(Grid::TEXT_SMALL))
             .text_color(rgb(ChromeColors::INK2))
-            .child(div().relative().child(ui::dot(status_hex)).when_some(state.pulse, |d, p| {
-                let (spread, alpha) = pulse(p);
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(-spread))
-                        .left(px(-spread))
-                        .size(px(Grid::U * 1.5 + spread * 2.))
-                        .rounded_full()
-                        .border(px(spread))
-                        .border_color(rgb(ChromeColors::MINT).opacity(alpha)),
-                )
-            }))
+            .child(
+                // `.save i { transition: background-color var(--t-open) }`, and `pulse0`/`pulse1`: a mint
+                // box-shadow that spreads to two units and fades. The ring takes a new id per save, which
+                // restarts it as the design's alternating class does; the dot keeps its own, so its colour fades.
+                div()
+                    .id("save-dot")
+                    .relative()
+                    .flex_none()
+                    .size(px(Grid::U * 1.5))
+                    .rounded_full()
+                    .bg(rgb(status_hex))
+                    .when(state.saves > 0, |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("save-ring-{}", state.saves)))
+                                .absolute()
+                                .inset_0()
+                                .rounded_full()
+                                .shadow(vec![save_ring(motion::PULSE_SPREAD, Hsla::transparent_black())])
+                                .transition(Props::SHADOW, timing(PULSE_MS, motion::EASE_OUT))
+                                .starting_style(|s| s.shadow(vec![save_ring(0., rgb(ChromeColors::MINT).into())])),
+                        )
+                    })
+                    .transition(Props::COLORS, timing(motion::OPEN_MS, motion::EASE)),
+            )
             .child(status_label);
         let drag_area = |id: &'static str| {
             div()
@@ -2816,9 +2827,7 @@ impl EditorShell {
                 NavTab::Outline => outline
                     .iter()
                     .enumerate()
-                    .map(|(i, (block, text, style))| {
-                        outline_row(i, *block, text.clone(), style, *block == caret_block, view.clone())
-                    })
+                    .map(|(i, entry)| outline_row(i, entry, entry.0 == caret_block, view.clone(), window, cx))
                     .collect(),
             };
             div().flex().flex_col().gap(px(Grid::U)).children(rows).into_any_element()
@@ -2883,6 +2892,7 @@ fn page_thumb(
     let thumb_h = sheet.size.height.as_f32() * k;
     let ring = 2. + 1.5;
     let id = SharedString::from(format!("nav-page-{page}"));
+    let (over, on_hover) = ui::hovered(&id, window, cx);
     let paper = canvas(
         |_, _, _| {},
         move |b, _, window, _| {
@@ -2926,8 +2936,8 @@ fn page_thumb(
         .rounded(px(Grid::CONTROL_RADIUS))
         .cursor_pointer()
         .text_size(px(Grid::TEXT_SMALL))
-        .text_color(rgb(if on { ChromeColors::INK } else { ChromeColors::INK2 }))
-        .hover(|s| s.text_color(rgb(ChromeColors::INK)))
+        .text_color(rgb(if on || over { ChromeColors::INK } else { ChromeColors::INK2 }))
+        .on_hover(on_hover)
         .on_click(move |_, _, cx| view.update(cx, |this, cx| this.reveal_page(page, cx)))
         .child(
             div()
@@ -2950,8 +2960,9 @@ fn page_thumb(
                     )
                 }),
         )
-        .child((page + 1).to_string());
-    pressable(id, false, button, window, cx)
+        .child((page + 1).to_string())
+        .transition(Props::COLORS, motion::hover());
+    pressable(id, false, button, |d| d, window, cx)
         .animate(SharedString::from(format!("nav-page-in-{page}")))
         .add_effects(row_in(page))
         .into_any_element()
@@ -2960,17 +2971,20 @@ fn page_thumb(
 /// An outline row: headings in ink, questions and second-level headings indented.
 fn outline_row(
     index: usize,
-    block: usize,
-    text: String,
-    style: &StyleId,
+    (block, text, style): &(usize, String, StyleId),
     on: bool,
     view: Entity<EditorShell>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
+    let (block, text) = (*block, text.clone());
+    let id = SharedString::from(format!("nav-outline-{block}"));
+    let (over, on_hover) = ui::hovered(&id, window, cx);
     let level = inspector::OUTLINE_STYLES.iter().find(|(id, _)| style.as_str() == *id).map(|(_, level)| *level);
     let (strong, indented) =
         (level == Some(inspector::OutlineLevel::Top), level == Some(inspector::OutlineLevel::Nested));
     div()
-        .id(SharedString::from(format!("nav-outline-{block}")))
+        .id(id)
         .role(parallax::gpui::Role::Button)
         .aria_label(SharedString::from(text.clone()))
         .aria_selected(on)
@@ -2982,9 +2996,13 @@ fn outline_row(
         .when(indented, |d| d.pl(px(Grid::U * 5.)))
         .rounded(px(Grid::CONTROL_RADIUS))
         .cursor_pointer()
-        .text_color(rgb(if strong || on { ChromeColors::INK } else { ChromeColors::INK2 }))
-        .when(on, |d| d.bg(Veil::at(Veil::THUMB)))
-        .hover(|s| s.bg(Veil::at(Veil::WELL)).text_color(rgb(ChromeColors::INK)))
+        .text_color(rgb(if strong || on || over { ChromeColors::INK } else { ChromeColors::INK2 }))
+        .bg(match (on, over) {
+            (true, _) => Veil::at(Veil::THUMB),
+            (false, true) => Veil::at(Veil::WELL),
+            (false, false) => parallax::gpui::transparent_black(),
+        })
+        .on_hover(on_hover)
         .on_click(move |_, window, cx| {
             view.update(cx, |this, cx| {
                 this.move_cursor_to(DocPos::at(block, 0), false, None, window, cx);
@@ -2993,6 +3011,7 @@ fn outline_row(
             });
         })
         .child(div().min_w_0().truncate().child(text))
+        .transition(Props::COLORS, motion::hover())
         .animate(SharedString::from(format!("nav-outline-in-{block}")))
         .add_effects(row_in(index))
         .into_any_element()
@@ -3062,19 +3081,7 @@ impl Render for EditorShell {
         };
         let scale = (scale * 100.).round() / 100.;
 
-        // 3. Save pulse and figure flight.
-        let pulse_progress = match &mut self.save_feedback {
-            SaveFeedback::Idle => None,
-            SaveFeedback::Confirming { ring } => {
-                let p = ring.animate(1.0, timing(PULSE_MS, motion::LINEAR), window, cx);
-                if ring.phase() == Phase::Ended {
-                    self.save_feedback = SaveFeedback::Idle;
-                    None
-                } else {
-                    Some(p)
-                }
-            }
-        };
+        // 3. The figure's flight.
         let figure_target = |layout: &DocumentLayout, block: usize| {
             layout.rows.iter().find_map(|r| match (&r.kind, r.block_idx == block) {
                 (VisualRowKind::Image { image_bounds, .. }, true) => Some(*image_bounds),
@@ -3181,7 +3188,7 @@ impl Render for EditorShell {
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
             status: self.save_status_meta(),
-            pulse: pulse_progress,
+            saves: self.saves,
             title_w,
         };
         let owner = cx.entity();
@@ -3256,7 +3263,17 @@ impl Render for EditorShell {
                             }
                         });
                     })
-                    .child(div().absolute().top_0().bottom_0().left(px(Grid::U - 1.)).w(px(2.)).bg(line));
+                    .child(
+                        div()
+                            .id("inspector-seam-line")
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(Grid::U - 1.))
+                            .w(px(2.))
+                            .bg(line)
+                            .transition(Props::COLORS, motion::hover()),
+                    );
                 glass(div(), cx, CHROME_GLASS, GlassEdge::Left)
                     .relative()
                     .w(px(shown_inspector_w))
@@ -3641,11 +3658,18 @@ fn band_text_mut(doc: &mut Document, slot: BandSlot) -> &mut String {
     }
 }
 
-/// `.dots i`: a window control, a quiet veil until the pointer is over the group, then its colour.
+/// `pulse0`'s ring: a box-shadow `spread` wide, unblurred.
+fn save_ring(spread: f32, color: Hsla) -> parallax::gpui::BoxShadow {
+    parallax::gpui::BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(spread), inset: false }
+}
+
+/// `.dots i`: a window control, a quiet veil until the pointer is over the group (`hot`), then its
+/// colour, fading between the two.
 fn traffic_dot(
     id: &'static str,
     hover_hex: u32,
     label: &'static str,
+    hot: bool,
     window: &mut Window,
     cx: &mut App,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -3657,10 +3681,10 @@ fn traffic_dot(
         .size(px(Grid::TRAFFIC_DOT))
         .rounded_full()
         .cursor_pointer()
-        .bg(Veil::at(Veil::THUMB))
-        .group_hover("traffic-dots", move |s| s.bg(rgb(hover_hex)))
-        .on_click(on_click);
-    pressable(id.into(), false, dot, window, cx).into_any_element()
+        .map(|d| if hot { d.bg(rgb(hover_hex)) } else { d.bg(Veil::at(Veil::THUMB)) })
+        .on_click(on_click)
+        .transition(Props::COLORS, motion::hover());
+    pressable(id.into(), false, dot, |d| d, window, cx).into_any_element()
 }
 
 fn utf8_offset_to_utf16(s: &str, utf8: usize) -> usize {

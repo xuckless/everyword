@@ -16,6 +16,8 @@ pub const EASE_OUT: Cubic = Cubic::new(0.22, 1.0, 0.36, 1.0);
 pub const EASE_IN_OUT: Cubic = Cubic::new(0.65, 0.0, 0.35, 1.0);
 /// Exits.
 pub const EASE_IN: Cubic = Cubic::new(0.55, 0.0, 1.0, 0.45);
+/// CSS's default `ease`: what the design's transitions run on when they name no curve (`--t-hover`).
+pub const EASE: Cubic = Cubic::new(0.25, 0.1, 0.25, 1.0);
 /// Raw progress, for moves that apply their own curve ([`pulse`], [`arc_bounds`]).
 pub const LINEAR: Cubic = Cubic::new(0.0, 0.0, 1.0, 1.0);
 
@@ -54,6 +56,17 @@ pub const SEAM_RUBBER: f32 = 0.3;
 
 pub fn timing(ms: u64, curve: Cubic) -> Transition {
     Timing::new(Duration::from_millis(ms), curve).into()
+}
+
+/// `transition: background-color var(--t-hover), color var(--t-hover)`: colours under the pointer.
+pub fn hover() -> Transition {
+    timing(HOVER_MS, EASE)
+}
+
+/// `.btn { transition: scale var(--t-open) var(--out) }` and `:active { transition-duration: var(--t-press) }`:
+/// a press goes down at the press's speed and comes back at the open's.
+pub fn press(held: bool) -> Transition {
+    timing(if held { PRESS_MS } else { OPEN_MS }, EASE_OUT)
 }
 
 /// Panels' width, the page re-centring and zoom.
