@@ -466,3 +466,36 @@ fn layout_inspector_toggles_over_the_focused_editor(cx: &mut TestAppContext) {
     }
     shell.read_with(vcx, |s, _| assert_eq!(s.document().blocks[0].plain_text(), "Focused text"));
 }
+
+/// Dragging the inspector's seam out over the inspector and letting go there ends the drag: the
+/// inspector keeps the width it was given, and the pointer moving on over the page leaves it alone.
+#[parallax::gpui::test]
+fn inspector_seam_lets_go_over_the_inspector(cx: &mut TestAppContext) {
+    use parallax::gpui::{MouseButton, Role};
+    let (shell, vcx) = setup_editor(cx, showcase_document());
+    vcx.simulate_accessibility_activation();
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let scale = f64::from(vcx.update(|window, _| window.scale_factor()));
+    let seam = vcx
+        .a11y_tree_updates()
+        .iter()
+        .flat_map(|update| update.nodes.iter())
+        .find(|(_, node)| node.role() == Role::Splitter)
+        .and_then(|(_, node)| node.bounds())
+        .expect("the inspector's seam is in the tree");
+    #[allow(clippy::cast_possible_truncation)]
+    let at = |x: f64| point(px((x / scale) as f32), px(((seam.y0 + seam.y1) / 2. / scale) as f32));
+    let grip = (seam.x0 + seam.x1) / 2.;
+    let width = |vcx: &mut VisualTestContext| shell.read_with(vcx, |s, _| s.inspector_width);
+    let before = width(vcx);
+
+    vcx.simulate_mouse_down(at(grip), MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(at(grip - 40. * scale), MouseButton::Left, Modifiers::none());
+    let dragged = width(vcx);
+    assert!((dragged - before - 40.).abs() < 1., "the held seam follows the pointer ({before} → {dragged})");
+
+    // The inspector has grown under the pointer: the release lands on its glass.
+    vcx.simulate_mouse_up(at(grip - 40. * scale), MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(at(grip - 400. * scale), None, Modifiers::none());
+    assert_eq!(width(vcx), dragged, "a released seam no longer follows the pointer");
+}

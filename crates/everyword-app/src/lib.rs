@@ -312,7 +312,7 @@ pub struct EditorShell {
     pub inspector: Dock<InspectorMode>,
     pub format_tab: FormatTab,
     pub navigator: Dock<NavTab>,
-    pub(crate) inspector_width: f32,
+    pub inspector_width: f32,
     inspector_width_anim: Implicit<f32>,
     seam_state: InspectorSeamState,
     /// Saves confirmed so far, autosave included: each one restarts the save dot's mint ring.
@@ -1387,6 +1387,17 @@ impl EditorShell {
         }
         self.sync_selected_style_and_widgets(window, cx);
         cx.notify();
+    }
+
+    /// Ends a held drag: a text selection stops following the pointer, and the seam settles back inside
+    /// its limits.
+    fn release_drag(&mut self, cx: &mut Context<Self>) {
+        self.is_dragging = false;
+        if matches!(self.seam_state, InspectorSeamState::Dragging { .. }) {
+            self.seam_state = InspectorSeamState::Idle;
+            self.inspector_width = self.inspector_width.clamp(Grid::INSPECTOR_MIN_W, Grid::INSPECTOR_MAX_W);
+            cx.notify();
+        }
     }
 
     fn handle_mouse_move(
@@ -3420,6 +3431,8 @@ impl Render for EditorShell {
         });
 
         let anchors = self.anchors.clone();
+        let drag_held = self.is_dragging || matches!(self.seam_state, InspectorSeamState::Dragging { .. });
+        let drag_view = cx.entity();
         let shell_radius = if framed_csd { Grid::WINDOW_RADIUS } else { 0.0 };
         let inner_shell = div()
             .relative()
@@ -3429,20 +3442,40 @@ impl Render for EditorShell {
             .font_family(self.fonts.sans.clone())
             .text_size(px(Grid::TEXT_LABEL))
             .text_color(ink)
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                this.handle_mouse_move(event, window, cx);
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    this.is_dragging = false;
-                    if matches!(this.seam_state, InspectorSeamState::Dragging { .. }) {
-                        // The seam settles back inside its limits.
-                        this.seam_state = InspectorSeamState::Idle;
-                        this.inspector_width = this.inspector_width.clamp(Grid::INSPECTOR_MIN_W, Grid::INSPECTOR_MAX_W);
-                        cx.notify();
-                    }
-                }),
+            // A held drag (the seam, a text selection) follows the pointer over the chrome too, which
+            // keeps the shell from counting as hovered: the window hears its moves and its release.
+            .when(!drag_held, |d| {
+                d.on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                    this.handle_mouse_move(event, window, cx);
+                }))
+            })
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.release_drag(cx)))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        if !drag_held {
+                            return;
+                        }
+                        let (moved, released) = (drag_view.clone(), drag_view.clone());
+                        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                            if phase.bubble() {
+                                // A release the window never saw ends the drag at the next plain move.
+                                moved.update(cx, |this, cx| match e.dragging() {
+                                    true => this.handle_mouse_move(e, window, cx),
+                                    false => this.release_drag(cx),
+                                });
+                            }
+                        });
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase.bubble() {
+                                released.update(cx, |this, cx| this.release_drag(cx));
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_full(),
             )
             .on_action(cx.listener(|this, _: &Find, window, cx| this.open_find(window, cx)))
             .on_action(cx.listener(|this, _: &FindNext, window, cx| this.step_find(true, window, cx)))
