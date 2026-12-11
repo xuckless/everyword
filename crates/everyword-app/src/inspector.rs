@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use everyword_core::{
-    AutoNumbering, BAND_FIELDS, BlockKind, EditGroup, FitOutcome, FormatFlag, ImageStagingEvent,
+    AutoNumbering, BAND_FIELDS, BlockKind, EditGroup, FitOutcome, ImageStagingEvent,
     ImageStagingState, ImageVisualKind, ListKind, NumberingFormat, PageSetup, SpaceBudget, StyleDef, StyleId,
     TemplateKind, TextAlign,
 };
@@ -19,7 +19,7 @@ use crate::motion::row_in;
 use crate::theme::{ChromeColors, Grid, float_glass};
 use crate::ui::{
     Btn, Kind, Seg, Slider, Swatches, Tile, col, cols, empty, fit_status, group, pair, row, row_ctl, section,
-    select, stepper, swap, toggle, value,
+    select, stepper, swap, toggle, toggles, value,
 };
 use crate::{Anchors, EditorShell, FormatTab, InspectorMode};
 
@@ -259,22 +259,22 @@ fn style_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
     );
     let (line, before, after) =
         (shell.line_height_spin.clone(), shell.space_before_spin.clone(), shell.space_after_spin.clone());
-    let italic = style.italic || fmt.has(FormatFlag::Italic);
     let ink = fmt.text_rgb.unwrap_or(style.text_rgb);
 
-    let italic_btn = Btn::new("font-italic", Kind::Well)
-        .content(div().font_family(serif).italic().font_weight(parallax::gpui::FontWeight::MEDIUM).child("I"))
-        .title("Italic")
-        .on(italic)
-        .on_click(on_shell(view, move |this, window, cx| {
-            let (start, end) = this.ordered_selection();
-            if start < end {
-                this.toggle_format_on_active(FormatFlag::Italic, window, cx);
-            } else {
-                let id = this.selected_style.clone();
-                this.mutate_style(&id, window, cx, |def| def.italic = !def.italic);
-            }
-        }));
+    let flip = view.clone();
+    let formats = toggles(
+        "text-format",
+        "Text format",
+        crate::SELBAR.map(|(flag, glyph_text, title)| {
+            parallax::widgets::SegmentItem::new(title).content(crate::format_glyph(flag, glyph_text, serif.clone()))
+        }),
+        crate::SELBAR.iter().enumerate().filter(|(_, (flag, ..))| fmt.has(*flag)).map(|(ix, _)| ix).collect(),
+    )
+    .on_select(move |ix, window, cx| {
+        if let Some(&(flag, ..)) = crate::SELBAR.get(ix) {
+            flip.update(cx, |this, cx| this.toggle_format_on_active(flag, window, cx));
+        }
+    });
     let pick_ink = view.clone();
     let inks = Swatches::new("text-colour", "Text colour", INKS.map(Some), Some(Some(ink)), move |hex, window, cx| {
         let Some(hex) = hex else { return };
@@ -317,7 +317,8 @@ fn style_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
                     stepper("font-size", &size, "Font size in points"),
                     Some(Grid::PAIR_STEPPER_W),
                 ))
-                .child(pair(select("font-weight", &weight, "Font weight"), italic_btn, None))
+                .child(select("font-weight", &weight, "Font weight"))
+                .child(formats)
                 .child(inks)
                 .child(col("Highlight", highlights))
                 .child(row("Emphasis", row_ctl(select("emphasis", &emphasis, "Emphasis"))))

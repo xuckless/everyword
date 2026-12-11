@@ -18,7 +18,7 @@ use parallax::gpui::{
 };
 use parallax::motion::Presence;
 use parallax::widgets::{
-    Button, ButtonVariant, ControlSize, SegmentItem, SegmentedControl, SegmentedPart, Select, SelectState,
+    Button, ButtonGroup, ButtonGroupKind, ButtonGroupSelection, ButtonVariant, ControlSize, SegmentItem, SegmentedControl, SegmentedPart, Select, SelectState,
     SpinButton, SpinButtonState, generic,
 };
 
@@ -308,6 +308,29 @@ impl Seg {
             .when(wide, |s| s.w_full())
             .when_some(self.on_change, |s, f| s.on_change(move |ix, w, cx| f(ix, w, cx)))
     }
+}
+
+/// Joined toggles, any number on (`on` lists them): a toolbar of toggle buttons in the `Seg`'s track,
+/// each one that is on lit as its thumb, as wide as its column. `on_select` gets the flipped item.
+pub fn toggles(
+    id: &'static str,
+    label: &'static str,
+    items: impl IntoIterator<Item = SegmentItem>,
+    on: Vec<usize>,
+) -> ButtonGroup {
+    let items: Vec<SegmentItem> = items.into_iter().collect();
+    let count = u16::try_from(items.len()).unwrap_or(u16::MAX);
+    ButtonGroup::new(id)
+        .kind(ButtonGroupKind::Connected)
+        .selection(ButtonGroupSelection::Multiple(on))
+        .variant(ButtonVariant::Ghost)
+        .size(ControlSize::Small)
+        .accessibility_label(label)
+        .items(items)
+        .w_full()
+        // The group keeps each item its natural width; equal columns stretch them across the row.
+        .grid()
+        .grid_cols(count)
 }
 
 /// `ui.tsx`'s `Select`: the themed select at the control size.

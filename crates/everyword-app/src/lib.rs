@@ -2564,12 +2564,28 @@ const EXPORTS: [ExportRow; 4] = [
 ];
 
 /// The selection bar's buttons: the format each toggles, its glyph and how the glyph is drawn.
-const SELBAR: [(FormatFlag, &str, &str); 4] = [
+pub(crate) const SELBAR: [(FormatFlag, &str, &str); 4] = [
     (FormatFlag::Bold, "B", "Bold"),
     (FormatFlag::Italic, "I", "Italic"),
     (FormatFlag::Underline, "U", "Underline"),
     (FormatFlag::Strikethrough, "S", "Strikethrough"),
 ];
+/// A text format's glyph (B, I, U, S) set in the look it gives, for the selection bar's buttons and the
+/// inspector's format toggles. Either changes a selection's text, or a bare caret's next typing.
+pub(crate) fn format_glyph(flag: FormatFlag, glyph_text: &'static str, serif: SharedString) -> parallax::gpui::Div {
+    div()
+        .font_family(serif)
+        .font_weight(GpuiFontWeight::MEDIUM)
+        .text_color(rgb(ChromeColors::INK))
+        .map(|d| match flag {
+            FormatFlag::Bold => d.font_weight(GpuiFontWeight::BOLD),
+            FormatFlag::Italic => d.italic(),
+            FormatFlag::Underline => d.underline(),
+            _ => d.line_through(),
+        })
+        .child(glyph_text)
+}
+
 /// `.selbar`: six 28px buttons two pixels apart inside a unit of glass.
 const SELBAR_W: f32 = Grid::CONTROL_H * 6. + 2. * 5. + Grid::U * 2.;
 const SELBAR_H: f32 = Grid::CONTROL_H + Grid::U * 2.;
@@ -3622,21 +3638,9 @@ impl EditorShell {
     /// `SelBar`: bold, italic, underline and strikethrough, inline code and clear, just above the selection.
     fn render_selbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let format = self.effective_typing_format();
-        let serif = self.fonts.serif.clone();
         let buttons = SELBAR.map(|(flag, glyph_text, title)| {
-            let face = div()
-                .font_family(serif.clone())
-                .font_weight(GpuiFontWeight::MEDIUM)
-                .text_color(rgb(ChromeColors::INK))
-                .map(|d| match flag {
-                    FormatFlag::Bold => d.font_weight(GpuiFontWeight::BOLD),
-                    FormatFlag::Italic => d.italic(),
-                    FormatFlag::Underline => d.underline(),
-                    _ => d.line_through(),
-                })
-                .child(glyph_text);
             Btn::new(SharedString::from(format!("selbar-{title}")), Kind::Ghost)
-                .content(face)
+                .content(format_glyph(flag, glyph_text, self.fonts.serif.clone()))
                 .title(title)
                 .on(format.has(flag))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.toggle_format_on_active(flag, window, cx)))

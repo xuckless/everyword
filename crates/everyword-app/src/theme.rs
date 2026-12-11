@@ -15,9 +15,9 @@ use parallax::widgets::choice_kit::ChoiceBase;
 use parallax::widgets::switch::elastic::{ElasticSwitchTokens, SwitchBase, SwitchMetrics, SwitchTuning};
 use parallax::widgets::text_field::TextFieldPart;
 use parallax::widgets::{
-    Appearance, ButtonPart, ButtonVariant, ControlSize, GlassTokens, Material, MaterialTokens,
+    Appearance, ButtonGroupPart, ButtonPart, ButtonVariant, ControlSize, GlassTokens, Material, MaterialTokens,
     MenuOpen, MenuPart, PopoverPart, ScrollbarPart, SegmentedPart, SelectPart,
-    ShadowTokens, SpinButtonPart, State, StyleSheet, Theme, TogglePart,
+    ShadowTokens, SpinButtonPart, State, StateStyle, StyleSheet, Theme, TogglePart,
 };
 
 use crate::motion::{
@@ -437,6 +437,17 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
         .part_state(SegmentedPart::Label, State::Selected, move |s| s.text_color(ink))
         .part(SegmentedPart::Icon, move |s| s.text_color(ink_2))
         .part_state(SegmentedPart::Icon, State::Selected, move |s| s.text_color(ink));
+
+    // A joined row of toggles (`ui::toggles`): the `.seg` track holding ghost buttons, each one that is on
+    // lit as the thumb. The track's height is the buttons' hit boxes; their focus-ring borders inset the
+    // surfaces as the track's padding insets the thumb.
+    let ring = theme.size.focus_ring_width;
+    let joined = move |s: StateStyle| s.rounded(px(Grid::INNER_RADIUS));
+    theme.styles.button_group = StyleSheet::default()
+        .part(ButtonGroupPart::Root, move |s| s.bg(track).rounded(px(Grid::CONTROL_RADIUS)).gap(px(0.)).p(px(0.)))
+        .part(ButtonGroupPart::Item, move |s| joined(s).w_full().h(px(Grid::CONTROL_H) - ring * 2.).min_h(px(0.)))
+        .part_state(ButtonGroupPart::Item, State::Pressed, joined)
+        .part_state(ButtonGroupPart::Item, State::Selected, joined);
 
     // `.select-trigger` and `.menu`: a well that opens floating glass from the trigger; rows are 28px,
     // hover a veil, the chosen one marked by a check, never a fill.
