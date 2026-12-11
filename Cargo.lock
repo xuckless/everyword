@@ -1675,6 +1675,7 @@ dependencies = [
  "parallax-style",
  "tempfile",
  "uuid",
+ "wasm-bindgen",
 ]
 
 [[package]]

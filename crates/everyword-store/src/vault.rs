@@ -235,13 +235,14 @@ impl Vault {
         Ok(slugs)
     }
 
-    /// Default local vault path (`$HOME/.everyword` or temp fallback).
-    pub fn default_root() -> PathBuf {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(".everyword")
+    /// Default local vault path: `$HOME/.everyword`, or the temp folder's without a home. The web has
+    /// no filesystem (its `temp_dir` panics), so no vault: the editor runs without one.
+    pub fn default_root() -> Option<PathBuf> {
+        if cfg!(target_family = "wasm") {
+            return None;
+        }
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+        Some(home.unwrap_or_else(std::env::temp_dir).join(".everyword"))
     }
 
     /// Path of entry `name` in vault area `(subdir, suffix)`; names that could escape the area

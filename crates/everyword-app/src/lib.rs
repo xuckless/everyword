@@ -397,7 +397,7 @@ impl EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_vault(document, Vault::open(Vault::default_root()).ok(), window, cx)
+        Self::with_vault(document, Vault::default_root().and_then(|root| Vault::open(root).ok()), window, cx)
     }
 
     pub fn with_vault(document: Document, vault: Option<Vault>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -3939,9 +3939,9 @@ pub fn showcase_document() -> Document {
 /// Opens the primary `everyword` window wrapped in [`Root`] with frosted blurred background.
 pub fn open_window(cx: &mut App) {
     let scene = std::env::var("EVERYWORD_SCENE").unwrap_or_default();
-    let vault = Vault::open(Vault::default_root());
+    let vault = Vault::default_root().map(Vault::open).transpose();
     let restored = match &vault {
-        Ok(storage) if scene.is_empty() => storage.latest_document().map_err(|e| e.to_string()),
+        Ok(Some(storage)) if scene.is_empty() => storage.latest_document().map_err(|e| e.to_string()),
         Err(error) => Err(error.to_string()),
         _ => Ok(None),
     };
@@ -3999,7 +3999,7 @@ pub fn open_window(cx: &mut App) {
             _ => {}
         }
     };
-    open_document_window(doc, vault.ok(), error, setup, cx);
+    open_document_window(doc, vault.ok().flatten(), error, setup, cx);
 }
 
 /// Opens an editor window on `document`; `setup` runs on the new editor before its first frame.
@@ -4044,4 +4044,44 @@ fn open_document_window(
         cx.new(|cx| Root::new(shell, window, cx))
     })
     .detach_and_log_err(cx);
+}
+
+// Android: `launch` once per process, `open_window` once per Activity.
+parallax::android_main!(launch, open_window);
+
+/// Fonts the web build embeds: a browser gives GPUI no system fonts, and with none loaded the first text
+/// draw panics. Liberation (SIL OFL, `fonts/OFL-Liberation.txt`) is in each of `FontCatalog`'s candidate
+/// lists: the serif the document is set in with its bold and italics, the chrome's sans, the code's mono.
+/// Noto Sans Symbols 2 (`fonts/OFL-Noto.txt`) is the fallback for the glyphs they lack, such as the
+/// select's ▾.
+#[cfg(target_family = "wasm")]
+const WEB_FONTS: [&[u8]; 8] = [
+    include_bytes!("../fonts/LiberationSerif-Regular.ttf"),
+    include_bytes!("../fonts/LiberationSerif-Bold.ttf"),
+    include_bytes!("../fonts/LiberationSerif-Italic.ttf"),
+    include_bytes!("../fonts/LiberationSerif-BoldItalic.ttf"),
+    include_bytes!("../fonts/LiberationSans-Regular.ttf"),
+    include_bytes!("../fonts/LiberationSans-Bold.ttf"),
+    include_bytes!("../fonts/LiberationMono-Regular.ttf"),
+    include_bytes!("../fonts/NotoSansSymbols2-Regular.ttf"),
+];
+
+/// The web's entry point: wasm-bindgen runs it when the module loads.
+#[cfg(target_family = "wasm")]
+#[wasm_bindgen::prelude::wasm_bindgen(start)]
+pub fn start() {
+    parallax::platform::web_init();
+    let started = parallax::run(|cx| {
+        let fonts = WEB_FONTS.iter().map(|font| (*font).into()).collect();
+        match cx.text_system().add_fonts(fonts) {
+            Ok(()) => {
+                launch(cx);
+                open_window(cx);
+            }
+            Err(error) => log::error!("cannot load the embedded fonts: {error:#}"),
+        }
+    });
+    if let Err(error) = started {
+        log::error!("everyword did not start: {error}");
+    }
 }

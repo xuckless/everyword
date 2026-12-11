@@ -66,7 +66,7 @@ pub(super) fn install(cx: &mut App) {
             everyword_core::StyleSet::default_presets(),
         );
         if doc.push_paragraph("body", "").is_ok() {
-            open_working_copy(doc, Vault::open(Vault::default_root()).ok(), cx);
+            open_working_copy(doc, Vault::default_root().and_then(|root| Vault::open(root).ok()), cx);
         }
     });
     cx.on_action(|_: &QuitEditor, cx| cx.quit());
