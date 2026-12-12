@@ -325,6 +325,13 @@ pub struct LaunchBehaviour(pub Behaviour);
 
 impl Global for LaunchBehaviour {}
 
+/// An appearance forced at startup (`EVERYWORD_APPEARANCE`): when set, windows do not sync to the
+/// OS appearance (which a `set_window_appearance` call cannot override off macOS anyway).
+#[derive(Clone, Copy)]
+pub struct ForcedAppearance(pub Option<Appearance>);
+
+impl Global for ForcedAppearance {}
+
 /// A drop shadow as `(y, blur, alpha)` of black.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShadowSpec {
@@ -349,6 +356,27 @@ impl ShadowSpec {
 pub const FLOAT_SHADOW: ShadowSpec = ShadowSpec { y: 12., blur: 32., alpha: 0.4 };
 /// Paper.
 pub const SHEET_SHADOW: ShadowSpec = ShadowSpec { y: 1., blur: 3., alpha: 0.3 };
+
+/// Layered shadows, contact-tight over ambient-soft: floating glass lifts further off the paper,
+/// and a sheet reads as a physical page on the desk (most visible on the light desk, where the
+/// shadow has something to fall on).
+pub const FLOAT_SHADOWS: [ShadowSpec; 2] = [
+    ShadowSpec { y: 3., blur: 10., alpha: 0.22 },
+    ShadowSpec { y: 14., blur: 36., alpha: 0.38 },
+];
+/// The layered pair as `BoxShadow`s for one paint.
+pub fn float_shadows() -> Vec<BoxShadow> {
+    FLOAT_SHADOWS.iter().map(|s| s.shadow()).collect()
+}
+
+/// Paper sheets, the same layering closer in.
+pub const SHEET_SHADOWS: [ShadowSpec; 2] = [
+    ShadowSpec { y: 1., blur: 2., alpha: 0.35 },
+    ShadowSpec { y: 8., blur: 24., alpha: 0.28 },
+];
+/// The 1px white edge-light on a sheet's top edge: on the near-black desk it is what separates
+/// paper-white from glass-dark at the page's top corners (the shadow alone falls on black).
+pub const SHEET_EDGE_ALPHA: f32 = 0.08;
 
 /// Where glass carries its 1px edge light: docked glass on the edge that faces the canvas,
 /// floating glass all round.
@@ -421,7 +449,7 @@ pub fn glass<S: Styled>(el: S, cx: &App, spec: GlassSpec, edge: GlassEdge) -> S 
 /// shadow (`ui.tsx`'s `Float`).
 pub fn float_glass<S: Styled>(el: S, cx: &App, radius: f32) -> S {
     glass(continuous(el, radius), cx, palette(cx).float_glass, GlassEdge::All)
-        .shadow(vec![FLOAT_SHADOW.shadow()])
+        .shadow(float_shadows())
 }
 
 /// iOS / `CreatorStudio` continuous corners.
@@ -626,7 +654,7 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
                 .bg(rgb(float_glass.fallback))
                 .border_1()
                 .border_color(edge_color(float_glass))
-                .shadow(vec![FLOAT_SHADOW.shadow()])
+                .shadow(float_shadows())
         });
 
     // `.stepper`: − value + in one well; the value is typed into the middle. A button's outer box adds
@@ -689,7 +717,7 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
             .bg(rgb(float_glass.fallback))
             .border_1()
             .border_color(edge_color(float_glass))
-            .shadow(vec![FLOAT_SHADOW.shadow()])
+            .shadow(float_shadows())
     };
     theme.styles.menu = StyleSheet::default()
         .part(MenuPart::Surface, menu_surface)

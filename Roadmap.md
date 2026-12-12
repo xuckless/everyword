@@ -25,7 +25,7 @@ A strictly-typed, local-first document editor built with Rust and `xuckless/para
 - [x] Find & Replace (`Ctrl/Cmd+F`): match case, whole words, highlighted matches, Replace / Replace All.
 - [x] Header/footer fields `{page}`, `{total}`, `{title}`.
 - [x] Table cells that wrap text onto several lines (rows grow to their tallest cell; Up/Down walk a cell's lines).
-- [ ] Light appearance (the chrome theme is dark-only today).
+- [x] Light appearance: the chrome follows the OS light/dark setting via a per-appearance `Palette` row (`Theme::sync_system_appearance` + the `ChromeAppearance` global); `EVERYWORD_APPEARANCE=light|dark` forces one for capture/testing.
 
 ## Phase 2 — Custom Style Studio & Templates
 - [x] Full Apple Pages-style right Inspector for editing any preset or custom style live (typography, spacing, numbering, borders, accent bars, next-block flow).

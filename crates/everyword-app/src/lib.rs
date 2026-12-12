@@ -3160,6 +3160,9 @@ impl EditorShell {
             .child(export)
             .child(div().ml(px(Grid::U)).child(modes));
 
+        // Hairlines flank the insert cluster so the bar reads as three groups (document, insert,
+        // window/inspector) instead of one run of buttons.
+        let divider = || div().flex_none().w(px(1.)).h(px(16.)).bg(palette(cx).veil(Veil::THUMB));
         // Chrome over the desk takes the pointer (the canvas under it never shows its I-beam or takes a
         // click here); the wheel still scrolls the canvas that runs under the bar.
         glass(div(), cx, palette(cx).chrome_glass, GlassEdge::Bottom)
@@ -3170,7 +3173,9 @@ impl EditorShell {
             .items_center()
             .gap(px(Grid::U * 3.))
             .child(left)
+            .child(divider())
             .child(mid)
+            .child(divider())
             .child(right)
             .into_any_element()
     }
@@ -3785,7 +3790,7 @@ impl Render for EditorShell {
                 |_, _, _| {},
                 move |_, _, window, _| {
                     if let Some((_, visual, at)) = flight_frame {
-                        window.paint_drop_shadows(at, Corners::all(px(4.)), parallax::gpui::CornerShape::Circular, &[theme::FLOAT_SHADOW.shadow()]);
+                        window.paint_drop_shadows(at, Corners::all(px(4.)), parallax::gpui::CornerShape::Circular, &theme::float_shadows());
                         paint_vector_figure(at, visual, window);
                     }
                     if let Some((at, p)) = landed_frame {
@@ -4250,7 +4255,21 @@ pub fn launch(cx: &mut App) {
     // window); the palette global is what raw chrome reads beside the widgets' theme.
     match parallax::platform::behaviour::device_behaviour() {
         Ok(behaviour) => {
-            let appearance = Appearance::of_window(cx.window_appearance());
+            // `EVERYWORD_APPEARANCE=light|dark` forces an appearance (visual capture; also handy
+            // on a misdetecting compositor). Unset follows the OS window appearance.
+            let appearance = match std::env::var("EVERYWORD_APPEARANCE").ok().as_deref() {
+                Some("light") => {
+                    cx.set_window_appearance(Some(parallax::gpui::WindowAppearance::Light));
+                    cx.set_global(crate::theme::ForcedAppearance(Some(Appearance::Light)));
+                    Appearance::Light
+                }
+                Some("dark") => {
+                    cx.set_window_appearance(Some(parallax::gpui::WindowAppearance::Dark));
+                    cx.set_global(crate::theme::ForcedAppearance(Some(Appearance::Dark)));
+                    Appearance::Dark
+                }
+                _ => Appearance::of_window(cx.window_appearance()),
+            };
             cx.set_global(ChromeAppearance(appearance));
             cx.set_global(LaunchBehaviour(behaviour));
             everyword_theme(&behaviour, appearance).set(cx);
@@ -4428,17 +4447,22 @@ fn open_document_window(
     cx.open_window(options, move |window, cx| {
         // Follow the OS appearance for this window's lifetime: the widgets read the synced theme,
         // raw chrome reads the palette global (registered first, so it lands before the theme's
-        // refresh redraws).
-        window
-            .observe_window_appearance(|window, cx| {
-                cx.set_global(ChromeAppearance(Appearance::of_window(window.appearance())));
-            })
-            .detach();
-        if let Some(behaviour) = cx.try_global::<LaunchBehaviour>().map(|b| b.0) {
-            Theme::sync_system_appearance(window, cx, move |appearance| {
-                everyword_theme(&behaviour, appearance)
-            })
-            .detach();
+        // refresh redraws). A forced appearance (`EVERYWORD_APPEARANCE`) skips the sync entirely.
+        let forced = cx
+            .try_global::<crate::theme::ForcedAppearance>()
+            .and_then(|f| f.0);
+        if forced.is_none() {
+            window
+                .observe_window_appearance(|window, cx| {
+                    cx.set_global(ChromeAppearance(Appearance::of_window(window.appearance())));
+                })
+                .detach();
+            if let Some(behaviour) = cx.try_global::<LaunchBehaviour>().map(|b| b.0) {
+                Theme::sync_system_appearance(window, cx, move |appearance| {
+                    everyword_theme(&behaviour, appearance)
+                })
+                .detach();
+            }
         }
         let shell = cx.new(|cx| {
             let mut s = EditorShell::with_vault(document, vault, window, cx);

@@ -16,11 +16,11 @@ use parallax::gpui::{
     App, BorderStyle, Bounds, CornerShape, CursorStyle, Hitbox, HitboxBehavior, Corners, Edges, Element, ElementId, ElementInputHandler,
     Entity, FocusHandle, Font, FontStyle, FontWeight as GpuiFontWeight, GlobalElementId, Hsla,
     InspectorElementId, LayoutId, PathBuilder, Pixels, Point, SharedString, ShapedLine, Size,
-    StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, quad,
+    StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, hsla, point, px, quad,
     rgb, size, transparent_black,
 };
 
-use crate::theme::{ChromeColors, Grid, SHEET_SHADOW};
+use crate::theme::{ChromeColors, Grid, SHEET_EDGE_ALPHA, SHEET_SHADOWS};
 use crate::{BandSlot, CaretReveal, EditTarget, EditorShell};
 
 /// Installed system fonts resolved once at startup for zero-fallback shaping and Font `Select`.
@@ -916,7 +916,7 @@ impl Element for DocumentCanvas {
         let band_lh = px((16.0 * scale).max(12.0));
         let paper_bg: Hsla = rgb(ChromeColors::PAPER).into();
         let violet: Hsla = rgb(ChromeColors::VIOLET).into();
-        let shadows = [SHEET_SHADOW.shadow()];
+        let shadows: Vec<_> = SHEET_SHADOWS.iter().map(|s| s.shadow()).collect();
         let sheet_corners = Corners::all(px(Grid::PAPER_RADIUS));
         let viewport = window.content_mask().bounds;
 
@@ -928,6 +928,11 @@ impl Element for DocumentCanvas {
                 continue;
             }
             window.paint_drop_shadows(page.sheet_bounds, sheet_corners, CornerShape::Circular, &shadows);
+            // The sheet's top edge-light: separates paper from desk where the shadow falls on black.
+            window.paint_quad(fill(
+                Bounds::new(page.sheet_bounds.origin, size(page.sheet_bounds.size.width, px(1.))),
+                hsla(0., 0., 1., SHEET_EDGE_ALPHA),
+            ));
             window.paint_quad(
                 quad(
                     page.sheet_bounds,
