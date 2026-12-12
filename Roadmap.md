@@ -52,6 +52,7 @@ A strictly-typed, local-first document editor built with Rust and `xuckless/para
 ## Phase 5 — Interoperability (Word, Google Docs, PDF, Apple Pages) & Polish
 - [x] Plain text, Markdown, and HTML (web page) export from **File ▸ Export**.
 - [ ] **PDF**: High-fidelity paginated PDF / Print export (matching 3-column headers/footers) and importing text-based PDFs into structured blocks (skipping OCR for now).
+- **Inlays decision (0.9 audit):** the page area stays a GPUI canvas — there is no editable-text inlay kind, an inlay's pixels cannot be blurred by our docked glass (the canvas runs under it everywhere), Linux inlays need Wayland (X11 keeps the placeholder), and controls inlays are our own widgets on Linux anyway. The one earned inlay is `PdfView` (`parallax-inlay-pdf`) when PDF import/export lands: a read-only source preview beside the typed document. A `WebView` inlay for HTML-export preview is deferred until in-app preview is a requirement (open-in-browser via `parallax-system` covers it meanwhile).
 - [ ] **Microsoft Word (`.docx`)**: Import and export `.docx` preserving styles, headings, headers/footers, code blocks, and images.
 - [ ] **Google Docs**: Interoperability for opening and exporting Google Docs documents (via Google Docs `.docx`/HTML format and optional Drive sync/import workflow).
 - [ ] **Apple Pages (`.pages`)**: Investigate and support opening `.pages` bundles (extracting text, styles, headers/footers, and embedded media from Apple's IWA/Index format).
