@@ -147,15 +147,25 @@ impl AutoNumbering {
     }
 }
 
-pub(crate) fn alpha_token(index: u32, base: u8) -> String {
+/// Spreadsheet-style alpha tokens: `a`..`z`, then `aa`, `ab`, ... (Word's convention), so a list
+/// past item 26 does not repeat item 1's marker.
+pub(crate) fn alpha_token(mut index: u32, base: u8) -> String {
     if index == 0 {
         return "0".to_string();
     }
-    let offset = ((index - 1) % 26) as u8;
-    ((base + offset) as char).to_string()
+    let mut letters = Vec::new();
+    while index > 0 {
+        index -= 1;
+        letters.push((base + (index % 26) as u8) as char);
+        index /= 26;
+    }
+    letters.iter().rev().collect()
 }
 
 fn roman_token(mut value: u32) -> String {
+    if value == 0 {
+        return "0".to_string();
+    }
     // Ordered largest-to-smallest; every Roman numeral is built from this table.
     const TABLE: &[(u32, &str)] = &[
         (1000, "M"),
@@ -725,6 +735,26 @@ fn slugify(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alpha_and_roman_tokens_past_26() {
+        let alpha_cases = [
+            (0u32, "0"),
+            (1, "a"),
+            (26, "z"),
+            (27, "aa"),
+            (28, "ab"),
+            (52, "az"),
+            (53, "ba"),
+            (703, "aaa"),
+        ];
+        for (index, expected) in alpha_cases {
+            assert_eq!(alpha_token(index, b'a'), expected, "lower alpha {index}");
+            assert_eq!(alpha_token(index, b'A'), expected.to_uppercase(), "upper alpha {index}");
+        }
+        assert_eq!(roman_token(0), "0");
+        assert_eq!(roman_token(2026), "MMXXVI");
+    }
 
     #[test]
     fn next_style_flow_table() {

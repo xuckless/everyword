@@ -35,11 +35,18 @@ impl ImageDimensions {
     }
 
     /// Aspect-ratio-preserving dimensions scaled to fit within `(max_width_pt, max_height_pt)`.
+    /// Floored, never rounded up past the budget, so a suggestion always fits when re-checked;
+    /// a non-finite or negative budget dimension scales to nothing.
     pub fn scaled_to_fit(self, max_width_pt: f32, max_height_pt: f32) -> (f32, f32) {
         let w = self.width_px as f32;
         let h = self.height_px as f32;
-        let scale = (max_width_pt / w).min(max_height_pt / h).clamp(0.0, 1.0);
-        ((w * scale).round(), (h * scale).round())
+        if !(w > 0.0 && h > 0.0) {
+            return (0.0, 0.0);
+        }
+        let budget_w = if max_width_pt.is_finite() { max_width_pt.max(0.0) } else { 0.0 };
+        let budget_h = if max_height_pt.is_finite() { max_height_pt.max(0.0) } else { 0.0 };
+        let scale = (budget_w / w).min(budget_h / h).clamp(0.0, 1.0);
+        ((w * scale).floor(), (h * scale).floor())
     }
 }
 
@@ -103,16 +110,31 @@ pub enum FitOutcome {
 }
 
 /// Checks whether an image at `(desired_width_pt, desired_height_pt)` fits in `budget`.
+/// Only finite, positive sizes fit: NaN, infinite, zero or negative dimensions (or a non-finite
+/// budget) are `NotEnoughSpace`, never a silent `Fits` — `(NaN - budget).max(0.0) == 0.0` must
+/// not let poisoned geometry through.
 pub fn check_image_fit(
     intrinsic: ImageDimensions,
     desired_width_pt: f32,
     desired_height_pt: f32,
     budget: SpaceBudget,
 ) -> FitOutcome {
-    let overflow_w = (desired_width_pt - budget.available_width_pt).max(0.0);
-    let overflow_h = (desired_height_pt - budget.remaining_height_pt).max(0.0);
+    let sizes_ok = desired_width_pt.is_finite()
+        && desired_height_pt.is_finite()
+        && desired_width_pt > 0.0
+        && desired_height_pt > 0.0;
+    let budget_ok = budget.available_width_pt.is_finite()
+        && budget.remaining_height_pt.is_finite()
+        && budget.available_width_pt >= 0.0
+        && budget.remaining_height_pt >= 0.0;
+    let overflow = |desired: f32, available: f32| {
+        let over = desired - available;
+        if over.is_finite() { over.max(0.0) } else if desired.is_nan() { 0.0 } else { f32::INFINITY }
+    };
+    let overflow_w = overflow(desired_width_pt, budget.available_width_pt);
+    let overflow_h = overflow(desired_height_pt, budget.remaining_height_pt);
 
-    if overflow_w == 0.0 && overflow_h == 0.0 {
+    if sizes_ok && budget_ok && overflow_w == 0.0 && overflow_h == 0.0 {
         return FitOutcome::Fits {
             width_pt: desired_width_pt,
             height_pt: desired_height_pt,
@@ -202,10 +224,14 @@ pub fn transition_image_staging(
         (
             ImageStagingState::Staging {
                 fit: FitOutcome::Fits { .. },
+                width_pt,
+                height_pt,
                 ..
             },
             ImageStagingEvent::Commit,
-        ) => ImageStagingState::Closed,
+        ) if width_pt.is_finite() && height_pt.is_finite() && width_pt > 0.0 && height_pt > 0.0 => {
+            ImageStagingState::Closed
+        }
         // Refuses silent overflow: committing an oversized image keeps Staging open so the warning stays visible.
         (
             s @ ImageStagingState::Staging {
@@ -214,6 +240,8 @@ pub fn transition_image_staging(
             },
             ImageStagingEvent::Commit,
         ) => s,
+        // A `Fits` recorded for a non-positive or non-finite size (hand-built state) still refuses.
+        (s @ ImageStagingState::Staging { .. }, ImageStagingEvent::Commit) => s,
         (
             s @ ImageStagingState::Staging { intrinsic, width_pt, height_pt, .. },
             ImageStagingEvent::CommitToNextPage { page },
@@ -226,6 +254,7 @@ pub fn transition_image_staging(
                 visual,
                 caption,
                 intrinsic,
+                width_pt: prev_width,
                 mut height_pt,
                 lock_aspect,
                 align,
@@ -234,7 +263,9 @@ pub fn transition_image_staging(
             },
             ImageStagingEvent::SetWidth(raw_w),
         ) => {
-            let width_pt = raw_w.clamp(40.0, 1200.0);
+            // A non-finite width (a runaway slider value) keeps the previous size: `f32::clamp`
+            // would pass NaN straight through into the staged geometry.
+            let width_pt = if raw_w.is_finite() { raw_w.clamp(40.0, 1200.0) } else { prev_width };
             if lock_aspect {
                 height_pt = (width_pt / intrinsic.aspect_ratio()).max(24.0).round();
             }
@@ -257,6 +288,7 @@ pub fn transition_image_staging(
                 caption,
                 intrinsic,
                 mut width_pt,
+                height_pt: prev_height,
                 lock_aspect,
                 align,
                 budget,
@@ -264,7 +296,7 @@ pub fn transition_image_staging(
             },
             ImageStagingEvent::SetHeight(raw_h),
         ) => {
-            let height_pt = raw_h.clamp(24.0, 1200.0);
+            let height_pt = if raw_h.is_finite() { raw_h.clamp(24.0, 1200.0) } else { prev_height };
             if lock_aspect {
                 width_pt = (height_pt * intrinsic.aspect_ratio()).max(40.0).round();
             }
@@ -480,6 +512,50 @@ mod tests {
             let next = transition_image_staging(opened.clone(), ImageStagingEvent::CommitToNextPage { page });
             assert_eq!(next == ImageStagingState::Closed, closes, "a {page_height}pt page");
         }
+    }
+
+    #[test]
+    fn invalid_sizes_never_fit() {
+        let dims = ImageDimensions { width_px: 1000, height_px: 500 };
+        let budget = SpaceBudget { available_width_pt: 468.0, remaining_height_pt: 300.0 };
+        let zero_budget = SpaceBudget { available_width_pt: 0.0, remaining_height_pt: 0.0 };
+        // (name, desired w, desired h, budget fits?)
+        let cases = [
+            ("NaN width", f32::NAN, 100.0, budget, false),
+            ("negative width", -10.0, 100.0, budget, false),
+            ("zero size", 0.0, 0.0, budget, false),
+            ("infinite height", 100.0, f32::INFINITY, budget, false),
+            ("NaN budget", 100.0, 100.0, SpaceBudget { available_width_pt: f32::NAN, remaining_height_pt: 300.0 }, false),
+            ("zero budget", 100.0, 100.0, zero_budget, false),
+            ("valid size", 100.0, 100.0, budget, true),
+        ];
+        for (name, w, h, budget, fits) in cases {
+            assert_eq!(matches!(check_image_fit(dims, w, h, budget), FitOutcome::Fits { .. }), fits, "case: {name}");
+        }
+        // A suggestion for a zero budget is 0x0 and re-checking it still refuses (never committable).
+        let (sw, sh) = dims.scaled_to_fit(0.0, 0.0);
+        assert_eq!((sw, sh), (0.0, 0.0));
+        assert!(matches!(check_image_fit(dims, sw, sh, zero_budget), FitOutcome::NotEnoughSpace { .. }));
+    }
+
+    #[test]
+    fn shrink_to_fit_always_reaches_fits() {
+        let dims = ImageDimensions { width_px: 1000, height_px: 500 };
+        // Fractional budget: rounding up suggested 468x234 into a 467.5pt column forever.
+        let budget = SpaceBudget { available_width_pt: 467.5, remaining_height_pt: 1000.0 };
+        let (sw, sh) = dims.scaled_to_fit(budget.available_width_pt, budget.remaining_height_pt);
+        assert!(sw <= 467.5 && sh <= 1000.0, "suggested {sw}x{sh} within budget");
+        assert!(matches!(check_image_fit(dims, sw, sh, budget), FitOutcome::Fits { .. }));
+
+        let opened = transition_image_staging(
+            ImageStagingState::Closed,
+            ImageStagingEvent::Open { visual: ImageVisualKind::CircuitSchematic, caption: String::new(), budget },
+        );
+        // Non-finite slider values keep the staged size instead of poisoning it.
+        let poisoned = transition_image_staging(opened.clone(), ImageStagingEvent::SetWidth(f32::NAN));
+        assert_eq!(poisoned, opened);
+        let fitted = transition_image_staging(opened, ImageStagingEvent::ShrinkToFit);
+        assert_eq!(transition_image_staging(fitted, ImageStagingEvent::Commit), ImageStagingState::Closed);
     }
 
     #[test]

@@ -384,6 +384,14 @@ impl Block {
             _ => self.plain_text(),
         }
     }
+
+    /// How many text units this block has: a table's cells, one for everything else.
+    pub fn cell_text_count(&self) -> usize {
+        match &self.kind {
+            BlockKind::Table(table) => table.cell_count().max(1),
+            _ => 1,
+        }
+    }
 }
 
 /// Built-in starter templates sharing the same strictly-typed `Document` & `StyleSet` engine.
@@ -461,6 +469,16 @@ impl Document {
                 return Err(CoreError::InvalidDocument(
                     "Table dimensions do not match its cells",
                 ));
+            }
+            if let BlockKind::Image(img) = &block.kind
+                && (img.intrinsic.width_px == 0
+                    || img.intrinsic.height_px == 0
+                    || !img.display_width_pt.is_finite()
+                    || !img.display_height_pt.is_finite()
+                    || img.display_width_pt <= 0.0
+                    || img.display_height_pt <= 0.0)
+            {
+                return Err(CoreError::InvalidDocument("Invalid image dimensions"));
             }
         }
         Ok(())
@@ -912,6 +930,7 @@ impl Document {
         block_id: BlockId,
     ) -> Result<Option<(BlockId, usize)>, CoreError> {
         let index = self.index_of(block_id)?;
+        let effective = self.effective_list_kind(index);
         if let BlockKind::Paragraph {
             list_override,
             indent_level,
@@ -922,7 +941,15 @@ impl Document {
                 *indent_level -= 1;
                 return Ok(Some((block_id, 0)));
             }
-            if list_override.is_some_and(ListKind::has_marker) {
+            // Un-bullet on the effective list, not just an override: a style-derived list (the
+            // Body style redefined as bullets) un-bullets first too, via an explicit `None`
+            // override, instead of merging straight into the previous paragraph. Numbering styles
+            // (`CustomStyle`, e.g. Q2) merge as before: they are a flow, not a removable marker.
+            let is_list = matches!(
+                effective,
+                ListKind::Bullet | ListKind::Dash | ListKind::Decimal | ListKind::LowerAlpha
+            );
+            if *list_override != Some(ListKind::None) && is_list {
                 *list_override = Some(ListKind::None);
                 return Ok(Some((block_id, 0)));
             }
@@ -940,6 +967,20 @@ impl Document {
         if matches!(self.blocks[index - 1].kind, BlockKind::Divider) {
             self.blocks.remove(index - 1);
             return Some((self.blocks[index - 1].id, 0));
+        }
+
+        // Two code blocks join seamlessly (appending sources) instead of staying split
+        // mid-selection; a code block joining a paragraph keeps the old rule below.
+        if let BlockKind::Code(prev) = &self.blocks[index - 1].kind
+            && let BlockKind::Code(cur) = &self.blocks[index].kind
+        {
+            let offset = prev.source.len();
+            let source = cur.source.clone();
+            if let BlockKind::Code(prev) = &mut self.blocks[index - 1].kind {
+                prev.source.push_str(&source);
+            }
+            self.blocks.remove(index);
+            return Some((self.blocks[index - 1].id, offset));
         }
 
         let current_runs = match &self.blocks[index].kind {
@@ -1088,8 +1129,11 @@ impl Document {
         match &mut block.kind {
             BlockKind::Paragraph { runs, .. } => {
                 let total: usize = runs.iter().map(|r| r.text.len()).sum();
-                let start = range.start.min(total);
-                let end = range.end.min(total).max(start);
+                // Both ends floor to char boundaries in run coordinates, as the Code/Image/Table
+                // arms below do in theirs: a mid-character range removes the whole characters it
+                // touches instead of a raw byte slice that silently removes nothing.
+                let start = floor_run_boundary(runs, range.start.min(total));
+                let end = floor_run_boundary(runs, range.end.min(total)).max(start);
 
                 let (before, rest) = split_runs_at(runs, start);
                 let (_removed, after) = split_runs_at(&rest, end - start);
@@ -1209,16 +1253,42 @@ impl Document {
             return text[s..e].to_string();
         }
 
-        self.block_ranges(start, end)
-            .into_iter()
-            .map(|(idx, range)| {
-                let text = self.blocks[idx].plain_text();
-                let s = text.floor_char_boundary(range.start);
-                let e = text.floor_char_boundary(range.end);
-                text[s..e].to_string()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        // Slice per text unit (a table contributes one segment per covered cell, from the start
+        // cell's offset / to the end cell's offset): slicing a table's joined plain text by cell
+        // offsets would return empty or shifted text for any multi-cell selection.
+        let mut units: Vec<String> = Vec::new();
+        for (off, block) in self.blocks[s_idx..=e_idx].iter().enumerate() {
+            let idx = s_idx + off;
+            match &block.kind {
+                BlockKind::Table(table) => {
+                    let count = table.cell_count().max(1);
+                    let from = if idx == s_idx { start.cell_idx.min(count - 1) } else { 0 };
+                    let to = if idx == e_idx { end.cell_idx.min(count - 1) } else { count - 1 };
+                    for c in from..=to {
+                        let text = self.blocks[idx].cell_text(c);
+                        let (a, b) = if idx == s_idx && c == from {
+                            (text.floor_char_boundary(start.offset.min(text.len())), text.len())
+                        } else if idx == e_idx && c == to {
+                            (0, text.floor_char_boundary(end.offset.min(text.len())))
+                        } else {
+                            (0, text.len())
+                        };
+                        units.push(text[a..b].to_string());
+                    }
+                }
+                _ => {
+                    let text = block.plain_text();
+                    let a = if idx == s_idx { text.floor_char_boundary(start.offset.min(text.len())) } else { 0 };
+                    let b = if idx == e_idx {
+                        text.floor_char_boundary(end.offset.min(text.len()).max(a))
+                    } else {
+                        text.len()
+                    };
+                    units.push(text[a..b].to_string());
+                }
+            }
+        }
+        units.join("\n")
     }
 
     /// Deletes a continuous `[a..b]` range that may span multiple blocks, merging start and end
@@ -1241,6 +1311,7 @@ impl Document {
                         .unwrap_or(start.offset);
                     return DocPos::cell(s_idx, start.cell_idx, caret);
                 }
+                let mut caret = start.offset;
                 for c in start.cell_idx..=end.cell_idx {
                     let len = self.blocks[s_idx].cell_text(c).len();
                     let r = if c == start.cell_idx {
@@ -1250,9 +1321,12 @@ impl Document {
                     } else {
                         0..len
                     };
-                    let _ = self.replace_table_cell_range(id, c, r, "");
+                    let replaced = self.replace_table_cell_range(id, c, r, "").unwrap_or(start.offset);
+                    if c == start.cell_idx {
+                        caret = replaced;
+                    }
                 }
-                return start;
+                return DocPos::cell(s_idx, start.cell_idx, caret);
             }
             let caret = self
                 .replace_range(id, start.offset..end.offset, "")
@@ -1260,17 +1334,50 @@ impl Document {
             return DocPos::at(s_idx, caret);
         }
 
+        // Truncate the ends per text unit, exactly as the single-block path does: a table end
+        // clears from `offset` through its last covered cell (never a `replace_range` no-op on the
+        // table's joined text, which left the selected cell text behind).
         let s_id = self.blocks[s_idx].id;
         let s_len = self.blocks[s_idx].plain_text().len();
         let s_off = start.offset.min(s_len);
-        let _ = self.replace_range(s_id, s_off..s_len, "");
+        let start_is_table = matches!(self.blocks[s_idx].kind, BlockKind::Table(_));
+        let end_is_table = matches!(self.blocks[e_idx].kind, BlockKind::Table(_));
+        let mut caret = DocPos::at(s_idx, s_off);
+        if start_is_table {
+            let count = self.blocks[s_idx].cell_text_count();
+            let from = start.cell_idx.min(count - 1);
+            for c in from..count {
+                let len = self.blocks[s_idx].cell_text(c).len();
+                let r = if c == from { start.offset.min(len)..len } else { 0..len };
+                let replaced = self.replace_table_cell_range(s_id, c, r, "").unwrap_or(start.offset);
+                if c == from {
+                    caret = DocPos::cell(s_idx, from, replaced);
+                }
+            }
+        } else {
+            let _ = self.replace_range(s_id, s_off..s_len, "");
+        }
 
         let e_id = self.blocks[e_idx].id;
-        let e_off = end.offset.min(self.blocks[e_idx].plain_text().len());
-        let _ = self.replace_range(e_id, 0..e_off, "");
+        if end_is_table {
+            let count = self.blocks[e_idx].cell_text_count();
+            let to = end.cell_idx.min(count - 1);
+            for c in 0..=to {
+                let len = self.blocks[e_idx].cell_text(c).len();
+                let r = if c == to { 0..end.offset.min(len) } else { 0..len };
+                let _ = self.replace_table_cell_range(e_id, c, r, "");
+            }
+        } else {
+            let e_off = end.offset.min(self.blocks[e_idx].plain_text().len());
+            let _ = self.replace_range(e_id, 0..e_off, "");
+        }
 
         if e_idx > s_idx + 1 {
             self.blocks.drain((s_idx + 1)..e_idx);
+        }
+        if start_is_table || end_is_table {
+            // A table never joins into its neighbour; the truncated ends stay separate blocks.
+            return caret;
         }
         match self.join_with_previous(s_idx + 1) {
             Some((_, join_off)) => DocPos::at(s_idx, join_off),
@@ -1431,6 +1538,19 @@ pub fn next_word_boundary(text: &str, offset: usize) -> usize {
     chars
         .peek()
         .map_or(text.len(), |&(rel_idx, _)| clamped + rel_idx)
+}
+
+/// The largest char boundary in run coordinates at or before `offset`.
+fn floor_run_boundary(runs: &[InlineRun], offset: usize) -> usize {
+    let mut cursor = 0usize;
+    for run in runs {
+        let end = cursor + run.text.len();
+        if offset < end {
+            return cursor + run.text.floor_char_boundary(offset - cursor);
+        }
+        cursor = end;
+    }
+    cursor
 }
 
 fn split_runs_at(runs: &[InlineRun], offset: usize) -> (Vec<InlineRun>, Vec<InlineRun>) {
@@ -1700,6 +1820,98 @@ mod tests {
         assert_eq!(caret, DocPos::at(0, 6));
         assert_eq!(doc.blocks.len(), 1);
         assert_eq!(doc.blocks[0].plain_text(), "Alpha delta");
+        Ok(())
+    }
+
+    #[test]
+    fn table_span_extract_and_delete_are_per_cell() -> Result<(), CoreError> {
+        let mut d = Document::new("t", "T", StyleSet::default_presets());
+        let _ = d.push_paragraph("body", "Alpha")?;
+        let t = d.insert_table_after(0, 1, 2, false);
+        let _ = d.replace_table_cell_range(t, 0, 0..0, "cellzero");
+        let _ = d.replace_table_cell_range(t, 1, 0..0, "cellone");
+        let _ = d.push_paragraph("body", "TailPara")?;
+
+        // Extract slices each covered cell from its own offset, never the joined table text.
+        assert_eq!(
+            d.extract_doc_range(DocPos::cell(1, 0, 4), DocPos::cell(1, 1, 4)),
+            "zero\ncell"
+        );
+        assert_eq!(d.extract_doc_range(DocPos::at(0, 2), DocPos::cell(1, 0, 4)), "pha\ncell");
+
+        // Deleting across the table clears the covered cell text and keeps coherent blocks.
+        let mut d2 = d.clone();
+        let caret = d2.delete_doc_range(DocPos::cell(1, 0, 4), DocPos::at(2, 4));
+        assert_eq!(caret, DocPos::cell(1, 0, 4));
+        assert_eq!(d2.blocks[1].cell_text(0), "cell");
+        assert_eq!(d2.blocks[1].cell_text(1), "", "a fully covered cell is cleared");
+        assert_eq!(d2.blocks[2].plain_text(), "Para");
+        assert_eq!(d2.blocks.len(), 3);
+
+        // Paragraph into the middle of the table clears the covered cells too.
+        let mut d3 = d.clone();
+        let _ = d3.delete_doc_range(DocPos::at(0, 2), DocPos::cell(1, 1, 4));
+        assert_eq!(d3.blocks[0].plain_text(), "Al");
+        assert_eq!(d3.blocks[1].cell_text(0), "");
+        assert_eq!(d3.blocks[1].cell_text(1), "one");
+        Ok(())
+    }
+
+    #[test]
+    fn style_list_backspace_unbullets_first_and_code_blocks_join() -> Result<(), CoreError> {
+        // A Body style carrying a list: first Backspace at column 0 un-bullets, second merges.
+        let mut d = Document::new("s", "S", StyleSet::default_presets());
+        d.styles.upsert(StyleDef {
+            list_kind: ListKind::Bullet,
+            ..StyleDef::body()
+        });
+        let _ = d.push_paragraph("body", "one")?;
+        let _ = d.push_paragraph("body", "two")?;
+        let id2 = d.blocks[1].id;
+        assert_eq!(d.merge_with_previous(id2)?, Some((id2, 0)));
+        assert_eq!(d.blocks.len(), 2, "un-bullets before joining");
+        assert_eq!(d.merge_with_previous(id2)?, Some((d.blocks[0].id, 3)));
+        assert_eq!(d.blocks[0].plain_text(), "onetwo");
+
+        // Deleting across two code blocks (and the paragraph between) leaves one code block.
+        let mut d = Document::new("c", "C", StyleSet::default_presets());
+        let _ = d.push_code_block("rust", "AAAA", false)?;
+        let _ = d.push_paragraph("body", "middle")?;
+        let _ = d.push_code_block("rust", "BBBB", false)?;
+        let _ = d.delete_doc_range(DocPos::at(0, 2), DocPos::at(2, 2));
+        assert_eq!(d.blocks.len(), 1);
+        assert_eq!(d.blocks[0].plain_text(), "AABB");
+        Ok(())
+    }
+
+    #[test]
+    fn validate_rejects_bad_image_geometry() -> Result<(), CoreError> {
+        let mut d = Document::new("v", "V", StyleSet::default_presets());
+        let _ = d.push_paragraph("body", "x")?;
+        let good = crate::ImageBlock {
+            asset_id: "f".into(),
+            alt_text: "cap".into(),
+            intrinsic: crate::ImageDimensions { width_px: 10, height_px: 10 },
+            display_width_pt: 10.0,
+            display_height_pt: 10.0,
+            visual: Default::default(),
+            align: Default::default(),
+        };
+        type MutCase = (&'static str, fn(&mut crate::ImageBlock));
+        let cases: [MutCase; 3] = [
+            ("zero intrinsic", |i| i.intrinsic.width_px = 0),
+            ("NaN display width", |i| i.display_width_pt = f32::NAN),
+            ("negative display height", |i| i.display_height_pt = -5.0),
+        ];
+        for (name, mutate) in cases {
+            let mut bad = good.clone();
+            mutate(&mut bad);
+            let mut doc = d.clone();
+            doc.insert_image_after(0, bad);
+            assert!(doc.validate_for_editing().is_err(), "case: {name}");
+        }
+        d.insert_image_after(0, good);
+        assert!(d.validate_for_editing().is_ok());
         Ok(())
     }
 

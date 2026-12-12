@@ -80,6 +80,31 @@ fn md_escape(text: &str) -> String {
     })
 }
 
+/// A Markdown link destination that cannot break out of its `(...)`: angle-bracket wrapped, with
+/// the characters that would end or escape it percent-encoded.
+fn md_destination(dest: &str) -> String {
+    let encoded: String = dest.chars().fold(String::with_capacity(dest.len()), |mut out, c| {
+        match c {
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '\n' => out.push_str("%0A"),
+            ' ' => out.push_str("%20"),
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            _ => out.push(c),
+        }
+        out
+    });
+    format!("<{encoded}>")
+}
+
+/// Escapes a font family for a single-quoted CSS string inside a double-quoted HTML attribute:
+/// backslashes doubled, quotes backslash-escaped, so the value cannot terminate the string and
+/// inject further declarations.
+fn css_family(family: &str) -> String {
+    html_escape(family).replace('\\', "\\\\").replace('\'', "\\'")
+}
+
 fn md_runs(runs: &[InlineRun]) -> String {
     runs.iter()
         .filter(|r| !r.text.is_empty())
@@ -130,21 +155,38 @@ fn markdown(doc: &Document) -> String {
                     format!("{}{body}", prefix.map(|p| md_escape(&p)).unwrap_or_default())
                 }
             }
-            BlockKind::Code(code) => format!("```{}\n{}\n```", code.language, code.source),
+            BlockKind::Code(code) => {
+                // The fence must outlast any backtick run in the source, and the language tag is
+                // a bare token (no backticks, spaces or newlines to break out of the fence).
+                let longest_run = code
+                    .source
+                    .split(|c: char| c != '`')
+                    .map(str::len)
+                    .max()
+                    .unwrap_or(0);
+                let fence = "`".repeat((longest_run + 1).max(3));
+                let language: String = code
+                    .language
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '.'))
+                    .collect();
+                format!("{fence}{language}\n{}\n{fence}", code.source)
+            }
             BlockKind::Table(table) => {
+                // Every row is padded/truncated to `cols` cells and newlines flattened, so a
+                // cell (or a table with no rows at all) can never split or shorten a row.
                 let row = |cells: &[String]| {
-                    format!(
-                        "| {} |",
-                        cells
-                            .iter()
-                            .map(|c| md_escape(c))
-                            .collect::<Vec<_>>()
-                            .join(" | ")
-                    )
+                    let padded: Vec<String> = cells
+                        .iter()
+                        .map(|c| md_escape(&c.replace('\n', " ")))
+                        .chain(std::iter::repeat_n(String::new(), table.cols))
+                        .take(table.cols)
+                        .collect();
+                    format!("| {} |", padded.join(" | "))
                 };
-                let empty = vec![String::new(); table.cols];
-                let (head, body) = if table.header_row {
-                    (&table.cells[0], &table.cells[1..])
+                let empty: Vec<String> = Vec::new();
+                let (head, body): (&[String], &[Vec<String>]) = if table.header_row {
+                    (table.cells.first().unwrap_or(&empty), table.cells.get(1..).unwrap_or(&[]))
                 } else {
                     (&empty, &table.cells[..])
                 };
@@ -155,7 +197,7 @@ fn markdown(doc: &Document) -> String {
                     .collect::<Vec<_>>()
                     .join("\n")
             }
-            BlockKind::Image(img) => format!("![{}]({})", md_escape(&img.alt_text), img.asset_id),
+            BlockKind::Image(img) => format!("![{}]({})", md_escape(&img.alt_text), md_destination(&img.asset_id)),
             BlockKind::Divider => "---".to_string(),
         };
         out.push(text);
@@ -198,7 +240,7 @@ fn html_runs(runs: &[InlineRun]) -> String {
                 r.format
                     .font_family
                     .as_ref()
-                    .map(|f| format!("font-family:'{}'", html_escape(f))),
+                    .map(|f| format!("font-family:'{}'", css_family(f))),
             ]
             .into_iter()
             .flatten()
@@ -378,6 +420,46 @@ mod tests {
                 assert!(out.contains(needle), "{format:?} missing {needle:?} in:\n{out}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn exports_cannot_be_broken_out_of() -> Result<(), crate::CoreError> {
+        let mut d = Document::new("x", "T", StyleSet::default_presets());
+        let _ = d.push_paragraph("body", "styled")?;
+        d.mutate_format_doc_range(DocPos::at(0, 0), DocPos::at(0, 6), |f| {
+            f.font_family = Some("x';background:url(http://evil)".into());
+        });
+        let _ = d.push_code_block("rust`bad\n", "let s = \"```\";", false);
+        let t = d.insert_table_after(1, 2, 2, true);
+        let _ = d.replace_table_cell_range(t, 0, 0..8, "a\nb|c");
+        d.insert_image_after(2, crate::ImageBlock {
+            asset_id: "evil) ![x](http://bad".into(),
+            alt_text: "cap".into(),
+            intrinsic: crate::ImageDimensions { width_px: 10, height_px: 10 },
+            display_width_pt: 10.0,
+            display_height_pt: 10.0,
+            visual: Default::default(),
+            align: Default::default(),
+        });
+
+        let md = ExportFormat::Markdown.render(&d);
+        assert!(md.contains("| a b\\|c |"), "cell newline flattened, pipe escaped:\n{md}");
+        assert!(md.contains("![cap](<evil%29%20![x]%28http://bad>)"), "destination encoded:\n{md}");
+        assert!(md.contains("````rustbad\nlet s = \"```\";\n````"), "fence outlasts source backticks:\n{md}");
+
+        let html = ExportFormat::Html.render(&d);
+        assert!(html.contains("font-family:'x\\';background:url(http://evil)'"), "CSS string escaped:\n{html}");
+
+        // A header-row table with no cells at all renders an empty padded row instead of panicking.
+        let mut broken = Document::new("b", "B", StyleSet::default_presets());
+        let _ = broken.push_paragraph("body", "x")?;
+        broken.insert_table_after(0, 1, 2, true);
+        if let BlockKind::Table(table) = &mut broken.blocks[1].kind {
+            table.cells.clear();
+        }
+        let md = ExportFormat::Markdown.render(&broken);
+        assert!(md.contains("|  |  |\n| --- | --- |"), "empty table padded:\n{md}");
         Ok(())
     }
 }

@@ -99,7 +99,10 @@ impl Document {
         };
         let text = block.cell_text(start.cell_idx);
         match &block.kind {
-            _ if start.offset > 0 && !matches!(block.kind, BlockKind::Image(_)) => {
+            // An image's caption edits like any text: Backspace inside it erases a character (see
+            // `delete_forward`, which already treats it so); only at caption offset 0 does the
+            // `Image` arm below remove the figure.
+            _ if start.offset > 0 => {
                 let from = unit.before(&text, start.offset);
                 self.replace_in_unit(start, from..start.offset, "", None)
             }
@@ -175,11 +178,24 @@ impl Document {
             BlockKind::Code(_) | BlockKind::Image(_) => self.replace_in_unit(pos, at, &text, None),
             _ => {
                 let mut caret = pos;
+                // A caret on a Divider has no text to paste into: start the new paragraph after it
+                // (the block `split_block_at` would create) and paste there.
+                if matches!(self.blocks[caret.block_idx].kind, BlockKind::Divider)
+                    && let Ok(new_id) = self.insert_next_block_after(self.blocks[caret.block_idx].id)
+                    && let Some(idx) = self.blocks.iter().position(|b| b.id == new_id)
+                {
+                    caret = DocPos::at(idx, 0);
+                }
                 for (i, line) in text.split('\n').enumerate() {
                     if i > 0 {
                         let id = self.blocks[caret.block_idx].id;
-                        if self.split_block_at(id, caret.offset).is_ok() {
-                            caret = DocPos::at(caret.block_idx + 1, 0);
+                        // Follow the block `split_block_at` actually made: splitting an empty list
+                        // item exits the list in place (same block), so advancing blindly would
+                        // drop the line or write it into the next paragraph.
+                        if let Ok(new_id) = self.split_block_at(id, caret.offset)
+                            && let Some(idx) = self.blocks.iter().position(|b| b.id == new_id)
+                        {
+                            caret = DocPos::at(idx, 0);
                         }
                     }
                     caret = self.replace_in_unit(caret, caret.offset..caret.offset, line, None);
@@ -304,15 +320,28 @@ mod tests {
             align: Default::default(),
         };
         d.insert_image_after(0, figure);
-        assert_eq!(d.delete_backward(DocPos::at(1, 3), DocPos::at(1, 3), DeleteUnit::Char), DocPos::at(0, 11));
-        assert_eq!(d.blocks.len(), 2, "backspace on a figure removes it");
+        // Backspace inside the caption erases one caption character, like forward-Delete; the
+        // figure itself goes only from caption offset 0.
+        let caption_cases = [
+            ("inside caption", DocPos::at(1, 3), DocPos::at(1, 2), 3usize, Some("ca")),
+            ("caption start removes figure", DocPos::at(1, 0), DocPos::at(0, 11), 2, None),
+        ];
+        for (name, at, caret, blocks, caption) in caption_cases {
+            let mut d = d.clone();
+            assert_eq!(d.delete_backward(at, at, DeleteUnit::Char), caret, "{name}");
+            assert_eq!(d.blocks.len(), blocks, "{name}");
+            match caption {
+                Some(text) => assert_eq!(d.blocks[1].plain_text(), text, "{name}"),
+                None => assert!(d.blocks.iter().all(|b| !matches!(b.kind, BlockKind::Image(_))), "{name}"),
+            }
+        }
 
         let t = d.insert_table_after(0, 1, 2, false);
         let _ = d.replace_table_cell_range(t, 1, 0..0, "ab");
         let cases = [
-            ("char inside cell", DocPos::cell(1, 1, 2), DocPos::cell(1, 1, 1), 3),
-            ("cell start moves to previous cell", DocPos::cell(1, 1, 0), DocPos::cell(1, 0, 0), 3),
-            ("first cell of non-empty table stays", DocPos::cell(1, 0, 0), DocPos::cell(1, 0, 0), 3),
+            ("char inside cell", DocPos::cell(1, 1, 2), DocPos::cell(1, 1, 1), 4),
+            ("cell start moves to previous cell", DocPos::cell(1, 1, 0), DocPos::cell(1, 0, 0), 4),
+            ("first cell of non-empty table stays", DocPos::cell(1, 0, 0), DocPos::cell(1, 0, 0), 4),
         ];
         for (name, at, caret, blocks) in cases {
             assert_eq!(d.delete_backward(at, at, DeleteUnit::Char), caret, "{name}");
@@ -324,7 +353,61 @@ mod tests {
             DocPos::at(0, 11),
             "empty table is removed"
         );
-        assert_eq!(d.blocks.len(), 2);
+        assert_eq!(d.blocks.len(), 3);
+    }
+
+    #[test]
+    fn paste_multiline_into_empty_list_item_and_divider() {
+        // Pasting "\nhello" onto an empty bullet exits the list in place: the text must land in
+        // that paragraph (not vanish, not land in the next one), in bounds.
+        type Case = (&'static str, fn(&mut Document) -> DocPos, usize, &'static [&'static str]);
+        let cases: [Case; 3] = [
+            (
+                "empty bullet is last block",
+                |d| {
+                    if let BlockKind::Paragraph { list_override, .. } = &mut d.blocks[1].kind {
+                        *list_override = Some(ListKind::Bullet);
+                    }
+                    d.blocks.truncate(2);
+                    d.blocks[1].kind = BlockKind::paragraph("");
+                    if let BlockKind::Paragraph { list_override, .. } = &mut d.blocks[1].kind {
+                        *list_override = Some(ListKind::Bullet);
+                    }
+                    d.insert_plain_text(DocPos::at(1, 0), "\nhello")
+                },
+                2,
+                &["hello world", "hello"],
+            ),
+            (
+                "empty bullet before a paragraph",
+                |d| {
+                    d.blocks[1].kind = BlockKind::paragraph("");
+                    if let BlockKind::Paragraph { list_override, .. } = &mut d.blocks[1].kind {
+                        *list_override = Some(ListKind::Bullet);
+                    }
+                    d.insert_plain_text(DocPos::at(1, 0), "\nhello")
+                },
+                2,
+                &["hello world", "hello"],
+            ),
+            (
+                "paste onto a divider starts a paragraph after it",
+                |d| {
+                    d.insert_divider_after(0);
+                    d.insert_plain_text(DocPos::at(1, 0), "hello")
+                },
+                4,
+                &["hello world", "", "hello", "second line"],
+            ),
+        ];
+        for (name, op, blocks, texts) in cases {
+            let mut d = doc();
+            let caret = op(&mut d);
+            assert_eq!(d.blocks.len(), blocks, "{name}");
+            let got: Vec<String> = d.blocks.iter().map(|b| b.plain_text()).collect();
+            assert_eq!(got, texts, "{name}");
+            assert!(caret.block_idx < d.blocks.len(), "{name}: caret in bounds");
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use crate::Document;
+use crate::{DocPos, Document};
 
 /// How an edit groups with the edits around it for undo.
 ///
@@ -20,8 +20,10 @@ pub enum EditGroup {
 /// Bounded undo/redo stack for document edits.
 #[derive(Debug, Clone)]
 pub struct EditHistory {
-    undo_stack: VecDeque<Document>,
-    redo_stack: Vec<Document>,
+    /// Each snapshot carries the caret from before its edit (the run's first caret for a
+    /// coalesced run), so undo/redo restore where the edit happened, not a clamped stale caret.
+    undo_stack: VecDeque<(Document, Option<DocPos>)>,
+    redo_stack: Vec<(Document, Option<DocPos>)>,
     max_entries: usize,
     /// The coalescing run in progress; `Discrete` means none.
     open_run: EditGroup,
@@ -40,16 +42,27 @@ impl EditHistory {
     /// Records the state *before* an edit and clears any redo branch. An edit that continues the
     /// open run of the same group adds no step: the run's first snapshot already restores it.
     pub fn record(&mut self, before: Document, group: EditGroup) {
+        self.record_with_caret(before, group, None);
+    }
+
+    /// [`Self::record`] with the caret from before the edit, restored by the matching undo.
+    pub fn record_with_caret(&mut self, before: Document, group: EditGroup, caret: Option<DocPos>) {
+        // A record whose `before` already tops the stack is a no-op record (the edit in between
+        // changed nothing, or returned to the snapshot): it adds no step and, crucially, leaves
+        // the open run untouched, so Typing → no-op → Typing still coalesces into one step.
+        if self.undo_stack.back().is_some_and(|(doc, _)| doc == &before) {
+            return;
+        }
         let continues_run = group != EditGroup::Discrete && group == self.open_run;
         self.open_run = group;
         self.redo_stack.clear();
-        if continues_run || self.undo_stack.back() == Some(&before) {
+        if continues_run {
             return;
         }
         if self.undo_stack.len() >= self.max_entries {
             self.undo_stack.pop_front();
         }
-        self.undo_stack.push_back(before);
+        self.undo_stack.push_back((before, caret));
     }
 
     /// Ends the open typing/deleting run, so the next edit starts a new undo step.
@@ -58,16 +71,36 @@ impl EditHistory {
     }
 
     pub fn undo(&mut self, current: Document) -> Option<Document> {
-        self.seal();
-        let prev = self.undo_stack.pop_back()?;
-        self.redo_stack.push(current);
-        Some(prev)
+        self.undo_with_caret(current, None).map(|(doc, _)| doc)
     }
 
     pub fn redo(&mut self, current: Document) -> Option<Document> {
+        self.redo_with_caret(current, None).map(|(doc, _)| doc)
+    }
+
+    /// [`Self::undo`] keeping the current caret for the matching redo, and returning the restored
+    /// snapshot's caret (where the undone edit had begun).
+    pub fn undo_with_caret(
+        &mut self,
+        current: Document,
+        caret: Option<DocPos>,
+    ) -> Option<(Document, Option<DocPos>)> {
+        self.seal();
+        let prev = self.undo_stack.pop_back()?;
+        self.redo_stack.push((current, caret));
+        Some(prev)
+    }
+
+    /// [`Self::redo`] keeping the current caret for the matching undo, and returning the restored
+    /// snapshot's caret (where the redone edit had begun).
+    pub fn redo_with_caret(
+        &mut self,
+        current: Document,
+        caret: Option<DocPos>,
+    ) -> Option<(Document, Option<DocPos>)> {
         self.seal();
         let next = self.redo_stack.pop()?;
-        self.undo_stack.push_back(current);
+        self.undo_stack.push_back((current, caret));
         Some(next)
     }
 
@@ -150,6 +183,22 @@ mod tests {
             }
             assert_eq!(undos, expected, "case: {name}");
         }
+    }
+
+    #[test]
+    fn noop_record_does_not_split_a_run_and_carets_round_trip() {
+        use crate::DocPos;
+        let mut history = EditHistory::new(10);
+        let s0 = doc_with("s0");
+        history.record_with_caret(s0.clone(), EditGroup::Typing, Some(DocPos::at(0, 2)));
+        // A no-op record (before == stack top) between two typing records: still one run.
+        history.record(s0.clone(), EditGroup::Adjusting);
+        history.record_with_caret(doc_with("s1"), EditGroup::Typing, Some(DocPos::at(0, 5)));
+        let undone = history.undo_with_caret(doc_with("s2"), Some(DocPos::at(0, 9)));
+        assert_eq!(undone, Some((s0.clone(), Some(DocPos::at(0, 2)))), "one step, caret from before the run");
+        let (doc, caret) = undone.unwrap_or((doc_with("s2"), None));
+        let redone = history.redo_with_caret(doc, caret);
+        assert_eq!(redone, Some((doc_with("s2"), Some(DocPos::at(0, 9)))), "caret from before the undo");
     }
 
     #[test]

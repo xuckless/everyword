@@ -50,13 +50,16 @@ pub fn highlight_code_line(line: &str) -> Vec<(Range<usize>, SyntaxKind)> {
     let mut i = 0usize;
 
     while i < len {
-        // Line comment (`//` or `#`)
+        // Line comment (`//` or `#`): only outside a string — a `#` inside quotes is text, not a
+        // comment opener (the string arm below consumes quoted spans whole, `#` included).
         if (i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/') || bytes[i] == b'#' {
             push_span(&mut out, i..len, SyntaxKind::Comment);
             break;
         }
-        // String literal
-        if bytes[i] == b'"' {
+        // String or char literal (`"` or `'`, backslash-escaped): consumed whole so a comment
+        // marker or keyword inside one is never classified separately.
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
             let start = i;
             i += 1;
             while i < len {
@@ -64,7 +67,7 @@ pub fn highlight_code_line(line: &str) -> Vec<(Range<usize>, SyntaxKind)> {
                     i += 2;
                     continue;
                 }
-                if bytes[i] == b'"' {
+                if bytes[i] == quote {
                     i += 1;
                     break;
                 }
@@ -133,5 +136,25 @@ mod tests {
         assert!(spans.iter().any(|(r, k)| &line[r.clone()] == "u32" && *k == SyntaxKind::Type));
         assert!(spans.iter().any(|(r, k)| &line[r.clone()] == "42" && *k == SyntaxKind::Number));
         assert!(spans.iter().any(|(r, k)| &line[r.clone()] == "// sum" && *k == SyntaxKind::Comment));
+
+        // A `#` inside a string is text, not a comment opener; char literals are strings too.
+        let cases = [
+            ("x = '# not a comment'", "'# not a comment'", SyntaxKind::String),
+            ("let y = '#';", "'#'", SyntaxKind::String),
+            ("let c = 'a'; // done", "'a'", SyntaxKind::String),
+        ];
+        for (src, needle, kind) in cases {
+            let spans = highlight_code_line(src);
+            assert_eq!(spans.iter().map(|(r, _)| r.len()).sum::<usize>(), src.len(), "{src}");
+            assert!(
+                spans.iter().any(|(r, k)| &src[r.clone()] == needle && *k == kind),
+                "{src:?} missing {needle:?} as {kind:?}: {:?}",
+                spans.iter().map(|(r, k)| (&src[r.clone()], k)).collect::<Vec<_>>()
+            );
+            assert!(
+                !spans.iter().any(|(r, k)| *k == SyntaxKind::Comment && src[r.clone()].contains('#') && !src[r.clone()].starts_with("//")),
+                "{src:?} misclassified a quoted # as comment"
+            );
+        }
     }
 }

@@ -70,31 +70,49 @@ pub fn replace_match(doc: &mut Document, m: FindMatch, replacement: &str) -> Doc
     DocPos::cell(m.start.block_idx, m.start.cell_idx, caret.unwrap_or(m.start.offset))
 }
 
+/// Full case folding of one char: every char of its lowercase mapping (`İ` folds to `i` plus a
+/// combining dot, final sigma `ς` to `σ`), so a folded needle and haystack compare char for char
+/// at full length instead of truncating each fold to its first char.
+fn folded(chars: impl Iterator<Item = char>, match_case: bool) -> Vec<char> {
+    if match_case {
+        return chars.collect();
+    }
+    chars
+        .flat_map(|c| c.to_lowercase().collect::<Vec<_>>())
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+        .collect()
+}
+
 fn find_in_text(text: &str, query: &str, options: FindOptions) -> Vec<std::ops::Range<usize>> {
-    let fold = |c: char| -> char {
-        if options.match_case {
-            c
-        } else {
-            c.to_lowercase().next().unwrap_or(c)
+    let needle = folded(query.chars(), options.match_case);
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    // Folded haystack chars with the byte offset of the original char each came from.
+    let mut hay: Vec<char> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    for (byte, ch) in text.char_indices() {
+        for f in folded(std::iter::once(ch), options.match_case) {
+            hay.push(f);
+            starts.push(byte);
         }
-    };
-    let needle: Vec<char> = query.chars().map(fold).collect();
-    let hay: Vec<(usize, char)> = text.char_indices().collect();
+    }
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    // A word boundary is required only beside a word char of the query itself: searching for
+    // "cat." must match in "cat.x" (the '.' needs no boundary), and ".cat" likewise before it.
+    let left_needs = needle.first().is_some_and(|c| is_word(*c));
+    let right_needs = needle.last().is_some_and(|c| is_word(*c));
     let mut out = Vec::new();
     let mut i = 0;
     while i + needle.len() <= hay.len() {
-        let hit = hay[i..i + needle.len()]
-            .iter()
-            .zip(&needle)
-            .all(|(&(_, h), &n)| fold(h) == n);
+        let hit = hay[i..i + needle.len()] == needle[..];
         let end_i = i + needle.len();
         let bounded = !options.whole_words
-            || (i.checked_sub(1).is_none_or(|p| !is_word(hay[p].1))
-                && hay.get(end_i).is_none_or(|&(_, c)| !is_word(c)));
+            || ((!left_needs || i.checked_sub(1).is_none_or(|p| !is_word(hay[p])))
+                && (!right_needs || hay.get(end_i).is_none_or(|c| !is_word(*c))));
         if hit && bounded {
-            let end = hay.get(end_i).map_or(text.len(), |&(b, _)| b);
-            out.push(hay[i].0..end);
+            let end = starts.get(end_i).copied().unwrap_or(text.len());
+            out.push(starts[i]..end);
             i = end_i;
         } else {
             i += 1;
@@ -183,6 +201,28 @@ mod tests {
                 .collect();
             assert_eq!(got, expected, "case: {name}");
         }
+    }
+
+    #[test]
+    fn folding_is_full_length_and_whole_word_edges_follow_the_query() {
+        let mut d = Document::new("s", "S", StyleSet::default_presets());
+        let _ = d.push_paragraph("body", "i İ i\u{307} plain Σς cat.x");
+        let ci = FindOptions::default();
+        let hits = |q: &str, o: FindOptions| {
+            find_all(&d, q, o)
+                .iter()
+                .map(|m| (m.start.offset, m.end.offset))
+                .collect::<Vec<_>>()
+        };
+        // `İ` folds to `i` + combining dot: it matches the two-char sequence only, and the full
+        // byte range, never the bare ASCII `i` or a partial range.
+        assert_eq!(hits("İ", ci), vec![(2, 4), (5, 8)], "İ full fold");
+        // Σ folds to σ and final sigma ς folds to σ too: both match, whole ranges.
+        assert_eq!(hits("Σ", ci), vec![(15, 17), (17, 19)], "sigma fold");
+        // Whole words beside punctuation: the query's '.' edge needs no boundary after it.
+        let ww = FindOptions { match_case: false, whole_words: true };
+        assert_eq!(hits("cat.", ww), vec![(20, 24)], "punctuation edge");
+        assert_eq!(hits("cat", ww), vec![(20, 23)], "the dot is a word boundary for a word query");
     }
 
     #[test]
