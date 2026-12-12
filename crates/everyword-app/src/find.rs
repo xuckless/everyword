@@ -99,6 +99,12 @@ impl EditorShell {
     }
 
     pub(crate) fn step_find(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Edit ▸ Find Next/Previous with the bar closed opens it (selecting the first match)
+        // instead of silently doing nothing while the menu item looks enabled.
+        if matches!(self.find, FindState::Closed) {
+            self.open_find(window, cx);
+            return;
+        }
         if let FindState::Open { matches, current: Some(i) } = &mut self.find {
             let n = matches.len();
             *i = if forward { (*i + 1) % n } else { (*i + n - 1) % n };
@@ -132,6 +138,7 @@ impl EditorShell {
         });
         self.clamp_selection(window, cx);
         self.refresh_find();
+        self.select_current_match(window, cx);
         cx.notify();
     }
 

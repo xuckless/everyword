@@ -224,9 +224,11 @@ fn bullet_lists_table_cells_headers_and_image_staging_end_to_end(cx: &mut TestAp
     });
 
     // 3. Click into Page 1's 3-column Header Left cell and type live header text
+    // Click near the cell's right edge: the caret lands nearest the click (past the short
+    // existing text), so typing appends — the behavior this step exercises.
     let hdr_pt = shell.read_with(vcx, |s, _| {
         let cell = s.doc_layout().pages[0].header_cells[0];
-        point(cell.origin.x + px(10.), cell.origin.y + px(8.))
+        point(cell.origin.x + cell.size.width - px(10.), cell.origin.y + px(8.))
     });
     vcx.simulate_click(hdr_pt, Modifiers::none());
     vcx.simulate_input(" — Lab");
@@ -445,6 +447,45 @@ fn find_and_replace_workflow(cx: &mut TestAppContext) {
     vcx.update(|window, cx| shell.update(cx, |s, cx| s.set_caret_for_test(DocPos::at(1, 7), window, cx)));
     vcx.simulate_input("!");
     assert_eq!(texts(vcx)[1], "dog nap!", "after Escape typing goes to the page");
+}
+
+/// Clipboard actions while editing a header/footer cell must target the band (paste) or be inert
+/// (cut/copy) — never act on the stale body selection behind the header.
+#[parallax::gpui::test]
+fn band_editing_isolates_clipboard_actions(cx: &mut TestAppContext) {
+    let mut doc = Document::new("b", "Band", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "body text here");
+    doc.header_footer.header.left = "Author".to_string();
+    let (shell, vcx) = setup_editor(cx, doc);
+
+    // Select some body text, then click into the header cell.
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.set_caret_for_test(DocPos::at(0, 0), window, cx);
+        });
+    });
+    vcx.dispatch_action(SelectAll);
+    let hdr_pt = shell.read_with(vcx, |s, _| {
+        let cell = s.doc_layout().pages[0].header_cells[0];
+        point(cell.origin.x + cell.size.width - px(10.), cell.origin.y + px(8.))
+    });
+    vcx.simulate_click(hdr_pt, Modifiers::none());
+
+    // Paste goes into the header at its caret; the body is untouched.
+    vcx.write_to_clipboard(parallax::gpui::ClipboardItem::new_string(" — Lab\n2026".to_string()));
+    vcx.dispatch_action(PasteClipboard);
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.document().header_footer.header.left, "Author — Lab2026");
+        assert_eq!(s.document().blocks[0].plain_text(), "body text here");
+        assert_eq!(s.selection().0, DocPos::at(0, 0), "body selection not consumed by band paste");
+    });
+
+    // Cut in the band is inert: it must not delete the body selection.
+    vcx.dispatch_action(everyword_app::CutSelection);
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.document().blocks[0].plain_text(), "body text here");
+        assert_eq!(s.document().header_footer.header.left, "Author — Lab2026");
+    });
 }
 
 /// Debug builds open Parallax's layout inspector with Ctrl+Shift+I (Cmd+Shift+I on macOS) even

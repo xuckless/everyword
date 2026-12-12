@@ -138,6 +138,7 @@ impl EditorShell {
             .document
             .title
             .replace(|c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c), "-");
+        let title = if title.trim_matches('-').is_empty() { "Untitled".to_string() } else { title };
         let file = match export {
             Export::Document => match Vault::document_bytes(&self.document) {
                 Ok(bytes) => native::SaveFile::new(format!("{title}.ewd.json"), bytes)

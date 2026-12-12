@@ -241,6 +241,17 @@ impl BandSlot {
             Self::FooterRight => Self::FooterLeft,
         }
     }
+
+    fn prev_in_band(self) -> Self {
+        match self {
+            Self::HeaderLeft => Self::HeaderRight,
+            Self::HeaderCenter => Self::HeaderLeft,
+            Self::HeaderRight => Self::HeaderCenter,
+            Self::FooterLeft => Self::FooterRight,
+            Self::FooterCenter => Self::FooterLeft,
+            Self::FooterRight => Self::FooterCenter,
+        }
+    }
 }
 
 /// Explicit focus target inside the document canvas (`Body` flow vs 3-column `Band` cell).
@@ -487,11 +498,12 @@ impl EditorShell {
             window,
             |this, field, event: &TextFieldEvent, window, cx| match event {
                 TextFieldEvent::Change => {
+                    // An emptied title is a real state (the field's placeholder says "Untitled"):
+                    // clearing it must clear the document and window titles too, not silently
+                    // revert on the next sync.
                     let t = field.read(cx).text().to_string();
-                    if !t.trim().is_empty() {
-                        window.set_window_title(&t);
-                        this.edit(EditGroup::Typing, cx, |d| d.title = t);
-                    }
+                    window.set_window_title(if t.trim().is_empty() { "everyword" } else { &t });
+                    this.edit(EditGroup::Typing, cx, |d| d.title = t);
                 }
                 TextFieldEvent::Submit => {
                     this.history.seal();
@@ -1291,12 +1303,17 @@ impl EditorShell {
     ) -> Range<usize> {
         let marked = self.marked_range.clone();
         if let EditTarget::Band { slot, .. } = self.edit_target {
-            let text = self.band_text(slot);
+            let text = self.band_text(slot).to_string();
             let caret = text.floor_char_boundary(self.band_caret.min(text.len()));
-            let range = range_utf16
-                .map(|u| utf16_range_to_utf8(text, u))
+            // Clamp like the body path does in core: a stale marked range (text shortened by an
+            // undo) must degrade to the clamped span, never panic in `replace_range`.
+            let raw = range_utf16
+                .map(|u| utf16_range_to_utf8(&text, u))
                 .or(marked)
                 .unwrap_or(caret..caret);
+            let start = text.floor_char_boundary(raw.start.min(text.len()));
+            let end = text.floor_char_boundary(raw.end.min(text.len()).max(start));
+            let range = start..end;
             self.edit(EditGroup::Typing, cx, |d| {
                 band_text_mut(d, slot).replace_range(range.clone(), new_text);
             });
@@ -1321,6 +1338,102 @@ impl EditorShell {
         });
         self.sel_head = at;
         at.offset..caret.offset
+    }
+
+    /// Whether the header/footer band owns the keyboard and clipboard right now.
+    fn editing_band(&self) -> bool {
+        matches!(self.edit_target, EditTarget::Band { .. })
+    }
+
+    /// Whether one of the shell's own text fields (document title, find, replace) has focus:
+    /// document-level shortcuts (Select All, paste, undo...) must not fire into the body then.
+    fn in_text_field(&self, window: &mut Window, cx: &App) -> bool {
+        let Some(focused) = window.focused(cx) else {
+            return false;
+        };
+        [&self.title_field, &self.find_field, &self.replace_field]
+            .iter()
+            .any(|field| field.read(cx).focus_handle(cx) == focused)
+    }
+
+    /// The band cell's bounds, column and alignment for `slot` on `page_idx` (mirrors the paint
+    /// geometry in `editor::paint_band_cells`).
+    fn band_cell(&self, page_idx: usize, slot: BandSlot) -> Option<(Bounds<Pixels>, usize, TextAlign)> {
+        let page = self.doc_layout.pages.get(page_idx)?;
+        let (col, align) = match slot {
+            BandSlot::HeaderLeft | BandSlot::FooterLeft => (0, TextAlign::Left),
+            BandSlot::HeaderCenter | BandSlot::FooterCenter => (1, TextAlign::Center),
+            BandSlot::HeaderRight | BandSlot::FooterRight => (2, TextAlign::Right),
+        };
+        let cell = match slot {
+            BandSlot::HeaderLeft | BandSlot::HeaderCenter | BandSlot::HeaderRight => page.header_cells[col],
+            BandSlot::FooterLeft | BandSlot::FooterCenter | BandSlot::FooterRight => page.footer_cells[col],
+        };
+        Some((cell, col, align))
+    }
+
+    /// Shapes `text` as the band paint does (12.5px sans at the layout scale).
+    fn shaped_band_line(&self, text: &str, window: &mut Window) -> std::sync::Arc<parallax::gpui::ShapedLine> {
+        let font_size = px((12.5 * self.doc_layout.scale).max(9.0));
+        let runs = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![parallax::gpui::TextRun {
+                len: text.len(),
+                font: parallax::gpui::Font {
+                    family: self.fonts.sans.clone(),
+                    weight: GpuiFontWeight::NORMAL,
+                    style: Default::default(),
+                    ..Default::default()
+                },
+                color: rgb(ChromeColors::PAPER_INK2).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }]
+        };
+        std::sync::Arc::new(window.text_system().shape_line(SharedString::from(text.to_string()), font_size, &runs, None))
+    }
+
+    /// Where band text starts inside its cell, and the inner width (the paint's geometry).
+    fn band_base_x(cell: Bounds<Pixels>, align: TextAlign, line_width: Pixels) -> Pixels {
+        let inner_x = cell.origin.x + px(4.);
+        let inner_w = (cell.size.width - px(8.)).max(px(10.));
+        match align {
+            TextAlign::Left | TextAlign::Justify => inner_x,
+            TextAlign::Center => inner_x + (inner_w - line_width) * 0.5,
+            TextAlign::Right => inner_x + (inner_w - line_width),
+        }
+    }
+
+    /// The byte offset in the band cell nearest `point` (where a click puts the caret).
+    fn band_offset_for_point(&self, page_idx: usize, slot: BandSlot, point: Point<Pixels>, window: &mut Window) -> usize {
+        let text = self.band_text(slot).to_string();
+        let Some((cell, _, align)) = self.band_cell(page_idx, slot) else {
+            return text.len();
+        };
+        let line = self.shaped_band_line(&text, window);
+        let base_x = Self::band_base_x(cell, align, line.width);
+        let idx = line.closest_index_for_x(point.x - base_x).min(text.len());
+        text.floor_char_boundary(idx)
+    }
+
+    /// The caret rect for byte `offset` in a band cell (the IME candidate window anchors here).
+    fn band_caret_bounds(
+        &self,
+        page_idx: usize,
+        slot: BandSlot,
+        offset: usize,
+        window: &mut Window,
+    ) -> Option<Bounds<Pixels>> {
+        let (cell, _, align) = self.band_cell(page_idx, slot)?;
+        let text = self.band_text(slot).to_string();
+        let line = self.shaped_band_line(&text, window);
+        let lh = px((12.5 * self.doc_layout.scale).max(9.0) * 1.3);
+        let base_x = Self::band_base_x(cell, align, line.width);
+        let x = base_x + line.x_for_index(text.floor_char_boundary(offset.min(text.len())));
+        let y = cell.origin.y + (cell.size.height - lh) * 0.5;
+        Some(Bounds::new(point(x, y), size(px(2.), lh)))
     }
 
     fn active_unit_text(&self) -> String {
@@ -1349,7 +1462,8 @@ impl EditorShell {
         self.marked_range = None;
         if let Some((page_idx, slot)) = self.doc_layout.band_slot_for_point(event.position) {
             self.edit_target = EditTarget::Band { page_idx, slot };
-            self.band_caret = self.band_text(slot).len();
+            // The caret lands where the click fell in the cell, not always at its end.
+            self.band_caret = self.band_offset_for_point(page_idx, slot, event.position, window);
             self.is_dragging = false;
 
             cx.notify();
@@ -1623,7 +1737,11 @@ impl EditorShell {
             }
             "tab" => {
                 cx.stop_propagation();
-                let next_slot = slot.next_in_band();
+                let next_slot = if event.keystroke.modifiers.shift {
+                    slot.prev_in_band()
+                } else {
+                    slot.next_in_band()
+                };
                 self.edit_target = EditTarget::Band {
                     page_idx,
                     slot: next_slot,
@@ -1669,8 +1787,21 @@ impl EditorShell {
             }
             "down" | "up" => {
                 cx.stop_propagation();
+                // Leave the band into the body on the same page: Down from a header lands at the
+                // page's first body row, Up from a footer at its last — not at whatever unrelated
+                // body caret was left behind.
                 self.edit_target = EditTarget::Body;
-                let _ = window;
+                let downward = event.keystroke.key == "down";
+                let row = if downward {
+                    self.doc_layout.rows.iter().find(|r| r.page_idx == page_idx)
+                } else {
+                    self.doc_layout.rows.iter().rev().find(|r| r.page_idx == page_idx)
+                };
+                if let Some(row) = row {
+                    let pos = if downward { row.doc_start } else { row.doc_end };
+                    self.set_caret(pos, window, cx);
+                }
+                self.caret_reveal = CaretReveal::Pending;
                 cx.notify();
             }
             _ => {}
@@ -1733,6 +1864,10 @@ impl EditorShell {
         cx: &mut Context<Self>,
         change: impl Fn(&mut TextFormat),
     ) {
+        // Formatting keys in a band cell must not set pending body formatting behind it.
+        if self.editing_band() {
+            return;
+        }
         let (start, end) = self.ordered_selection();
         if start < end {
             self.edit(group, cx, |d| d.mutate_format_doc_range(start, end, &change));
@@ -1887,6 +2022,9 @@ impl EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.editing_band() {
+            return;
+        }
         self.selected_style = id.clone();
         let (start, end) = self.ordered_selection();
         self.edit(EditGroup::Discrete, cx, |d| {
@@ -1920,12 +2058,31 @@ impl EditorShell {
         let base = self.selected_style.clone();
         let next_num = self.document.styles.iter().filter(|s| !s.built_in).count() + 1;
         let name = format!("Custom Style {next_num}");
-        // Creating and applying the style are one undo step.
-        let before = self.document.clone();
-        if let Ok(new_id) = self.document.styles.create_custom(name, &base) {
-            self.select_and_apply_style(new_id, window, cx);
-            self.history.record(before, EditGroup::Discrete);
+        // Creating and applying the style are one undo step: both mutations inside the single
+        // `edit` (a direct mutation plus a second record left an orphan style after one Undo).
+        let (start, end) = self.ordered_selection();
+        let created = self.edit(EditGroup::Discrete, cx, |d| {
+            let created = d.styles.create_custom(name, &base);
+            if let Ok(id) = &created {
+                let ids: Vec<_> = d
+                    .blocks
+                    .iter()
+                    .take(end.block_idx + 1)
+                    .skip(start.block_idx)
+                    .map(|b| b.id)
+                    .collect();
+                for block_id in ids {
+                    let _ = d.set_block_style(block_id, id.clone());
+                }
+            }
+            created
+        });
+        if let Ok(new_id) = created {
+            self.selected_style = new_id;
             self.status_note = Some("Created custom style".to_string());
+            window.focus(&self.doc_focus, cx);
+            self.sync_inspector_widgets(window, cx);
+            cx.notify();
         }
     }
 
@@ -1968,6 +2125,33 @@ impl EditorShell {
     }
 
     fn insert_page_break(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Mid-paragraph, a page break splits at the caret (the tail starts the next page, as in
+        // Pages) instead of landing after the paragraph ends; at a block edge it inserts after.
+        let head = self.sel_head;
+        let mid_paragraph = self.document.blocks.get(head.block_idx).is_some_and(|b| {
+            matches!(b.kind, BlockKind::Paragraph { .. })
+                && head.offset > 0
+                && head.offset < b.plain_text().len()
+        });
+        if mid_paragraph {
+            let id = self.document.blocks[head.block_idx].id;
+            let split_idx = self.edit(EditGroup::Discrete, cx, |d| {
+                let new_id = d.split_block_at(id, head.offset).ok()?;
+                if let Some(block) = d.blocks.iter_mut().find(|b| b.id == new_id)
+                    && let BlockKind::Paragraph { page_break_before, .. } = &mut block.kind
+                {
+                    *page_break_before = true;
+                }
+                d.blocks.iter().position(|b| b.id == new_id)
+            });
+            if let Some(idx) = split_idx {
+                self.set_caret(DocPos::at(idx, 0), window, cx);
+                self.caret_reveal = CaretReveal::Pending;
+                window.focus(&self.doc_focus, cx);
+                cx.notify();
+                return;
+            }
+        }
         let mut kind = BlockKind::paragraph("");
         if let BlockKind::Paragraph { page_break_before, .. } = &mut kind {
             *page_break_before = true;
@@ -1995,22 +2179,29 @@ impl EditorShell {
     }
 
     fn insert_callout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Registering the callout style and inserting the block are one undo step.
-        let before = self.document.clone();
-        if self.document.styles.get(&StyleId::new("callout")).is_none() {
-            let mut def = StyleDef::body();
-            def.id = StyleId::new("callout");
-            def.name = "Callout".to_string();
-            def.built_in = false;
-            // `.tint`: a paper well, 10pt of inset.
-            def.text_rgb = ChromeColors::PAPER_INK;
-            def.decoration.background_rgb = Some(ChromeColors::PAPER_WELL);
-            def.decoration.padding_pt = 10.0;
-            def.next_style = Some(StyleId::new("body"));
-            self.document.styles.upsert(def);
-        }
-        self.insert_block_here("callout", BlockKind::paragraph(""), 0, window, cx);
-        self.history.record(before, EditGroup::Discrete);
+        // Registering the callout style and inserting the block are one undo step: both inside
+        // the single `edit` below (the old mutate-then-record split left an orphan style).
+        let cur = self.sel_head.block_idx;
+        let idx = self.edit(EditGroup::Discrete, cx, |d| {
+            if d.styles.get(&StyleId::new("callout")).is_none() {
+                let mut def = StyleDef::body();
+                def.id = StyleId::new("callout");
+                def.name = "Callout".to_string();
+                def.built_in = false;
+                // `.tint`: a paper well, 10pt of inset.
+                def.text_rgb = ChromeColors::PAPER_INK;
+                def.decoration.background_rgb = Some(ChromeColors::PAPER_WELL);
+                def.decoration.padding_pt = 10.0;
+                def.next_style = Some(StyleId::new("body"));
+                d.styles.upsert(def);
+            }
+            let id = d.insert_block_after(cur, StyleId::new("callout"), BlockKind::paragraph(""));
+            d.blocks.iter().position(|b| b.id == id).unwrap_or(cur)
+        });
+        self.set_caret(DocPos::cell(idx, 0, 0), window, cx);
+        self.caret_reveal = CaretReveal::Pending;
+        window.focus(&self.doc_focus, cx);
+        cx.notify();
     }
 
     pub(crate) fn mutate_active_table(
@@ -2050,6 +2241,18 @@ impl EditorShell {
     pub(crate) fn resize_active_image(&mut self, width_pt: f32, cx: &mut Context<Self>) {
         let page = self.empty_page_budget();
         let idx = self.sel_head.block_idx;
+        // Say why a drag is refused instead of snapping the knob back silently: for a tall
+        // figure the blocker is its height at the smallest width, not the width being dragged.
+        if let Some(BlockKind::Image(img)) = self.document.blocks.get(idx).map(|b| &b.kind) {
+            let next_w = width_pt.clamp(inspector::FIGURE_MIN_W, page.available_width_pt);
+            let next_h = next_w / img.intrinsic.aspect_ratio();
+            if !matches!(check_image_fit(img.intrinsic, next_w, next_h, page), FitOutcome::Fits { .. }) {
+                self.status_note = Some(
+                    "That figure is too tall for a page even at its narrowest — shrink it in the staging panel instead"
+                        .to_string(),
+                );
+            }
+        }
         self.edit(EditGroup::Adjusting, cx, |d| {
             let Some(BlockKind::Image(img)) = d.blocks.get_mut(idx).map(|b| &mut b.kind) else {
                 return;
@@ -2148,7 +2351,12 @@ impl EditorShell {
 
     // ── Clipboard, Undo/Redo, Vault Persistence ───────────────────────────────
 
-    fn copy_selection(&self, cx: &mut Context<Self>) {
+    fn copy_selection(&self, window: &mut Window, cx: &mut Context<Self>) {
+        // In a header/footer cell or a text field the body selection is not the user's text:
+        // copying it would silently put unrelated content on the clipboard.
+        if self.editing_band() || self.in_text_field(window, cx) {
+            return;
+        }
         let (start, end) = self.ordered_selection();
         if start == end {
             return;
@@ -2160,11 +2368,14 @@ impl EditorShell {
     }
 
     fn cut_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_band() || self.in_text_field(window, cx) {
+            return;
+        }
         let (start, end) = self.ordered_selection();
         if start == end {
             return;
         }
-        self.copy_selection(cx);
+        self.copy_selection(window, cx);
         let caret = self.edit(EditGroup::Discrete, cx, |d| d.delete_doc_range(start, end));
         self.set_caret(caret, window, cx);
     }
@@ -2173,6 +2384,21 @@ impl EditorShell {
         let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
+        if self.in_text_field(window, cx) {
+            return;
+        }
+        // Pasting while editing a header/footer cell goes into that cell (single-line), never
+        // into the stale body selection behind it.
+        if let EditTarget::Band { slot, .. } = self.edit_target {
+            let text = self.band_text(slot).to_string();
+            let caret = text.floor_char_boundary(self.band_caret.min(text.len()));
+            let pasted: String = pasted.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+            self.band_caret = caret + pasted.len();
+            self.edit(EditGroup::Typing, cx, |d| {
+                band_text_mut(d, slot).replace_range(caret..caret, &pasted);
+            });
+            return;
+        }
         let (start, end) = self.ordered_selection();
         let caret = self.edit(EditGroup::Discrete, cx, |d| {
             let pos = if start < end { d.delete_doc_range(start, end) } else { start };
@@ -2184,17 +2410,39 @@ impl EditorShell {
 
     /// Undo (`undo == true`) or redo one step, restoring the selection, title and find matches.
     fn step_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // No field guard here: a focused text field handles its own undo before the action
+        // bubbles to this shell handler, so reaching here means document undo is meant.
         let current = self.document.clone();
-        let restored = if undo { self.history.undo(current) } else { self.history.redo(current) };
-        let Some(document) = restored else {
+        let caret_now = matches!(self.edit_target, EditTarget::Body).then_some(self.sel_head);
+        let restored = if undo {
+            self.history.undo_with_caret(current, caret_now)
+        } else {
+            self.history.redo_with_caret(current, caret_now)
+        };
+        let Some((document, caret)) = restored else {
             return;
         };
         self.document = document;
-        window.set_window_title(&self.document.title);
+        // IME composition and Band editing refer to the pre-undo text/layout: both go stale
+        // (a marked range in a shortened header would panic on next replace; a Band target on a
+        // page that no longer exists hides typed text). Reset both; the caret snapshot restores
+        // where the undone edit began.
+        self.marked_range = None;
+        self.edit_target = EditTarget::Body;
+        if let Some(caret) = caret {
+            self.sel_head = caret;
+            self.sel_anchor = caret;
+        }
+        window.set_window_title(if self.document.title.trim().is_empty() {
+            "everyword"
+        } else {
+            &self.document.title
+        });
         let title = self.document.title.clone();
         self.title_field.update(cx, |f, cx| f.set_text(&title, window, cx));
         self.clamp_selection(window, cx);
         self.refresh_find();
+        self.select_current_match(window, cx);
         self.caret_reveal = CaretReveal::Pending;
         self.mark_dirty(cx);
     }
@@ -2209,9 +2457,10 @@ impl EditorShell {
         change: impl FnOnce(&mut Document) -> R,
     ) -> R {
         let before = self.document.clone();
+        let caret_before = matches!(self.edit_target, EditTarget::Body).then_some(self.sel_head);
         let out = change(&mut self.document);
         if self.document != before {
-            self.history.record(before, group);
+            self.history.record_with_caret(before, group, caret_before);
             self.refresh_find();
             self.mark_dirty(cx);
         }
@@ -2424,6 +2673,11 @@ impl EditorShell {
     }
 
     fn can_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // With no vault (the web, or vault open failed) there is nothing to flush to: the window
+        // must still be closable — blocking forever on an impossible save traps the user.
+        if self.vault.is_none() {
+            return true;
+        }
         if !matches!(self.save_state, SaveState::Saved { .. }) {
             self.flush_save(cx);
         }
@@ -2549,9 +2803,14 @@ impl EntityInputHandler for EditorShell {
         &mut self,
         range_utf16: Range<usize>,
         _element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if let EditTarget::Band { page_idx, slot } = self.edit_target {
+            let text = self.band_text(slot).to_string();
+            let range = utf16_range_to_utf8(&text, range_utf16);
+            return self.band_caret_bounds(page_idx, slot, range.start, window);
+        }
         let text = self.active_unit_text();
         let range = utf16_range_to_utf8(&text, range_utf16);
         Some(self.doc_layout.caret_bounds(DocPos::cell(
@@ -2564,9 +2823,16 @@ impl EntityInputHandler for EditorShell {
     fn character_index_for_point(
         &mut self,
         point: Point<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if let EditTarget::Band { page_idx, slot } = self.edit_target
+            && self.doc_layout.band_slot_for_point(point) == Some((page_idx, slot))
+        {
+            let text = self.band_text(slot).to_string();
+            let offset = self.band_offset_for_point(page_idx, slot, point, window);
+            return Some(utf8_offset_to_utf16(&text, offset));
+        }
         let pos = self.doc_layout.pos_for_point(point);
         let text = self.document.blocks.get(pos.block_idx)?.cell_text(pos.cell_idx);
         Some(utf8_offset_to_utf16(&text, pos.offset))
@@ -2682,10 +2948,13 @@ impl EditorShell {
     fn render_bar(&self, state: &BarState, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let labels = state.labels;
         let (status_hex, status_label) = state.status;
-        let close = cx.listener(|this, _: &ClickEvent, window, cx| {
-            if this.can_close(window, cx) {
-                window.remove_window();
-            }
+        let view = cx.entity();
+        let close: Activate = Rc::new(move |window, cx| {
+            view.update(cx, |this, cx| {
+                if this.can_close(window, cx) {
+                    window.remove_window();
+                }
+            });
         });
         let (dots_hot, on_dots_hover) = ui::hovered(&"traffic-dots".into(), window, cx);
         let dots = div()
@@ -2697,12 +2966,24 @@ impl EditorShell {
             .pl(px(Grid::U * 2.))
             .pr(px(Grid::U * 2.5))
             .child(traffic_dot("tl-close", palette(cx).coral, "Close window", dots_hot, window, cx, close))
-            .child(traffic_dot("tl-minimize", palette(cx).amber, "Minimize window", dots_hot, window, cx, |_, w, _| {
-                w.minimize_window()
-            }))
-            .child(traffic_dot("tl-zoom", palette(cx).mint, "Zoom window", dots_hot, window, cx, |_, w, _| {
-                w.zoom_window()
-            }));
+            .child(traffic_dot(
+                "tl-minimize",
+                palette(cx).amber,
+                "Minimize window",
+                dots_hot,
+                window,
+                cx,
+                Rc::new(|w: &mut Window, _: &mut App| w.minimize_window()),
+            ))
+            .child(traffic_dot(
+                "tl-zoom",
+                palette(cx).mint,
+                "Zoom window",
+                dots_hot,
+                window,
+                cx,
+                Rc::new(|w: &mut Window, _: &mut App| w.zoom_window()),
+            ));
 
         // `.save`: the status dot (mint once saved, pulsing on each save) and its word.
         let save = div()
@@ -3333,7 +3614,7 @@ impl Render for EditorShell {
             let content = self.inspector_content.clone();
             let seam_state = self.seam_state;
             let view = cx.entity();
-            inspector_panel = inspector_panel.child("inspector", move |_, cx| {
+            inspector_panel = inspector_panel.child("inspector", move |window, cx| {
                 let (v_down, v_hover) = (view.clone(), view.clone());
                 // `.seam`: 8px of grip over the glass's edge; its 2px line shows on hover, violet while held.
                 let line = match seam_state {
@@ -3341,10 +3622,28 @@ impl Render for EditorShell {
                     InspectorSeamState::Hovered => palette(cx).veil(Veil::THUMB),
                     InspectorSeamState::Dragging { .. } => palette(cx).violet_h(),
                 };
+                let seam_focus = window
+                    .use_keyed_state("inspector-seam-focus", cx, |_, cx| cx.focus_handle())
+                    .read(cx)
+                    .clone();
+                let v_key = view.clone();
                 let seam = div()
                     .id("inspector-resize-seam")
                     .role(parallax::gpui::Role::Splitter)
                     .aria_label("Resize inspector")
+                    .track_focus(&seam_focus)
+                    .on_key_down(move |e: &KeyDownEvent, _, cx| {
+                        let delta = match e.keystroke.key.as_str() {
+                            "left" => 8.,
+                            "right" => -8.,
+                            _ => return,
+                        };
+                        v_key.update(cx, |s, cx| {
+                            s.inspector_width =
+                                (s.inspector_width + delta).clamp(Grid::INSPECTOR_MIN_W, Grid::INSPECTOR_MAX_W);
+                            cx.notify();
+                        });
+                    })
                     .absolute()
                     .top_0()
                     .bottom_0()
@@ -3575,7 +3874,10 @@ impl Render for EditorShell {
             .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| window.minimize_window()))
             .on_action(cx.listener(|_, _: &ZoomWindow, window, _| window.zoom_window()))
             .on_action(cx.listener(|this, _: &SaveDocument, _, cx| this.flush_save(cx)))
-            .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
+            .on_action(cx.listener(|this, _: &SelectAll, window, cx| {
+                if this.editing_band() || this.in_text_field(window, cx) {
+                    return;
+                }
                 if !this.document.blocks.is_empty() {
                     this.edit_target = EditTarget::Body;
                     this.sel_anchor = DocPos::default();
@@ -3583,7 +3885,7 @@ impl Render for EditorShell {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy_selection(cx)))
+            .on_action(cx.listener(|this, _: &CopySelection, window, cx| this.copy_selection(window, cx)))
             .on_action(cx.listener(|this, _: &CutSelection, window, cx| this.cut_selection(window, cx)))
             .on_action(cx.listener(|this, _: &PasteClipboard, window, cx| this.paste_clipboard(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleBold, window, cx| this.toggle_format_on_active(FormatFlag::Bold, window, cx)))
@@ -3695,6 +3997,8 @@ impl EditorShell {
             cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if let Some(zoom) = zoom {
                     this.zoom = zoom;
+                    // Rescaling around an unchanged scroll offset strands the caret off-screen.
+                    this.caret_reveal = CaretReveal::Pending;
                     cx.notify();
                 }
             })
@@ -3802,6 +4106,9 @@ fn save_ring(spread: f32, color: Hsla) -> parallax::gpui::BoxShadow {
 
 /// `.dots i`: a window control, a quiet veil until the pointer is over the group (`hot`), then its
 /// colour, fading between the two.
+/// A traffic-light activation: runs on click and on Enter/Space when the dot is focused.
+type Activate = Rc<dyn Fn(&mut Window, &mut App)>;
+
 fn traffic_dot(
     id: &'static str,
     hover_hex: u32,
@@ -3809,17 +4116,28 @@ fn traffic_dot(
     hot: bool,
     window: &mut Window,
     cx: &mut App,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_activate: Activate,
 ) -> AnyElement {
+    let focus = window
+        .use_keyed_state(SharedString::from(format!("{id}-focus")), cx, |_, cx| cx.focus_handle())
+        .read(cx)
+        .clone();
+    let activate_key = on_activate.clone();
     let dot = div()
         .id(id)
         .role(parallax::gpui::Role::Button)
         .aria_label(label)
+        .track_focus(&focus)
         .size(px(Grid::TRAFFIC_DOT))
         .rounded_full()
         .cursor_pointer()
         .map(|d| if hot { d.bg(rgb(hover_hex)) } else { d.bg(palette(cx).veil(Veil::THUMB)) })
-        .on_click(on_click)
+        .on_key_down(move |e: &KeyDownEvent, w, cx| {
+            if matches!(e.keystroke.key.as_str(), "enter" | " ") {
+                activate_key(w, cx);
+            }
+        })
+        .on_click(move |_, w, cx| on_activate(w, cx))
         .transition(Props::COLORS, motion::hover());
     pressable(id.into(), false, dot, |d| d, window, cx).into_any_element()
 }

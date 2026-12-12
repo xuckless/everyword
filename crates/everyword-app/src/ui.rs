@@ -538,6 +538,11 @@ impl RenderOnce for Swatches {
                 let on = self.chosen == Some(color);
                 let pick = self.on_pick.clone();
                 let id = SharedString::from(format!("{}-{ix}", self.id));
+                let well_focus = window
+                    .use_keyed_state(SharedString::from(format!("{id}-focus")), cx, |_, cx| cx.focus_handle())
+                    .read(cx)
+                    .clone();
+                let pick_key = pick.clone();
                 let well = div()
                     .id(id.clone())
                     .role(Role::RadioButton)
@@ -546,6 +551,12 @@ impl RenderOnce for Swatches {
                         None => "None".into(),
                     })
                     .aria_selected(on)
+                    .track_focus(&well_focus)
+                    .on_key_down(move |e: &parallax::gpui::KeyDownEvent, w, cx| {
+                        if matches!(e.keystroke.key.as_str(), "enter" | " ") {
+                            pick_key(color, w, cx);
+                        }
+                    })
                     .relative()
                     .size(px(Grid::SWATCH))
                     .rounded(px(Grid::INNER_RADIUS))
@@ -760,16 +771,30 @@ pub fn disclosure(
         .rotate(parallax::gpui::radians(turn))
         .child(glyph(IconGlyph::Chevron))
         .transition(Props::ROTATE, timing(OPEN_MS, EASE_OUT));
+    let focus = window
+        .use_keyed_state(SharedString::from(format!("{id}-focus")), cx, |_, cx| cx.focus_handle())
+        .read(cx)
+        .clone();
+    let state_key = state.clone();
     let header = div()
         .id(id)
         .role(Role::Button)
         .aria_label(title)
         .aria_expanded(open)
+        .track_focus(&focus)
         .flex()
         .items_center()
         .gap(px(Grid::U))
         .min_h(px(Grid::CONTROL_H))
         .cursor_pointer()
+        .on_key_down(move |e: &parallax::gpui::KeyDownEvent, _, cx| {
+            if matches!(e.keystroke.key.as_str(), "enter" | " ") {
+                state_key.update(cx, |open, cx| {
+                    *open = !*open;
+                    cx.notify();
+                });
+            }
+        })
         .on_click(move |_, _, cx| {
             state.update(cx, |open, cx| {
                 *open = !*open;
