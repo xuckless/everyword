@@ -69,7 +69,46 @@ pub(super) fn install(cx: &mut App) {
             open_working_copy(doc, Vault::default_root().and_then(|root| Vault::open(root).ok()), cx);
         }
     });
-    cx.on_action(|_: &QuitEditor, cx| cx.quit());
+    cx.on_action(|_: &QuitEditor, cx| {
+        // Quit flushes every open document first; a failed save blocks the quit with the same
+        // explanation window close gives, instead of vanishing into a log line.
+        let shells: Vec<_> = cx
+            .try_global::<ShellRegistry>()
+            .map(|r| r.0.iter().filter_map(|w| w.upgrade()).collect())
+            .unwrap_or_default();
+        let mut failure: Option<String> = None;
+        for shell in &shells {
+            shell.update(cx, |this, cx| {
+                if this.vault.is_none() {
+                    return;
+                }
+                if !matches!(this.save_state, SaveState::Saved { .. }) {
+                    this.flush_save(cx);
+                }
+                if let SaveState::Failed { reason, .. } = &this.save_state {
+                    failure = Some(reason.clone());
+                }
+            });
+            if failure.is_some() {
+                break;
+            }
+        }
+        match failure {
+            Some(reason) => {
+                if let Some(window) = cx.windows().first() {
+                    let _ = window.update(cx, |_, window, cx| {
+                        show_error(
+                            "Couldn’t save before quitting",
+                            format!("{reason}. Use File → Export Document to save a copy."),
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            }
+            None => cx.quit(),
+        }
+    });
 }
 
 pub(super) fn show_error(title: &'static str, message: String, window: &mut Window, cx: &mut App) {

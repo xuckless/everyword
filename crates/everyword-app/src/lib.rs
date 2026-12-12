@@ -316,6 +316,13 @@ pub(crate) enum CaretReveal {
 }
 
 /// Root view state for an open `everyword` editor window.
+/// Every live editor shell, so app-level Quit can flush (or refuse) across all windows instead
+/// of dropping failed saves silently (window close already blocks via `can_close`).
+#[derive(Default)]
+struct ShellRegistry(Vec<parallax::gpui::WeakEntity<EditorShell>>);
+
+impl parallax::gpui::Global for ShellRegistry {}
+
 pub struct EditorShell {
     pub(crate) document: Document,
     pub(crate) history: EditHistory,
@@ -432,6 +439,9 @@ impl EditorShell {
             .as_ref()
             .and_then(|v| v.list_style_sets().ok())
             .unwrap_or_default();
+
+        let weak = cx.weak_entity();
+        cx.default_global::<ShellRegistry>().0.push(weak);
 
         let mut subs = Vec::new();
         subs.push(cx.on_release(|this, _| {
