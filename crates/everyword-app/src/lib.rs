@@ -351,6 +351,12 @@ pub struct EditorShell {
     pub(crate) image_staging: ImageStagingState,
     vault: Option<Vault>,
     autosave: Option<parallax::gpui::Task<()>>,
+    /// When the current dirty run began: autosave debounces 600ms from the last edit but never
+    /// waits past 3s from here, so continuous typing still reaches disk (and a crash inside a
+    /// long typing burst loses seconds, not minutes).
+    dirty_since: Option<std::time::Instant>,
+    /// A failed-save retry timer is already pending, so failures don't stack timers.
+    save_retry_pending: bool,
     pub(crate) saved_style_sets: Vec<String>,
     pub(crate) status_note: Option<String>,
     canvas_scroll: ScrollHandle,
@@ -402,11 +408,9 @@ impl EditorShell {
 
     pub fn with_vault(document: Document, vault: Option<Vault>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let fonts = FontCatalog::resolve(cx);
-        let initial_pos = document
-            .blocks
-            .last()
-            .map(|b| DocPos::at(document.blocks.len() - 1, b.plain_text().len()))
-            .unwrap_or_default();
+        // A reopened document starts at its beginning, caret visible at the top — not parked at
+        // the last block's end while the canvas shows page 1.
+        let initial_pos = DocPos::default();
         let initial_style = document
             .blocks
             .get(initial_pos.block_idx)
@@ -421,8 +425,8 @@ impl EditorShell {
         let mut subs = Vec::new();
         subs.push(cx.on_release(|this, _| {
             if !matches!(this.save_state, SaveState::Saved { .. })
-                && let Some(vault) = &this.vault
-                && let Err(error) = vault.save_document(&this.document) {
+                && let Some(vault) = this.vault.clone()
+                && let Err(error) = vault.save_document(&mut this.document) {
                 log::error!("Saving document on close failed: {error}");
             }
         }));
@@ -921,6 +925,8 @@ impl EditorShell {
             image_staging: ImageStagingState::Closed,
             vault,
             autosave: None,
+            dirty_since: None,
+            save_retry_pending: false,
             saved_style_sets,
             status_note: None,
             canvas_scroll: ScrollHandle::new(),
@@ -2214,7 +2220,12 @@ impl EditorShell {
 
     pub(crate) fn mark_dirty(&mut self, cx: &mut Context<Self>) {
         self.save_state = transition_save_state(self.save_state.clone(), SaveEvent::Edited);
-        let timer = cx.background_executor().timer(Duration::from_millis(600));
+        let now = std::time::Instant::now();
+        let since = *self.dirty_since.get_or_insert(now);
+        // Debounce 600ms from the last edit, but flush at least every 3s of continuous typing.
+        let wait = (since + Duration::from_secs(3)).saturating_duration_since(now)
+            .min(Duration::from_millis(600));
+        let timer = cx.background_executor().timer(wait);
         self.autosave = Some(cx.spawn(async move |this, cx| {
             timer.await;
             let Ok(Some((revision, snapshot, vault))) = this.update(cx, |this, cx| {
@@ -2224,24 +2235,60 @@ impl EditorShell {
                 Some((revision, this.document.clone(), this.vault.clone()))
             }) else { return };
             let prepared = cx.background_spawn(async move {
-                vault.ok_or_else(|| "Local vault unavailable".to_string())?
-                    .prepare_document(&snapshot).map_err(|e| e.to_string())
+                let vault = vault.ok_or_else(|| "Local vault unavailable".to_string())?;
+                let mut snapshot = snapshot;
+                let pending = vault.prepare_document(&mut snapshot).map_err(|e| e.to_string())?;
+                Ok::<_, String>((pending, snapshot.saved_revision))
             }).await;
             let _ = this.update(cx, |this, cx| {
                 if this.save_state == (SaveState::Saving { revision }) {
-                    let result = prepared.and_then(|p| p.commit().map_err(|e| e.to_string()));
+                    let result = prepared.and_then(|(p, rev)| {
+                        p.commit().map(|_| rev).map_err(|e| e.to_string())
+                    });
+                    let failed = result.is_err();
                     this.save_state = transition_save_state(this.save_state.clone(), match result {
-                        Ok(_) => {
+                        Ok(rev) => {
+                            this.document.saved_revision = rev;
+                            this.dirty_since = None;
+                            this.save_retry_pending = false;
                             this.confirm_saved(cx);
                             SaveEvent::FlushSucceeded { flushed_revision: revision }
                         }
                         Err(reason) => SaveEvent::FlushFailed { reason },
                     });
+                    if failed {
+                        this.schedule_save_retry(cx);
+                    }
                     cx.notify();
                 }
             });
         }));
         cx.notify();
+    }
+
+    /// Retries a failed save after a pause (a transient full disk / locked file recovers on its
+    /// own), bounded to 30s from when the document first went dirty so a permanently broken
+    /// vault does not retry forever.
+    fn schedule_save_retry(&mut self, cx: &mut Context<Self>) {
+        if self.save_retry_pending || self.vault.is_none() {
+            return;
+        }
+        let deadline = self.dirty_since.map(|since| since + Duration::from_secs(30));
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return;
+        }
+        self.dirty_since.get_or_insert_with(std::time::Instant::now);
+        self.save_retry_pending = true;
+        let timer = cx.background_executor().timer(Duration::from_secs(2));
+        self.autosave = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.save_retry_pending = false;
+                if matches!(this.save_state, SaveState::Failed { .. } | SaveState::Dirty { .. }) {
+                    this.flush_save(cx);
+                }
+            });
+        }));
     }
 
     pub(crate) fn save_style_set_to_vault(&mut self, cx: &mut Context<Self>) {
@@ -2250,12 +2297,28 @@ impl EditorShell {
             cx.notify();
             return;
         };
-        let slug = self
+        let base_slug = self
             .document
             .styles
             .name
             .to_lowercase()
             .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+        if base_slug.trim_matches('-').is_empty() {
+            self.status_note = Some("Give the style set a name with at least one letter or digit".to_string());
+            cx.notify();
+            return;
+        }
+        // Distinct names can slugify alike ("Föö!" / "F--"): never silently overwrite a different
+        // set saved under this slug — pick the next free suffix instead.
+        let mut slug = base_slug.clone();
+        let mut suffix = 2u32;
+        while let Ok(existing) = vault.load_style_set(&slug) {
+            if existing.name == self.document.styles.name {
+                break;
+            }
+            slug = format!("{base_slug}-{suffix}");
+            suffix += 1;
+        }
         match vault.save_style_set(&slug, &self.document.styles) {
             Ok(_) => {
                 self.saved_style_sets = vault.list_style_sets().unwrap_or_default();
@@ -2318,14 +2381,21 @@ impl EditorShell {
         };
         self.save_state = transition_save_state(self.save_state.clone(), SaveEvent::FlushStarted);
         let outcome = match &self.vault {
-            Some(vault) => vault
-                .save_document(&self.document)
-                .map(|_| ())
-                .map_err(|err| err.to_string()),
+            Some(vault) => {
+                // Cloned vault handle so the document can be borrowed mutably for the revision bump.
+                let vault = vault.clone();
+                vault
+                    .save_document(&mut self.document)
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
+            }
             None => Err("Local vault unavailable".to_owned()),
         };
+        let failed = outcome.is_err();
         self.save_state = match outcome {
             Ok(()) => {
+                self.dirty_since = None;
+                self.save_retry_pending = false;
                 self.confirm_saved(cx);
                 transition_save_state(
                     self.save_state.clone(),
@@ -2341,6 +2411,10 @@ impl EditorShell {
                 },
             ),
         };
+        if failed {
+            self.dirty_since.get_or_insert_with(std::time::Instant::now);
+            self.schedule_save_retry(cx);
+        }
         cx.notify();
     }
 

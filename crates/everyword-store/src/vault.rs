@@ -94,14 +94,32 @@ pub struct Vault {
 pub struct PendingDocument {
     file: tempfile::NamedTempFile,
     path: PathBuf,
+    /// The on-disk revision the staged document was based on (`None` for style sets): re-checked
+    /// at commit so a save prepared against an older copy cannot overwrite a newer one.
+    based_on: Option<u64>,
 }
 
 impl PendingDocument {
     pub fn commit(self) -> Result<PathBuf, VaultError> {
+        if let Some(based_on) = self.based_on
+            && Vault::file_revision(&self.path)?.unwrap_or(0) != based_on
+        {
+            return Err(VaultError::InvalidDocument(
+                "This document was changed on disk by another copy; refusing to overwrite it. \
+                 Use File → Export Document to keep this copy, then reopen the document."
+                    .to_string(),
+            ));
+        }
         self.file.persist(&self.path).map_err(|e| VaultError::Io {
             path: self.path.clone(),
             source: e.error,
         })?;
+        // The rename is only power-loss durable once the directory entry is synced too.
+        if let Some(dir) = self.path.parent()
+            && let Ok(dir) = fs::File::open(dir)
+        {
+            let _ = dir.sync_all();
+        }
         Ok(self.path)
     }
 }
@@ -109,9 +127,19 @@ impl PendingDocument {
 impl Vault {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
         let root = root.into();
-        for (sub, _) in [DOCUMENTS, STYLES] {
-            let dir = root.join(sub);
-            fs::create_dir_all(&dir).map_err(|source| VaultError::Io { path: dir, source })?;
+        for (subdir, _) in [DOCUMENTS, STYLES] {
+            let dir = root.join(subdir);
+            fs::create_dir_all(&dir).map_err(|source| VaultError::Io { path: dir.clone(), source })?;
+            // Sweep temp files a crash inside the prepare→commit window left behind: nothing is
+            // staged yet in this process, so every `.tmp*` file here is stale.
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_str().is_some_and(|n| n.starts_with(".tmp")) && entry.path().is_file() {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
         }
         Ok(Self { root })
     }
@@ -120,13 +148,40 @@ impl Vault {
         &self.root
     }
 
-    pub fn save_document(&self, doc: &Document) -> Result<PathBuf, VaultError> {
+    /// Saves `doc`, bumping its `saved_revision` to the revision now on disk. A copy whose
+    /// revision no longer matches the file's (another instance saved first) fails instead of
+    /// silently overwriting the newer copy.
+    pub fn save_document(&self, doc: &mut Document) -> Result<PathBuf, VaultError> {
         self.prepare_document(doc)?.commit()
     }
 
-    pub fn prepare_document(&self, doc: &Document) -> Result<PendingDocument, VaultError> {
+    pub fn prepare_document(&self, doc: &mut Document) -> Result<PendingDocument, VaultError> {
         let path = self.entry_path(DOCUMENTS, &doc.id)?;
-        Self::stage(path, &Self::document_bytes(doc)?)
+        let based_on = doc.saved_revision;
+        if Self::file_revision(&path)?.unwrap_or(0) != based_on {
+            return Err(VaultError::InvalidDocument(
+                "This document was changed on disk by another copy; refusing to overwrite it. \
+                 Use File → Export Document to keep this copy, then reopen the document."
+                    .to_string(),
+            ));
+        }
+        doc.saved_revision = based_on + 1;
+        let bytes = Self::document_bytes(doc)?;
+        let mut pending = Self::stage(path, &bytes)?;
+        pending.based_on = Some(based_on);
+        Ok(pending)
+    }
+
+    /// The `saved_revision` embedded in the document file at `path` (`None` when absent);
+    /// a present-but-unreadable file reads as a revision no copy can be based on.
+    fn file_revision(path: &Path) -> Result<Option<u64>, VaultError> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(VaultError::Io { path: path.to_path_buf(), source }),
+        };
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(VaultError::Json)?;
+        Ok(Some(value.get("saved_revision").and_then(serde_json::Value::as_u64).unwrap_or(0)))
     }
 
     /// Writes `bytes` fully to a synced temp file beside `path`; committing renames it over `path`,
@@ -143,7 +198,11 @@ impl Vault {
             path: path.clone(),
             source,
         })?;
-        Ok(PendingDocument { file, path })
+        Ok(PendingDocument {
+            file,
+            path,
+            based_on: None,
+        })
     }
 
     pub fn document_bytes(doc: &Document) -> Result<Vec<u8>, VaultError> {
@@ -163,41 +222,37 @@ impl Vault {
         Self::decode_document(&bytes)
     }
 
+    /// The newest *valid* saved document: candidates newest-first, skipping any that fail to
+    /// read, decode, validate, or whose embedded id disagrees with its filename — one corrupt
+    /// newest file must not shadow every older document or brick recovery.
     pub fn latest_document(&self) -> Result<Option<Document>, VaultError> {
         let dir = self.root.join(DOCUMENTS.0);
         let entries = fs::read_dir(&dir).map_err(|source| VaultError::Io {
             path: dir.clone(),
             source,
         })?;
-        let mut latest = None;
-        for entry in entries {
-            let entry = entry.map_err(|source| VaultError::Io {
-                path: dir.clone(),
-                source,
-            })?;
+        let mut candidates: Vec<(std::time::SystemTime, String)> = Vec::new();
+        for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(id) = name.to_str().and_then(|n| n.strip_suffix(DOCUMENTS.1)) else {
                 continue;
             };
-            let metadata = entry.metadata().map_err(|source| VaultError::Io {
-                path: entry.path(),
-                source,
-            })?;
-            if metadata.is_file() {
-                let modified = metadata.modified().map_err(|source| VaultError::Io {
-                    path: entry.path(),
-                    source,
-                })?;
-                latest = latest.max(Some((modified, id.to_owned())));
+            let Ok(metadata) = entry.metadata() else { continue };
+            if metadata.is_file()
+                && let Ok(modified) = metadata.modified()
+            {
+                candidates.push((modified, id.to_owned()));
             }
         }
-        latest
-            .map(|(_, id)| {
-                let mut document = self.load_document(&id)?;
-                document.id = id;
-                Ok(document)
-            })
-            .transpose()
+        candidates.sort_by(|a, b| b.cmp(a));
+        for (_, id) in candidates {
+            if let Ok(document) = self.load_document(&id)
+                && document.id == id
+            {
+                return Ok(Some(document));
+            }
+        }
+        Ok(None)
     }
 
     pub fn save_style_set(&self, slug: &str, set: &StyleSet) -> Result<PathBuf, VaultError> {
@@ -225,7 +280,8 @@ impl Vault {
                 source,
             })?;
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("json")
+            if path.is_file()
+                && path.extension().and_then(|s| s.to_str()) == Some("json")
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
             {
                 slugs.push(stem.to_string());
@@ -241,7 +297,11 @@ impl Vault {
         if cfg!(target_family = "wasm") {
             return None;
         }
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+        // An empty HOME is no home (it would make the vault a relative `./.everyword` in the CWD).
+        let home = ["HOME", "USERPROFILE"]
+            .iter()
+            .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+            .map(PathBuf::from);
         Some(home.unwrap_or_else(std::env::temp_dir).join(".everyword"))
     }
 
@@ -333,15 +393,15 @@ mod tests {
         let vault = Vault::open(temp.path())?;
         assert_eq!(vault.latest_document()?, None);
         let mut doc = Document::sample_assignment();
-        vault.save_document(&doc)?;
+        vault.save_document(&mut doc)?;
         let original = doc.clone();
         doc.title = "Next revision".into();
-        let pending = vault.prepare_document(&doc)?;
+        let pending = vault.prepare_document(&mut doc)?;
         assert_eq!(vault.latest_document()?, Some(original));
         pending.commit()?;
         assert_eq!(vault.latest_document()?, Some(doc.clone()));
         doc.id = "../outside".into();
-        assert!(vault.save_document(&doc).is_err());
+        assert!(vault.save_document(&mut doc).is_err());
         Ok(())
     }
 
@@ -350,8 +410,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let vault = Vault::open(dir.path())?;
 
-        let doc = Document::sample_assignment();
-        vault.save_document(&doc)?;
+        let mut doc = Document::sample_assignment();
+        vault.save_document(&mut doc)?;
         let loaded = vault.load_document(&doc.id)?;
         assert_eq!(loaded, doc);
 
@@ -381,8 +441,72 @@ mod tests {
             assert_eq!(vault.save_style_set(slug, &set).is_ok(), ok, "style set: {name}");
             let mut doc = Document::sample_assignment();
             doc.id = slug.to_string();
-            assert_eq!(vault.save_document(&doc).is_ok(), ok, "document: {name}");
+            assert_eq!(vault.save_document(&mut doc).is_ok(), ok, "document: {name}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn latest_document_skips_corrupt_and_mismatched_newest() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        let mut older = Document::sample_assignment();
+        vault.save_document(&mut older)?;
+        let mut newer = Document::sample_assignment();
+        newer.id = "newer-doc".into();
+        vault.save_document(&mut newer)?;
+        // Pin mtimes explicitly: filesystems with coarse timestamps would otherwise tie.
+        let bump = |path: &std::path::Path, secs: u64| -> Result<(), Box<dyn std::error::Error>> {
+            let f = std::fs::OpenOptions::new().write(true).open(path)?;
+            let t = std::time::SystemTime::now() + std::time::Duration::from_secs(secs);
+            f.set_times(std::fs::FileTimes::new().set_modified(t))?;
+            Ok(())
+        };
+        bump(&dir.path().join("documents/newer-doc.ewd.json"), 60)?;
+        assert_eq!(vault.latest_document()?, Some(newer.clone()));
+
+        // Corrupt the newest file: recovery falls back to the older valid document.
+        std::fs::write(dir.path().join("documents/newer-doc.ewd.json"), b"{ truncated")?;
+        assert_eq!(vault.latest_document()?, Some(older.clone()));
+
+        // A file whose embedded id disagrees with its filename is skipped too.
+        let mut impostor = newer.clone();
+        impostor.saved_revision = 41;
+        std::fs::write(dir.path().join("documents/zz-impostor.ewd.json"), Vault::document_bytes(&impostor)?)?;
+        bump(&dir.path().join("documents/zz-impostor.ewd.json"), 120)?;
+        assert_eq!(vault.latest_document()?, Some(older));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_copy_cannot_overwrite_a_newer_save() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        let mut doc = Document::sample_assignment();
+        vault.save_document(&mut doc)?;
+        // Two copies loaded at revision 1; the first save wins, the second refuses loudly.
+        let mut copy_a = vault.load_document(&doc.id)?;
+        let mut copy_b = copy_a.clone();
+        copy_a.title = "A wins".into();
+        vault.save_document(&mut copy_a)?;
+        copy_b.title = "B loses".into();
+        assert!(matches!(vault.save_document(&mut copy_b), Err(VaultError::InvalidDocument(_))));
+        assert_eq!(vault.load_document(&doc.id)?.title, "A wins");
+        Ok(())
+    }
+
+    #[test]
+    fn open_sweeps_stale_temp_files() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        let stale = dir.path().join("documents/.tmpAbC123");
+        std::fs::write(&stale, b"half-written")?;
+        let keep = dir.path().join("documents/keep.ewd.json");
+        std::fs::write(&keep, b"{}")?;
+        drop(vault);
+        let _ = Vault::open(dir.path())?;
+        assert!(!stale.exists(), "stale temp swept");
+        assert!(keep.exists(), "real entries kept");
         Ok(())
     }
 

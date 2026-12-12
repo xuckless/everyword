@@ -429,6 +429,11 @@ pub struct Document {
     pub header_footer: HeaderFooter,
     pub styles: StyleSet,
     pub blocks: Vec<Block>,
+    /// The vault revision this copy was last synced at (0 = never saved): bumped by the vault on
+    /// every successful save, and checked before the next one so two copies of the same document
+    /// cannot silently overwrite each other (see `everyword-store`).
+    #[serde(default)]
+    pub saved_revision: u64,
     next_block_id: u64,
 }
 
@@ -441,6 +446,7 @@ impl Document {
             header_footer: HeaderFooter::default(),
             styles,
             blocks: Vec::new(),
+            saved_revision: 0,
             next_block_id: 1,
         }
     }
