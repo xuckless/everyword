@@ -32,13 +32,14 @@ const OPTION_TOGGLES: [OptionToggle; 2] = [
 ];
 
 pub(crate) fn new_field(id: &'static str, placeholder: &'static str, cx: &mut App) -> Entity<TextField> {
-    cx.new(|cx| {
+    let pal = palette(cx);
+    cx.new(move |cx| {
         TextField::new(id, cx)
             .placeholder(placeholder)
-            .part(TextFieldPart::Field, |s| {
-                s.bg(Veil::at(Veil::WELL)).rounded(px(Grid::CONTROL_RADIUS)).px(px(Grid::U * 2.)).h(px(Grid::CONTROL_H))
+            .part(TextFieldPart::Field, move |s| {
+                s.bg(pal.veil(Veil::WELL)).rounded(px(Grid::CONTROL_RADIUS)).px(px(Grid::U * 2.)).h(px(Grid::CONTROL_H))
             })
-            .part(TextFieldPart::Input, |s| s.text_size(px(Grid::TEXT_LABEL)).text_color(rgb(ChromeColors::INK)))
+            .part(TextFieldPart::Input, move |s| s.text_size(px(Grid::TEXT_LABEL)).text_color(pal.ink_h()))
     })
 }
 
@@ -189,7 +190,7 @@ impl EditorShell {
                                 .flex_none()
                                 .px(px(Grid::U * 2.))
                                 .text_size(px(Grid::TEXT_SMALL))
-                                .text_color(rgb(ChromeColors::INK2))
+                                .text_color(palette(cx).ink2_h())
                                 .child(count),
                         )
                         .child(Btn::new("find-prev", Kind::Ghost).icon(IconGlyph::Previous).title("Previous match").on_click(

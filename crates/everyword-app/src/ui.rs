@@ -26,7 +26,7 @@ use crate::icons::{IconGlyph, glyph};
 use parallax_style::transition::{Props, TransitionExt as _, Transitioned};
 
 use crate::motion::{EASE_OUT, HOVER_MS, OPEN_MS, KNOB_STRETCH, PRESS_SCALE, hover, overlap_in, overlap_out, press, timing};
-use crate::theme::{ChromeColors, Grid, Veil};
+use crate::theme::{Grid, Veil, palette};
 
 type Handler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 /// A callback that receives the value a control was set to.
@@ -412,7 +412,8 @@ impl RenderOnce for Slider {
             (min + ((x - b.left()) / b.size.width).clamp(0., 1.) * (max - min)).round()
         };
         let knob = Grid::SLIDER_KNOB;
-        let (ink, ink_2): (Hsla, Hsla) = (rgb(ChromeColors::INK).into(), rgb(ChromeColors::INK2).into());
+        let pal = palette(cx);
+        let (ink, ink_2): (Hsla, Hsla) = (pal.ink_h(), pal.ink2_h());
         let rail = |w: parallax::gpui::DefiniteLength, color: Hsla| {
             div()
                 .absolute()
@@ -451,7 +452,7 @@ impl RenderOnce for Slider {
                 });
                 on_down(at(e.position.x, b), w, cx);
             })
-            .child(rail(parallax::gpui::relative(1.), Veil::at(Veil::THUMB)))
+            .child(rail(parallax::gpui::relative(1.), pal.veil(Veil::THUMB)))
             .child(rail(parallax::gpui::relative(f), ink_2))
             .child(
                 // `.slider.moving .slider-knob { scale: var(--stretch) 1 }`.
@@ -552,7 +553,7 @@ impl RenderOnce for Swatches {
                     .map(|d| match color {
                         Some(hex) => d.bg(rgb(hex)),
                         // No colour: a well with a slash across it.
-                        None => d.bg(Veil::at(Veil::WELL)).flex().items_center().justify_center().child(
+                        None => d.bg(palette(cx).veil(Veil::WELL)).flex().items_center().justify_center().child(
                             glyph(IconGlyph::Close).size(px(Grid::ICON * 0.75)),
                         ),
                     })
@@ -565,7 +566,7 @@ impl RenderOnce for Swatches {
                                 .size(px(Grid::SWATCH + ring * 2.))
                                 .rounded(px(Grid::INNER_RADIUS + ring))
                                 .border(px(1.5))
-                                .border_color(rgb(ChromeColors::VIOLET)),
+                                .border_color(palette(cx).violet_h()),
                         )
                     })
                     .on_click(move |_, w, cx| pick(color, w, cx));
@@ -580,7 +581,7 @@ impl RenderOnce for Swatches {
             .justify_between()
             .py(px(Grid::U))
             .px(px(2.))
-            .text_color(rgb(ChromeColors::INK2))
+            .text_color(palette(cx).ink2_h())
             .children(wells)
     }
 }
@@ -628,11 +629,14 @@ impl RenderOnce for Tile {
             .border(px(1.5))
             .cursor_pointer()
             .text_size(px(Grid::TEXT_SMALL))
-            .text_color(rgb(ChromeColors::INK))
+            .text_color(palette(cx).ink_h())
             .map(|d| match (self.on, over) {
-                (true, _) => d.bg(rgb(ChromeColors::VIOLET_ON)).border_color(rgb(ChromeColors::VIOLET)),
+                (true, _) => {
+                    let pal = palette(cx);
+                    d.bg(rgb(pal.violet_on)).border_color(pal.violet_h())
+                }
                 (false, over) => d
-                    .bg(Veil::at(if over { Veil::WELL_HOVER } else { Veil::WELL }))
+                    .bg(palette(cx).veil(if over { Veil::WELL_HOVER } else { Veil::WELL }))
                     .border_color(parallax::gpui::transparent_black()),
             })
             .on_hover(on_hover)
@@ -645,13 +649,13 @@ impl RenderOnce for Tile {
 }
 
 /// `.fit`: a mint dot when the figure fits, amber when it does not, the words, and an optional action.
-pub fn fit_status(fits: bool, text: impl Into<SharedString>, action: Option<AnyElement>) -> Div {
+pub fn fit_status(cx: &App, fits: bool, text: impl Into<SharedString>, action: Option<AnyElement>) -> Div {
     div()
         .flex()
         .items_center()
         .gap(px(Grid::U * 2.))
         .min_h(px(Grid::CONTROL_H))
-        .child(dot(if fits { ChromeColors::MINT } else { ChromeColors::AMBER }))
+        .child(dot(if fits { palette(cx).mint } else { palette(cx).amber }))
         .child(div().flex_1().min_w_0().child(text.into()))
         .children(action)
 }
@@ -662,14 +666,14 @@ pub fn dot(hex: u32) -> Div {
 }
 
 /// `.row`: the label left in ink-2, the control right.
-pub fn row(label: impl Into<SharedString>, control: impl IntoElement) -> Div {
+pub fn row(cx: &App, label: impl Into<SharedString>, control: impl IntoElement) -> Div {
     div()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(Grid::U * 3.))
         .min_h(px(Grid::CONTROL_H))
-        .child(div().whitespace_nowrap().text_color(rgb(ChromeColors::INK2)).child(label.into()))
+        .child(div().whitespace_nowrap().text_color(palette(cx).ink2_h()).child(label.into()))
         .child(control)
 }
 
@@ -684,7 +688,7 @@ pub fn value(text: impl Into<SharedString>) -> Div {
 }
 
 /// `.col`: a small ink-2 label over its control, for controls that share a row.
-pub fn col(label: impl Into<SharedString>, control: impl IntoElement) -> Div {
+pub fn col(cx: &App, label: impl Into<SharedString>, control: impl IntoElement) -> Div {
     div()
         .flex()
         .flex_col()
@@ -692,7 +696,7 @@ pub fn col(label: impl Into<SharedString>, control: impl IntoElement) -> Div {
         .flex_1()
         .flex_basis(px(0.))
         .min_w_0()
-        .child(div().text_size(px(Grid::TEXT_SMALL)).text_color(rgb(ChromeColors::INK2)).child(label.into()))
+        .child(div().text_size(px(Grid::TEXT_SMALL)).text_color(palette(cx).ink2_h()).child(label.into()))
         .child(control)
 }
 
@@ -720,7 +724,7 @@ pub fn pair(grow: impl IntoElement, fixed: impl IntoElement, fixed_w: Option<f32
 
 /// `.section`: a 13px medium title over rows `INSPECTOR_ROW_GAP` apart; sections are separated by space
 /// alone.
-pub fn section(title: impl Into<SharedString>) -> Div {
+pub fn section(cx: &App, title: impl Into<SharedString>) -> Div {
     div()
         .flex()
         .flex_col()
@@ -729,7 +733,7 @@ pub fn section(title: impl Into<SharedString>) -> Div {
             div()
                 .text_size(px(Grid::TEXT_LABEL))
                 .font_weight(parallax::gpui::FontWeight::MEDIUM)
-                .text_color(rgb(ChromeColors::INK))
+                .text_color(palette(cx).ink_h())
                 .child(title.into()),
         )
 }
@@ -752,7 +756,7 @@ pub fn disclosure(
     let chevron = div()
         .id(SharedString::from(format!("{id}-chevron")))
         .flex()
-        .text_color(rgb(ChromeColors::INK2))
+        .text_color(palette(cx).ink2_h())
         .rotate(parallax::gpui::radians(turn))
         .child(glyph(IconGlyph::Chevron))
         .transition(Props::ROTATE, timing(OPEN_MS, EASE_OUT));
@@ -778,7 +782,7 @@ pub fn disclosure(
                 .text_size(px(Grid::TEXT_LABEL))
                 .font_weight(parallax::gpui::FontWeight::MEDIUM)
                 .whitespace_nowrap()
-                .text_color(rgb(ChromeColors::INK))
+                .text_color(palette(cx).ink_h())
                 .child(title),
         );
     div()
@@ -790,8 +794,8 @@ pub fn disclosure(
 }
 
 /// `.empty`: what a panel says when there is nothing to edit.
-pub fn empty(text: impl Into<SharedString>) -> Div {
-    div().text_color(rgb(ChromeColors::INK2)).child(text.into())
+pub fn empty(cx: &App, text: impl Into<SharedString>) -> Div {
+    div().text_color(palette(cx).ink2_h()).child(text.into())
 }
 
 /// `Swap`: changing `key` overlaps the old content leaving with the new arriving.

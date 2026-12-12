@@ -1,7 +1,7 @@
 //! Desktop commands and the Parallax file chooser workflow.
 use super::*;
 use parallax::gpui::{Menu, MenuItem, PathFilter};
-use parallax_native_ui as native;
+use parallax_system as native;
 
 pub(super) fn install(cx: &mut App) {
     use MenuItem::Separator;

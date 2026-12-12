@@ -10,13 +10,13 @@ use everyword_core::{
     TemplateKind, TextAlign,
 };
 use parallax::gpui::{
-    AnyElement, App, ClickEvent, Entity, Role, SharedString, Window, canvas, div, prelude::*, px, rgb,
+    AnyElement, App, ClickEvent, Entity, Role, SharedString, Window, canvas, div, prelude::*, px,
 };
 use parallax::motion::{AnimateExt as _, Chain as _};
 
 use crate::icons::IconGlyph;
 use crate::motion::row_in;
-use crate::theme::{ChromeColors, Grid, float_glass};
+use crate::theme::{ChromeColors, Grid, float_glass, palette};
 use crate::ui::{
     Btn, Kind, Seg, Slider, Swatches, Tile, col, cols, empty, fit_status, group, pair, row, row_ctl, section,
     disclosure, select, stepper, swap, toggle, toggles, value,
@@ -159,13 +159,13 @@ fn format_panel(view: Entity<EditorShell>, window: &mut Window, cx: &mut App) ->
         Some(BlockKind::Table(table)) => table_section(&view, table.header_row, cx),
         Some(BlockKind::Code(code)) => sections(
             "code",
-            vec![section("Code").child(toggle("code-line-numbers", code.show_line_numbers, "Line numbers", {
+            vec![section(cx, "Code").child(toggle("code-line-numbers", code.show_line_numbers, "Line numbers", {
                 let view = view.clone();
                 move |on, _, cx| view.update(cx, |this, cx| this.mutate_active_code(cx, |c| c.show_line_numbers = on))
             })).into_any_element()],
         ),
         Some(BlockKind::Paragraph { .. }) => paragraph_panel(view, window, cx),
-        Some(BlockKind::Divider) | None => empty("Select a paragraph to edit its style.").into_any_element(),
+        Some(BlockKind::Divider) | None => empty(cx, "Select a paragraph to edit its style.").into_any_element(),
     }
 }
 
@@ -177,12 +177,12 @@ fn figure_section(view: &Entity<EditorShell>, width_pt: f32, page: SpaceBudget, 
     sections(
         "figure",
         vec![
-            section("Figure")
-                .child(row("Width", value(format!("{} pt", width.round()))))
+            section(cx, "Figure")
+                .child(row(cx, "Width", value(format!("{} pt", width.round()))))
                 .child(Slider::new("figure-width", "Figure width", width, (FIGURE_MIN_W, max), move |w, _, cx| {
                     resize.update(cx, |this, cx| this.resize_active_image(w, cx));
                 }))
-                .child(row("Kind", row_ctl(select("figure-kind", &kind_select, "Figure kind"))))
+                .child(row(cx, "Kind", row_ctl(select("figure-kind", &kind_select, "Figure kind"))))
                 .into_any_element(),
         ],
     )
@@ -195,10 +195,10 @@ fn table_section(view: &Entity<EditorShell>, header_row: bool, cx: &App) -> AnyE
     sections(
         "table",
         vec![
-            section("Table")
+            section(cx, "Table")
                 .child(cols([
-                    col("Rows", stepper("table-rows", &rows, "Rows")),
-                    col("Columns", stepper("table-columns", &columns, "Columns")),
+                    col(cx, "Rows", stepper("table-rows", &rows, "Rows")),
+                    col(cx, "Columns", stepper("table-columns", &columns, "Columns")),
                 ]))
                 .child(toggle("table-header-row", header_row, "Header row", move |on, _, cx| {
                     header.update(cx, |this, cx| this.mutate_active_table(cx, |t| t.header_row = on));
@@ -281,7 +281,7 @@ fn style_tab(view: &Entity<EditorShell>, window: &mut Window, cx: &mut App) -> A
         "text-format",
         "Text format",
         crate::SELBAR.map(|(flag, glyph_text, title)| {
-            parallax::widgets::SegmentItem::new(title).content(crate::format_glyph(flag, glyph_text, serif.clone()))
+            parallax::widgets::SegmentItem::new(title).content(crate::format_glyph(cx, flag, glyph_text, serif.clone()))
         }),
         crate::SELBAR.iter().enumerate().filter(|(_, (flag, ..))| fmt.has(*flag)).map(|(ix, _)| ix).collect(),
     )
@@ -326,7 +326,7 @@ fn style_tab(view: &Entity<EditorShell>, window: &mut Window, cx: &mut App) -> A
     sections(
         "style-tab",
         vec![
-            section("Font")
+            section(cx, "Font")
                 .child(pair(
                     select("font-family", &family, "Font family"),
                     stepper("font-size", &size, "Font size in points"),
@@ -335,10 +335,10 @@ fn style_tab(view: &Entity<EditorShell>, window: &mut Window, cx: &mut App) -> A
                 .child(select("font-weight", &weight, "Font weight"))
                 .child(formats)
                 .child(inks)
-                .child(col("Highlight", highlights))
-                .child(row("Emphasis", row_ctl(select("emphasis", &emphasis, "Emphasis"))))
+                .child(col(cx, "Highlight", highlights))
+                .child(row(cx, "Emphasis", row_ctl(select("emphasis", &emphasis, "Emphasis"))))
                 .into_any_element(),
-            section("Alignment")
+            section(cx, "Alignment")
                 .child(aligns)
                 .into_any_element(),
             // From here down, Pages' Text inspector: Spacing, Bullets & Lists (its list in the header,
@@ -352,9 +352,9 @@ fn style_tab(view: &Entity<EditorShell>, window: &mut Window, cx: &mut App) -> A
                     .flex()
                     .flex_col()
                     .gap(px(Grid::INSPECTOR_ROW_GAP))
-                    .child(row("Lines", short(stepper("line-height", &line, "Line spacing in lines"))))
-                    .child(row("Before paragraph", short(stepper("space-before", &before, "Space before paragraph"))))
-                    .child(row("After paragraph", short(stepper("space-after", &after, "Space after paragraph")))),
+                    .child(row(cx, "Lines", short(stepper("line-height", &line, "Line spacing in lines"))))
+                    .child(row(cx, "Before paragraph", short(stepper("space-before", &before, "Space before paragraph"))))
+                    .child(row(cx, "After paragraph", short(stepper("space-after", &after, "Space after paragraph")))),
                 window,
                 cx,
             )
@@ -364,7 +364,7 @@ fn style_tab(view: &Entity<EditorShell>, window: &mut Window, cx: &mut App) -> A
                 "Bullets & Lists",
                 false,
                 Some(select("list-kind", &list, "List").into_any_element()),
-                row("Level", row_ctl(group(levels))),
+                row(cx, "Level", row_ctl(group(levels))),
                 window,
                 cx,
             )
@@ -385,13 +385,13 @@ fn layout_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
     sections(
         "layout-tab",
         vec![
-            section("Indents")
+            section(cx, "Indents")
                 .child(cols([
-                    col("First line", stepper("first-line-indent", &first, "First line indent")),
-                    col("Inset", stepper("block-inset", &inset, "Block inset")),
+                    col(cx, "First line", stepper("first-line-indent", &first, "First line indent")),
+                    col(cx, "Inset", stepper("block-inset", &inset, "Block inset")),
                 ]))
                 .into_any_element(),
-            section("Decoration").children(decorations).into_any_element(),
+            section(cx, "Decoration").children(decorations).into_any_element(),
         ],
     )
 }
@@ -403,7 +403,7 @@ fn more_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
         (shell.next_style_select.clone(), shell.prefix_select.clone(), shell.number_format_select.clone());
     let sets = shell.saved_style_sets.clone();
     let numbered = style.numbering.is_some();
-    let mut numbering = section("Numbering").child(style_toggle(
+    let mut numbering = section(cx, "Numbering").child(style_toggle(
         "Number each",
         "Number each",
         numbered,
@@ -422,8 +422,8 @@ fn more_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
     ));
     if numbered {
         numbering = numbering
-            .child(row("Prefix", row_ctl(select("numbering-prefix", &prefix, "Numbering prefix"))))
-            .child(row("Format", row_ctl(select("numbering-format", &format, "Numbering format"))));
+            .child(row(cx, "Prefix", row_ctl(select("numbering-prefix", &prefix, "Numbering prefix"))))
+            .child(row(cx, "Format", row_ctl(select("numbering-format", &format, "Numbering format"))));
     }
     let set_rows: Vec<AnyElement> = sets
         .into_iter()
@@ -440,14 +440,14 @@ fn more_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
     sections(
         "more-tab",
         vec![
-            section("Flow")
-                .child(row("Enter starts", row_ctl(select("next-style", &next, "Next paragraph style"))))
+            section(cx, "Flow")
+                .child(row(cx, "Enter starts", row_ctl(select("next-style", &next, "Next paragraph style"))))
                 .child(style_toggle("Keep with next", "Keep with next", style.keep_with_next, style.id.clone(), view, |d, on| {
                     d.keep_with_next = on
                 }))
                 .into_any_element(),
             numbering.into_any_element(),
-            section("Style")
+            section(cx, "Style")
                 .child(
                     Btn::new("style-new", Kind::Well)
                         .icon(IconGlyph::Plus)
@@ -469,7 +469,7 @@ fn more_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
                         .on_click(on_shell(view, |this, window, cx| this.delete_selected_custom_style(window, cx))),
                 )
                 .into_any_element(),
-            section("Style sets")
+            section(cx, "Style sets")
                 .child(
                     Btn::new("style-set-save", Kind::Well)
                         .label("Save style set")
@@ -520,23 +520,23 @@ fn document_panel(view: Entity<EditorShell>, cx: &mut App) -> AnyElement {
     sections(
         "document",
         vec![
-            section("Paper").child(papers).into_any_element(),
-            section("Margins")
+            section(cx, "Paper").child(papers).into_any_element(),
+            section(cx, "Margins")
                 .child(cols([
-                    col("Top", stepper("margin-top", &top, "Top margin")),
-                    col("Bottom", stepper("margin-bottom", &bottom, "Bottom margin")),
-                    col("Sides", stepper("margin-sides", &sides, "Side margins")),
+                    col(cx, "Top", stepper("margin-top", &top, "Top margin")),
+                    col(cx, "Bottom", stepper("margin-bottom", &bottom, "Bottom margin")),
+                    col(cx, "Sides", stepper("margin-sides", &sides, "Side margins")),
                 ]))
                 .into_any_element(),
-            section("Header and footer")
-                .child(div().text_color(rgb(ChromeColors::INK2)).child("Click a header or footer on the page to edit it. Fields:"))
-                .children(BAND_FIELDS.iter().map(|(token, meaning)| row(*meaning, value(*token))))
+            section(cx, "Header and footer")
+                .child(div().text_color(palette(cx).ink2_h()).child("Click a header or footer on the page to edit it. Fields:"))
+                .children(BAND_FIELDS.iter().map(|(token, meaning)| row(cx, *meaning, value(*token))))
                 .into_any_element(),
-            section("Templates").children(templates).into_any_element(),
-            section("Document")
-                .child(row("Pages", value(pages.to_string())))
-                .child(row("Words", value(words.to_string())))
-                .child(row("Characters", value(chars.to_string())))
+            section(cx, "Templates").children(templates).into_any_element(),
+            section(cx, "Document")
+                .child(row(cx, "Pages", value(pages.to_string())))
+                .child(row(cx, "Words", value(words.to_string())))
+                .child(row(cx, "Characters", value(chars.to_string())))
                 .into_any_element(),
         ],
     )
@@ -590,12 +590,12 @@ pub fn render_image_staging_panel(
     });
     let fits_a_page = height_pt <= empty_page.remaining_height_pt && width_pt <= empty_page.available_width_pt;
     let status = match *fit {
-        FitOutcome::Fits { .. } => fit_status(
+        FitOutcome::Fits { .. } => fit_status(cx, 
             true,
             format!("Fits on page {}, {} pt to spare", page + 1, (budget.remaining_height_pt - height_pt).floor()),
             None,
         ),
-        FitOutcome::NotEnoughSpace { overflow_width_pt, overflow_height_pt, suggested_width_pt, .. } => fit_status(
+        FitOutcome::NotEnoughSpace { overflow_width_pt, overflow_height_pt, suggested_width_pt, .. } => fit_status(cx, 
             false,
             // The design only meets a figure too tall; one wider than the column says so the same way.
             if overflow_width_pt > 0.0 {
@@ -651,7 +651,7 @@ pub fn render_image_staging_panel(
                         .gap(px(Grid::INSPECTOR_ROW_GAP))
                         .children(tiles),
                 )
-                .child(row("Width", value(format!("{} × {} pt", width_pt.round(), height_pt.round()))))
+                .child(row(cx, "Width", value(format!("{} × {} pt", width_pt.round(), height_pt.round()))))
                 .child(Slider::new(
                     "stage-width",
                     "Figure width",
@@ -661,7 +661,7 @@ pub fn render_image_staging_panel(
                         resize.update(cx, |this, cx| this.dispatch_image_staging(ImageStagingEvent::SetWidth(w), window, cx));
                     },
                 ))
-                .child(row("Align", aligns))
+                .child(row(cx, "Align", aligns))
                 .child(status.id("figure-fit").role(Role::Status))
                 .child(
                     div()

@@ -165,7 +165,8 @@ impl Veil {
 }
 
 /// One of `design.glass`: `tint` at `alpha` laid over the backdrop blurred by `frost` and saturated by
-/// `saturation`; `edge` is the alpha of the 1px white light on the edge that faces the canvas.
+/// `saturation`; `edge` is the alpha of the 1px light on the edge that faces the canvas, drawn in
+/// `edge_rgb` (white on the dark desk, ink on the light one).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlassSpec {
     pub tint: u32,
@@ -173,15 +174,156 @@ pub struct GlassSpec {
     pub frost: f32,
     pub saturation: f32,
     pub edge: f32,
+    pub edge_rgb: u32,
     pub fallback: u32,
 }
 
-/// Bar, navigator, inspector.
-pub const CHROME_GLASS: GlassSpec =
-    GlassSpec { tint: 0x25262f, alpha: 0.84, frost: 40., saturation: 1.7, edge: 0.08, fallback: 0x21222a };
+/// Bar, navigator, inspector (dark desk).
+pub const CHROME_GLASS: GlassSpec = GlassSpec {
+    tint: 0x25262f,
+    alpha: 0.84,
+    frost: 40.,
+    saturation: 1.7,
+    edge: 0.08,
+    edge_rgb: 0xffffff,
+    fallback: 0x21222a,
+};
 /// Menus, selection bar, page counter, figure sheet. A little denser because it always sits on paper.
-pub const FLOAT_GLASS: GlassSpec =
-    GlassSpec { tint: 0x25262f, alpha: 0.88, frost: 36., saturation: 1.7, edge: 0.1, fallback: 0x22232b };
+pub const FLOAT_GLASS: GlassSpec = GlassSpec {
+    tint: 0x25262f,
+    alpha: 0.88,
+    frost: 36.,
+    saturation: 1.7,
+    edge: 0.1,
+    edge_rgb: 0xffffff,
+    fallback: 0x22232b,
+};
+
+/// The chrome through one appearance: every colour a piece of glass or a label is painted in, as one
+/// row of data per appearance. Paper colours (`ChromeColors::PAPER*`) are the document's, not the
+/// chrome's, and stay put in both.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    pub ground: u32,
+    pub ink: u32,
+    pub ink2: u32,
+    pub ink3: u32,
+    pub violet: u32,
+    pub violet_btn: u32,
+    pub violet_hover: u32,
+    pub violet_on: u32,
+    pub mint: u32,
+    pub amber: u32,
+    pub coral: u32,
+    /// The switch knob and slider knob: paper-light on the dark desk, white on the light one.
+    pub knob: u32,
+    /// Veils are white at these alphas on the dark desk, black on the light one.
+    pub veil_lightness: f32,
+    pub chrome_glass: GlassSpec,
+    pub float_glass: GlassSpec,
+}
+
+impl Palette {
+    pub const DARK: Palette = Palette {
+        ground: ChromeColors::GROUND,
+        ink: ChromeColors::INK,
+        ink2: ChromeColors::INK2,
+        ink3: ChromeColors::INK3,
+        violet: ChromeColors::VIOLET,
+        violet_btn: ChromeColors::VIOLET_BTN,
+        violet_hover: ChromeColors::VIOLET_HOVER,
+        violet_on: ChromeColors::VIOLET_ON,
+        mint: ChromeColors::MINT,
+        amber: ChromeColors::AMBER,
+        coral: ChromeColors::CORAL,
+        knob: ChromeColors::INK,
+        veil_lightness: 1.,
+        chrome_glass: CHROME_GLASS,
+        float_glass: FLOAT_GLASS,
+    };
+    /// The light desk: white paper on a cool grey ground, glass tinted near-white at the same alphas,
+    /// inks one step darker than the dark desk's (they must hold on light glass), status colours
+    /// deepened until they read on white.
+    pub const LIGHT: Palette = Palette {
+        ground: 0xe7e8ee,
+        ink: 0x1b1c24,
+        ink2: 0x555763,
+        ink3: 0x9a9cab,
+        violet: 0x6d4aff,
+        violet_btn: 0x6440ee,
+        violet_hover: 0x7356f5,
+        violet_on: 0xe2dcfb,
+        mint: 0x0e8a5f,
+        amber: 0xa96f0e,
+        coral: 0xd94838,
+        knob: 0xffffff,
+        veil_lightness: 0.,
+        chrome_glass: GlassSpec {
+            tint: 0xf4f5f9,
+            alpha: 0.82,
+            frost: 40.,
+            saturation: 1.6,
+            edge: 0.1,
+            edge_rgb: 0x14151c,
+            fallback: 0xe9ebf1,
+        },
+        float_glass: GlassSpec {
+            tint: 0xf4f5f9,
+            alpha: 0.9,
+            frost: 36.,
+            saturation: 1.6,
+            edge: 0.12,
+            edge_rgb: 0x14151c,
+            fallback: 0xeef0f5,
+        },
+    };
+
+    /// A veil: `veil_lightness` at `alpha`.
+    pub fn veil(self, alpha: f32) -> Hsla {
+        hsla(0., 0., self.veil_lightness, alpha)
+    }
+    pub fn ink_h(self) -> Hsla {
+        rgb(self.ink).into()
+    }
+    pub fn ink2_h(self) -> Hsla {
+        rgb(self.ink2).into()
+    }
+    pub fn violet_h(self) -> Hsla {
+        rgb(self.violet).into()
+    }
+}
+
+pub fn palette_for(appearance: Appearance) -> Palette {
+    match appearance {
+        Appearance::Dark => Palette::DARK,
+        Appearance::Light => Palette::LIGHT,
+    }
+}
+
+/// The appearance the chrome is currently painted in, kept beside the theme so raw `div` chrome (which
+/// the theme cannot reach) reads the same palette the widgets do.
+#[derive(Clone, Copy)]
+pub struct ChromeAppearance(pub Appearance);
+
+impl Global for ChromeAppearance {}
+
+/// The palette for the current appearance; the dark desk until startup records one.
+pub fn palette(cx: &App) -> Palette {
+    cx.try_global::<ChromeAppearance>().map_or(Palette::DARK, |a| palette_for(a.0))
+}
+
+/// A glass edge light as a colour: `spec.edge_rgb` at `spec.edge` alpha.
+pub fn edge_color(spec: GlassSpec) -> Hsla {
+    #[allow(clippy::useless_conversion)]
+    { rgb(spec.edge_rgb).opacity(spec.edge).into() }
+}
+
+/// The behaviour row `launch` resolved, kept so a window can rebuild the theme when the OS flips
+/// light/dark (`Theme::sync_system_appearance` takes no `cx` in its build closure).
+#[derive(Clone, Copy)]
+pub struct LaunchBehaviour(pub Behaviour);
+
+impl Global for LaunchBehaviour {}
 
 /// A drop shadow as `(y, blur, alpha)` of black.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -253,7 +395,7 @@ pub fn register_shaders(cx: &mut App) {
 /// its solid `fallback`.
 pub fn glass<S: Styled>(el: S, cx: &App, spec: GlassSpec, edge: GlassEdge) -> S {
     let fallback: Hsla = rgb(spec.fallback).into();
-    let light = Veil::at(spec.edge);
+    let light = rgb(spec.edge_rgb).opacity(spec.edge);
     let el = match cx.try_global::<RegisteredShaders>().and_then(|s| s.glass) {
         Some(shader) => {
             let tint = rgb(spec.tint);
@@ -278,7 +420,8 @@ pub fn glass<S: Styled>(el: S, cx: &App, spec: GlassSpec, edge: GlassEdge) -> S 
 /// Floating glass: continuous corners of `radius`, the float material, its edge all round and its
 /// shadow (`ui.tsx`'s `Float`).
 pub fn float_glass<S: Styled>(el: S, cx: &App, radius: f32) -> S {
-    glass(continuous(el, radius), cx, FLOAT_GLASS, GlassEdge::All).shadow(vec![FLOAT_SHADOW.shadow()])
+    glass(continuous(el, radius), cx, palette(cx).float_glass, GlassEdge::All)
+        .shadow(vec![FLOAT_SHADOW.shadow()])
 }
 
 /// iOS / `CreatorStudio` continuous corners.
@@ -289,28 +432,30 @@ pub fn continuous<S: Styled>(el: S, radius_px: f32) -> S {
 /// The everyword theme: every Parallax widget restyled from the data above. Controls on glass are
 /// white veils, never fixed greys; violet appears only on a selected tile, the primary button, the
 /// caret, the focus ring and the text selection.
-pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
-    let mut theme = Theme::neutral(Appearance::Dark, behaviour);
+pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
+    let mut theme = Theme::neutral(appearance, behaviour);
+    let pal = palette_for(appearance);
+    let float_glass = pal.float_glass;
 
-    let ink: Hsla = rgb(ChromeColors::INK).into();
-    let ink_2: Hsla = rgb(ChromeColors::INK2).into();
-    let ink_3: Hsla = rgb(ChromeColors::INK3).into();
-    let violet: Hsla = rgb(ChromeColors::VIOLET).into();
-    let violet_btn: Hsla = rgb(ChromeColors::VIOLET_BTN).into();
-    let violet_hover: Hsla = rgb(ChromeColors::VIOLET_HOVER).into();
-    let violet_on: Hsla = rgb(ChromeColors::VIOLET_ON).into();
+    let ink: Hsla = rgb(pal.ink).into();
+    let ink_2: Hsla = rgb(pal.ink2).into();
+    let ink_3: Hsla = rgb(pal.ink3).into();
+    let violet: Hsla = rgb(pal.violet).into();
+    let violet_btn: Hsla = rgb(pal.violet_btn).into();
+    let violet_hover: Hsla = rgb(pal.violet_hover).into();
+    let violet_on: Hsla = rgb(pal.violet_on).into();
     let (well, well_hover, thumb, track) =
-        (Veil::at(Veil::WELL), Veil::at(Veil::WELL_HOVER), Veil::at(Veil::THUMB), Veil::at(Veil::TRACK));
+        (pal.veil(Veil::WELL), pal.veil(Veil::WELL_HOVER), pal.veil(Veil::THUMB), pal.veil(Veil::TRACK));
     let none = transparent_black();
 
     let c = &mut theme.colors;
-    c.background = rgb(ChromeColors::GROUND).into();
-    c.surface = rgb(FLOAT_GLASS.fallback).into();
+    c.background = rgb(pal.ground).into();
+    c.surface = rgb(float_glass.fallback).into();
     c.surface_foreground = ink;
     c.foreground = ink;
     c.muted = well;
     c.muted_foreground = ink_2;
-    c.border = Veil::at(FLOAT_GLASS.edge);
+    c.border = edge_color(float_glass);
     c.input = thumb;
     c.primary = violet_btn;
     c.primary_hover = violet_hover;
@@ -322,7 +467,7 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
     c.secondary_foreground = ink;
     c.accent = well;
     c.accent_foreground = ink;
-    c.danger = rgb(ChromeColors::CORAL).into();
+    c.danger = rgb(pal.coral).into();
     c.ring = violet;
     c.selection = violet.opacity(0.28);
     c.shadow = hsla(0., 0., 0., FLOAT_SHADOW.alpha);
@@ -478,9 +623,9 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
             continuous(s, Grid::MENU_RADIUS)
                 .p(menu_pad)
                 .min_w(px(Grid::MENU_MIN_W))
-                .bg(rgb(FLOAT_GLASS.fallback))
+                .bg(rgb(float_glass.fallback))
                 .border_1()
-                .border_color(Veil::at(FLOAT_GLASS.edge))
+                .border_color(edge_color(float_glass))
                 .shadow(vec![FLOAT_SHADOW.shadow()])
         });
 
@@ -537,15 +682,15 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
     theme.styles.switch = StyleSheet::default()
         .part(TogglePart::Indicator, move |s| s.rounded_full().bg(thumb).border_0())
         .part_state(TogglePart::Indicator, State::Checked, move |s| s.bg(violet_btn))
-        .part(TogglePart::Thumb, move |s| s.rounded_full().bg(ink));
+        .part(TogglePart::Thumb, move |s| s.rounded_full().bg(rgb(pal.knob)));
 
-    fn menu_surface<S: Styled>(s: S) -> S {
+    let menu_surface = move |s: StateStyle| {
         continuous(s, Grid::MENU_RADIUS)
-            .bg(rgb(FLOAT_GLASS.fallback))
+            .bg(rgb(float_glass.fallback))
             .border_1()
-            .border_color(Veil::at(FLOAT_GLASS.edge))
+            .border_color(edge_color(float_glass))
             .shadow(vec![FLOAT_SHADOW.shadow()])
-    }
+    };
     theme.styles.menu = StyleSheet::default()
         .part(MenuPart::Surface, menu_surface)
         .part(MenuPart::Item, move |s| s.rounded(px(Grid::CONTROL_RADIUS)).h(px(Grid::CONTROL_H)));
@@ -580,6 +725,26 @@ pub fn everyword_theme(behaviour: &Behaviour) -> Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palettes_are_one_row_per_appearance() {
+        // (appearance, veil lightness, ground is the desk's own colour)
+        for (appearance, lightness) in [(Appearance::Dark, 1.), (Appearance::Light, 0.)] {
+            let pal = palette_for(appearance);
+            assert_eq!(pal.veil_lightness, lightness, "{appearance:?} veils");
+            assert_eq!(pal.ground, match appearance {
+                Appearance::Dark => ChromeColors::GROUND,
+                _ => pal.ground,
+            });
+            // Light inks must be dark enough to read on the light glass fallback, and vice versa:
+            // the ink is on the opposite side of mid-grey from the ground in both appearances.
+            let ink_luma = (pal.ink >> 16 & 0xff) as i32;
+            let ground_luma = (pal.ground >> 16 & 0xff) as i32;
+            assert!((ink_luma - ground_luma).abs() > 100, "{appearance:?} ink/ground contrast");
+        }
+        assert_ne!(Palette::DARK.ink, Palette::LIGHT.ink);
+        assert_ne!(Palette::DARK.float_glass.fallback, Palette::LIGHT.float_glass.fallback);
+    }
 
     #[test]
     fn chrome_paddings_sit_on_the_4px_unit() {

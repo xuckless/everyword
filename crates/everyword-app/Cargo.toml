@@ -17,8 +17,8 @@ everyword-core.workspace = true
 everyword-store.workspace = true
 log = "0.4"
 parallax.workspace = true
-parallax-native-ui = "0.8"
-parallax-style = "0.8"
+parallax-system = "0.9"
+parallax-style = "0.9"
 uuid = { version = "1", features = ["v4", "js"] }
 
 [target.'cfg(not(any(target_os = "android", target_family = "wasm")))'.dependencies]

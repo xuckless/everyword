@@ -37,8 +37,8 @@ use parallax::motion::implicit::Phase;
 use parallax::motion::{AnimateExt as _, Chain as _, Implicit, ImplicitExt as _, Presence};
 use parallax::widgets::text_field::{TextField, TextFieldEvent, TextFieldPart};
 use parallax::widgets::{
-    DropdownMenu, MenuBuilder as _, MenuItem, Root, ScrollView, ScrollbarMode, Scrollbars, SelectEvent,
-    SelectItem, SelectState, SpinButtonEvent, SpinButtonState, State, Theme,
+    Appearance, DropdownMenu, MenuBuilder as _, MenuItem, Root, ScrollView, ScrollbarMode, Scrollbars,
+    SelectEvent, SelectItem, SelectState, SpinButtonEvent, SpinButtonState, State, Theme,
 };
 
 use crate::editor::{DocumentCanvas, DocumentLayout, FontCatalog, VisualRowKind, paint_vector_figure, word_range_at};
@@ -50,8 +50,8 @@ use crate::motion::{
     timing,
 };
 use crate::theme::{
-    CHROME_GLASS, ChromeColors, GlassEdge, Grid, Veil, continuous, everyword_theme, float_glass, glass,
-    register_shaders,
+    ChromeAppearance, ChromeColors, GlassEdge, Grid, LaunchBehaviour, Veil, continuous, everyword_theme,
+    float_glass, glass, palette, register_shaders,
 };
 use crate::ui::{Btn, Kind, Seg, anchor, pressable};
 
@@ -451,8 +451,9 @@ impl EditorShell {
             },
         ));
         // `.doc-title`: always editable; glass at rest, a well on hover, a violet ring while focused.
+        let pal = palette(cx);
         let title_field = cx.new(|cx| {
-            let well = Veil::at(Veil::WELL);
+            let well = pal.veil(Veil::WELL);
             let mut tf = TextField::new("doc-title-field", cx)
                 .label("Document title")
                 .placeholder("Untitled")
@@ -467,12 +468,12 @@ impl EditorShell {
                 })
                 .part_state(TextFieldPart::Field, State::Hovered, move |s| s.bg(well))
                 .part_state(TextFieldPart::Field, State::Focused, move |s| {
-                    s.bg(well).border_color(rgb(ChromeColors::VIOLET))
+                    s.bg(well).border_color(pal.violet_h())
                 })
                 .part(TextFieldPart::Input, |s| {
                     s.text_size(px(Grid::TEXT_LABEL))
                         .font_weight(GpuiFontWeight::MEDIUM)
-                        .text_color(rgb(ChromeColors::INK))
+                        .text_color(pal.ink_h())
                 });
             tf.set_text(&initial_title, window, cx);
             tf
@@ -2359,11 +2360,11 @@ impl EditorShell {
         true
     }
 
-    fn save_status_meta(&self) -> (u32, &'static str) {
+    fn save_status_meta(&self, cx: &App) -> (u32, &'static str) {
         match self.save_state {
-            SaveState::Saved { .. } => (ChromeColors::MINT, "Saved"),
-            SaveState::Dirty { .. } | SaveState::Saving { .. } => (ChromeColors::AMBER, "Saving"),
-            SaveState::Failed { .. } => (ChromeColors::CORAL, "Save failed"),
+            SaveState::Saved { .. } => (palette(cx).mint, "Saved"),
+            SaveState::Dirty { .. } | SaveState::Saving { .. } => (palette(cx).amber, "Saving"),
+            SaveState::Failed { .. } => (palette(cx).coral, "Save failed"),
         }
     }
 }
@@ -2583,11 +2584,11 @@ pub(crate) const SELBAR: [(FormatFlag, &str, &str); 4] = [
 ];
 /// A text format's glyph (B, I, U, S) set in the look it gives, for the selection bar's buttons and the
 /// inspector's format toggles. Either changes a selection's text, or a bare caret's next typing.
-pub(crate) fn format_glyph(flag: FormatFlag, glyph_text: &'static str, serif: SharedString) -> parallax::gpui::Div {
+pub(crate) fn format_glyph(cx: &App, flag: FormatFlag, glyph_text: &'static str, serif: SharedString) -> parallax::gpui::Div {
     div()
         .font_family(serif)
         .font_weight(GpuiFontWeight::MEDIUM)
-        .text_color(rgb(ChromeColors::INK))
+        .text_color(palette(cx).ink_h())
         .map(|d| match flag {
             FormatFlag::Bold => d.font_weight(GpuiFontWeight::BOLD),
             FormatFlag::Italic => d.italic(),
@@ -2621,11 +2622,11 @@ impl EditorShell {
             .gap(px(Grid::U * 2.))
             .pl(px(Grid::U * 2.))
             .pr(px(Grid::U * 2.5))
-            .child(traffic_dot("tl-close", ChromeColors::CORAL, "Close window", dots_hot, window, cx, close))
-            .child(traffic_dot("tl-minimize", ChromeColors::AMBER, "Minimize window", dots_hot, window, cx, |_, w, _| {
+            .child(traffic_dot("tl-close", palette(cx).coral, "Close window", dots_hot, window, cx, close))
+            .child(traffic_dot("tl-minimize", palette(cx).amber, "Minimize window", dots_hot, window, cx, |_, w, _| {
                 w.minimize_window()
             }))
-            .child(traffic_dot("tl-zoom", ChromeColors::MINT, "Zoom window", dots_hot, window, cx, |_, w, _| {
+            .child(traffic_dot("tl-zoom", palette(cx).mint, "Zoom window", dots_hot, window, cx, |_, w, _| {
                 w.zoom_window()
             }));
 
@@ -2636,7 +2637,7 @@ impl EditorShell {
             .items_center()
             .gap(px(Grid::U * 1.5))
             .text_size(px(Grid::TEXT_SMALL))
-            .text_color(rgb(ChromeColors::INK2))
+            .text_color(palette(cx).ink2_h())
             .child(
                 // `.save i { transition: background-color var(--t-open) }`, and `pulse0`/`pulse1`: a mint
                 // box-shadow that spreads to two units and fades. The ring takes a new id per save, which
@@ -2657,7 +2658,7 @@ impl EditorShell {
                                 .rounded_full()
                                 .shadow(vec![save_ring(motion::PULSE_SPREAD, Hsla::transparent_black())])
                                 .transition(Props::SHADOW, timing(PULSE_MS, motion::EASE_OUT))
-                                .starting_style(|s| s.shadow(vec![save_ring(0., rgb(ChromeColors::MINT).into())])),
+                                .starting_style(|s| s.shadow(vec![save_ring(0., rgb(palette(cx).mint).into())])),
                         )
                     })
                     .transition(Props::COLORS, timing(motion::OPEN_MS, motion::EASE)),
@@ -2806,7 +2807,7 @@ impl EditorShell {
 
         // Chrome over the desk takes the pointer (the canvas under it never shows its I-beam or takes a
         // click here); the wheel still scrolls the canvas that runs under the bar.
-        glass(div(), cx, CHROME_GLASS, GlassEdge::Bottom)
+        glass(div(), cx, palette(cx).chrome_glass, GlassEdge::Bottom)
             .block_mouse_except_scroll()
             .size_full()
             .px(px(Grid::BAR_PAD))
@@ -2862,7 +2863,7 @@ impl EditorShell {
             };
             div().flex().flex_col().gap(px(Grid::U)).children(rows).into_any_element()
         });
-        glass(div(), cx, CHROME_GLASS, GlassEdge::Right)
+        glass(div(), cx, palette(cx).chrome_glass, GlassEdge::Right)
             .occlude()
             .id("navigator")
             .aria_label("Navigator")
@@ -2967,7 +2968,7 @@ fn page_thumb(
         .rounded(px(Grid::CONTROL_RADIUS))
         .cursor_pointer()
         .text_size(px(Grid::TEXT_SMALL))
-        .text_color(rgb(if on || over { ChromeColors::INK } else { ChromeColors::INK2 }))
+        .text_color(rgb(if on || over { palette(cx).ink } else { palette(cx).ink2 }))
         .on_hover(on_hover)
         .on_click(move |_, _, cx| view.update(cx, |this, cx| this.reveal_page(page, cx)))
         .child(
@@ -2987,7 +2988,7 @@ fn page_thumb(
                             .h(px(thumb_h + ring * 2.))
                             .rounded(px(1. + ring))
                             .border(px(1.5))
-                            .border_color(rgb(ChromeColors::VIOLET)),
+                            .border_color(palette(cx).violet_h()),
                     )
                 }),
         )
@@ -3027,10 +3028,10 @@ fn outline_row(
         .when(indented, |d| d.pl(px(Grid::U * 5.)))
         .rounded(px(Grid::CONTROL_RADIUS))
         .cursor_pointer()
-        .text_color(rgb(if strong || on || over { ChromeColors::INK } else { ChromeColors::INK2 }))
+        .text_color(rgb(if strong || on || over { palette(cx).ink } else { palette(cx).ink2 }))
         .bg(match (on, over) {
-            (true, _) => Veil::at(Veil::THUMB),
-            (false, true) => Veil::at(Veil::WELL),
+            (true, _) => palette(cx).veil(Veil::THUMB),
+            (false, true) => palette(cx).veil(Veil::WELL),
             (false, false) => parallax::gpui::transparent_black(),
         })
         .on_hover(on_hover)
@@ -3056,7 +3057,7 @@ impl Render for EditorShell {
         let theme_background = theme.colors.background;
         let ink = theme.colors.foreground;
         let ring = theme.size.focus_ring_width;
-        let violet: Hsla = rgb(ChromeColors::VIOLET).into();
+        let violet: Hsla = palette(cx).violet_h();
 
         // 1. The client-side frame: inset and corner radii follow tiling, so OS blur and shadow match.
         let (csd_inset, win_radii, framed_csd, resize_edges) = match window.window_decorations() {
@@ -3218,7 +3219,7 @@ impl Render for EditorShell {
             staging_open,
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
-            status: self.save_status_meta(),
+            status: self.save_status_meta(cx),
             saves: self.saves,
             title_w,
         };
@@ -3263,8 +3264,8 @@ impl Render for EditorShell {
                 // `.seam`: 8px of grip over the glass's edge; its 2px line shows on hover, violet while held.
                 let line = match seam_state {
                     InspectorSeamState::Idle => parallax::gpui::transparent_black(),
-                    InspectorSeamState::Hovered => Veil::at(Veil::THUMB),
-                    InspectorSeamState::Dragging { .. } => rgb(ChromeColors::VIOLET).into(),
+                    InspectorSeamState::Hovered => palette(cx).veil(Veil::THUMB),
+                    InspectorSeamState::Dragging { .. } => palette(cx).violet_h(),
                 };
                 let seam = div()
                     .id("inspector-resize-seam")
@@ -3305,7 +3306,7 @@ impl Render for EditorShell {
                             .bg(line)
                             .transition(Props::COLORS, motion::hover()),
                     );
-                glass(div(), cx, CHROME_GLASS, GlassEdge::Left)
+                glass(div(), cx, palette(cx).chrome_glass, GlassEdge::Left)
                     .occlude()
                     .relative()
                     .w(px(shown_inspector_w))
@@ -3405,6 +3406,7 @@ impl Render for EditorShell {
         });
 
         // 8. The figure's flight onto the page and its landing pulse, painted over everything.
+        let mint = palette(cx).mint;
         let overlay = (flight_frame.is_some() || landed_frame.is_some()).then(|| {
             canvas(
                 |_, _, _| {},
@@ -3420,7 +3422,7 @@ impl Render for EditorShell {
                             Corners::all(px(4. + spread)),
                             parallax::gpui::transparent_black(),
                             parallax::gpui::Edges::all(px(spread)),
-                            rgb(ChromeColors::MINT).opacity(alpha),
+                            rgb(mint).opacity(alpha),
                             parallax::gpui::BorderStyle::Solid,
                         ));
                     }
@@ -3575,10 +3577,10 @@ impl Render for EditorShell {
                     .size_full()
                     .overflow_hidden()
                     .bg(theme_background)
-                    .when(framed_csd, |el| el.border_1().border_color(Veil::at(CHROME_GLASS.edge)))
+                    .when(framed_csd, |el| el.border_1().border_color(palette(cx).veil(palette(cx).chrome_glass.edge)))
                     .flex()
                     .flex_col()
-                    .child(div().flex_none().px(px(Grid::BAR_PAD)).child(parallax_native_ui::AppMenuBar::new()))
+                    .child(div().flex_none().px(px(Grid::BAR_PAD)).child(parallax_system::AppMenuBar::new()))
                     .child(div().relative().flex_1().min_h_0().child(inner_shell)),
             )
             .when_some(resize_edges, |frame, tiled| {
@@ -3662,7 +3664,7 @@ impl EditorShell {
                     .items_center()
                     .whitespace_nowrap()
                     .child(format!("Page {} of {pages}", page + 1))
-                    .child(div().mx(px(Grid::U * 2.)).size(px(3.)).rounded_full().bg(rgb(ChromeColors::INK2)))
+                    .child(div().mx(px(Grid::U * 2.)).size(px(3.)).rounded_full().bg(palette(cx).ink2_h()))
                     .child(format!("{words} words")),
             )
             .into_any_element()
@@ -3673,7 +3675,7 @@ impl EditorShell {
         let format = self.effective_typing_format();
         let buttons = SELBAR.map(|(flag, glyph_text, title)| {
             Btn::new(SharedString::from(format!("selbar-{title}")), Kind::Ghost)
-                .content(format_glyph(flag, glyph_text, self.fonts.serif.clone()))
+                .content(format_glyph(cx, flag, glyph_text, self.fonts.serif.clone()))
                 .title(title)
                 .on(format.has(flag))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.toggle_format_on_active(flag, window, cx)))
@@ -3742,7 +3744,7 @@ fn traffic_dot(
         .size(px(Grid::TRAFFIC_DOT))
         .rounded_full()
         .cursor_pointer()
-        .map(|d| if hot { d.bg(rgb(hover_hex)) } else { d.bg(Veil::at(Veil::THUMB)) })
+        .map(|d| if hot { d.bg(rgb(hover_hex)) } else { d.bg(palette(cx).veil(Veil::THUMB)) })
         .on_click(on_click)
         .transition(Props::COLORS, motion::hover());
     pressable(id.into(), false, dot, |d| d, window, cx).into_any_element()
@@ -3852,8 +3854,15 @@ pub fn launch(cx: &mut App) {
     ]);
 
     // The behaviour row with the device's primary input (touch or pointer) probed once, for density.
+    // The theme follows the OS light/dark appearance (`open_document_window` keeps it in step per
+    // window); the palette global is what raw chrome reads beside the widgets' theme.
     match parallax::platform::behaviour::device_behaviour() {
-        Ok(behaviour) => everyword_theme(&behaviour).set(cx),
+        Ok(behaviour) => {
+            let appearance = Appearance::of_window(cx.window_appearance());
+            cx.set_global(ChromeAppearance(appearance));
+            cx.set_global(LaunchBehaviour(behaviour));
+            everyword_theme(&behaviour, appearance).set(cx);
+        }
         Err(error) => log::error!("cannot resolve platform behaviour: {error}"),
     }
     cx.activate(true);
@@ -4025,6 +4034,20 @@ fn open_document_window(
         ..Default::default()
     };
     cx.open_window(options, move |window, cx| {
+        // Follow the OS appearance for this window's lifetime: the widgets read the synced theme,
+        // raw chrome reads the palette global (registered first, so it lands before the theme's
+        // refresh redraws).
+        window
+            .observe_window_appearance(|window, cx| {
+                cx.set_global(ChromeAppearance(Appearance::of_window(window.appearance())));
+            })
+            .detach();
+        if let Some(behaviour) = cx.try_global::<LaunchBehaviour>().map(|b| b.0) {
+            Theme::sync_system_appearance(window, cx, move |appearance| {
+                everyword_theme(&behaviour, appearance)
+            })
+            .detach();
+        }
         let shell = cx.new(|cx| {
             let mut s = EditorShell::with_vault(document, vault, window, cx);
             setup(&mut s, window, cx);
