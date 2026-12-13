@@ -3007,12 +3007,14 @@ impl EditorShell {
             });
         });
         let (dots_hot, on_dots_hover) = ui::hovered(&"traffic-dots".into(), window, cx);
+        // No container gap: each dot's hit box is exactly the design pitch (dot + 2u), so the
+        // three boxes tile back-to-back. A gap on top of enlarged targets pushed the visible
+        // circles far apart (32px centres for 12px dots).
         let dots = div()
             .id("traffic-dots")
             .on_hover(on_dots_hover)
             .flex()
             .items_center()
-            .gap(px(Grid::U * 2.))
             .pl(px(Grid::U * 2.))
             .pr(px(Grid::U * 2.5))
             .child(traffic_dot("tl-close", palette(cx).coral, "Close window", dots_hot, window, cx, close))
@@ -4328,13 +4330,14 @@ fn traffic_dot(
         .read(cx)
         .clone();
     let activate_key = on_activate.clone();
-    // The dot stays 12px; its hit box is the 24px minimum target, so a finger can land it.
+    // The dot stays 12px on the design's 20px pitch (dot + 2u): the hit box is that pitch, so
+    // the three targets tile the strip with no dead zones and the circles keep their 8px gap.
     let dot = div()
         .id(id)
         .role(parallax::gpui::Role::Button)
         .aria_label(label)
         .track_focus(&focus)
-        .size(px(Grid::MIN_TARGET))
+        .size(px(Grid::TRAFFIC_DOT + Grid::U * 2.))
         .flex()
         .items_center()
         .justify_center()
