@@ -143,6 +143,21 @@ impl EditorShell {
         cx.notify();
     }
 
+    /// One find-bar field row: the field (with its Cut/Copy/Paste/Select-All context menu)
+    /// flexing to fill its row.
+    fn field_row(&self, kind: FieldKind, field: &Entity<TextField>, cx: &mut Context<Self>) -> Div {
+        div().flex_1().min_w_0().child(ui::ctx_menu(
+            match kind {
+                FieldKind::FindQuery => "find-query-context",
+                FieldKind::FindReplace => "find-replace-context",
+                FieldKind::Title => "find-context",
+            },
+            "Text",
+            field.clone(),
+            self.field_context_items(kind, field, cx),
+        ))
+    }
+
     /// Find and replace, on floating glass under the bar.
     pub(crate) fn render_find_bar(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let FindState::Open { matches, current } = &self.find else {
@@ -154,7 +169,8 @@ impl EditorShell {
             (Some(i), n) => format!("{} of {n}", i + 1),
             (None, n) => format!("{n} matches"),
         };
-        let toggles = OPTION_TOGGLES.iter().map(|toggle| {
+        // Collected eagerly: the lazy iterator would hold its `cx` borrow across the field rows.
+        let toggles: Vec<_> = OPTION_TOGGLES.iter().map(|toggle| {
             let mut options = self.find_options;
             let on = *(toggle.flag)(&mut options);
             let flag = toggle.flag;
@@ -168,8 +184,8 @@ impl EditorShell {
                     this.refresh_find();
                     this.select_current_match(window, cx);
                 }))
-        });
-        let field = |field: &Entity<TextField>| div().flex_1().min_w_0().child(field.clone());
+        }).collect();
+        // (fields are built by `field_row` below, which carries each field's context menu)
         // Never wider than the window: on a phone the full bar would run off the edge. The live
         // viewport width, not the stage anchor (which lags a resize by a frame).
         let stage_w = self.viewport_w;
@@ -196,7 +212,7 @@ impl EditorShell {
                         .flex()
                         .items_center()
                         .gap(px(2.))
-                        .child(field(&self.find_field))
+                        .child(self.field_row(FieldKind::FindQuery, &self.find_field, cx))
                         .child(
                             div()
                                 .flex_none()
@@ -221,7 +237,7 @@ impl EditorShell {
                         .flex()
                         .items_center()
                         .gap(px(Grid::U))
-                        .child(field(&self.replace_field))
+                        .child(self.field_row(FieldKind::FindReplace, &self.replace_field, cx))
                         .child(Btn::new("find-replace", Kind::Well).label("Replace").title("Replace match").on_click(
                             cx.listener(|this, _: &ClickEvent, window, cx| this.replace_current_match(window, cx)),
                         ))

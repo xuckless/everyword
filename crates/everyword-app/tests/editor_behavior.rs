@@ -540,3 +540,41 @@ fn inspector_seam_lets_go_over_the_inspector(cx: &mut TestAppContext) {
     vcx.simulate_mouse_move(at(grip - 400. * scale), None, Modifiers::none());
     assert_eq!(width(vcx), dragged, "a released seam no longer follows the pointer");
 }
+
+/// A right click on the canvas puts the caret down and opens the contextual menu: Paste/Insert
+/// with a bare caret, Cut/Copy/format toggles with a selection.
+#[parallax::gpui::test]
+fn canvas_right_click_opens_context_menu(cx: &mut TestAppContext) {
+    use parallax::gpui::MouseButton;
+    let mut doc = Document::new("ctx", "Ctx", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "body text here for menus");
+    let (shell, vcx) = setup_editor(cx, doc);
+    let labels = |vcx: &mut VisualTestContext| {
+        vcx.simulate_accessibility_activation();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.a11y_tree_updates()
+            .iter()
+            .flat_map(|u| u.nodes.iter())
+            .filter_map(|(_, n)| n.label().map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+    let on_text = shell.read_with(vcx, |s, _| {
+        let row = &s.doc_layout().rows[0];
+        point(row.row_bounds.origin.x + px(30.), row.row_bounds.origin.y + px(6.))
+    });
+    vcx.simulate_mouse_down(on_text, MouseButton::Right, Modifiers::none());
+    vcx.simulate_mouse_up(on_text, MouseButton::Right, Modifiers::none());
+    let menu = labels(vcx);
+    assert!(menu.iter().any(|l| l == "Paste"), "bare-caret menu offers Paste: {menu:?}");
+    assert!(menu.iter().any(|l| l == "Insert"), "bare-caret menu offers Insert: {menu:?}");
+
+    vcx.simulate_keystrokes("escape");
+    vcx.dispatch_action(SelectAll);
+    vcx.simulate_mouse_down(on_text, MouseButton::Right, Modifiers::none());
+    vcx.simulate_mouse_up(on_text, MouseButton::Right, Modifiers::none());
+    let menu = labels(vcx);
+    assert!(menu.iter().any(|l| l == "Cut"), "selection menu offers Cut: {menu:?}");
+    assert!(menu.iter().any(|l| l == "Bold"), "selection menu offers Bold: {menu:?}");
+}

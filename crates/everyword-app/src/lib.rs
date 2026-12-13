@@ -102,6 +102,14 @@ parallax::gpui::actions!(
     ]
 );
 
+/// Which text field a context menu edits, for the sync its edits owe the document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldKind {
+    Title,
+    FindQuery,
+    FindReplace,
+}
+
 /// The inspector's two panels: `Format` (the selection's style) and `Document` (page setup).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorMode {
@@ -2455,6 +2463,161 @@ impl EditorShell {
         self.caret_reveal = CaretReveal::Pending;
     }
 
+    // ── Context menus (right-click / long-press everywhere) ───────────────────
+
+    fn select_all_body(&mut self, cx: &mut Context<Self>) {
+        if !self.document.blocks.is_empty() {
+            self.edit_target = EditTarget::Body;
+            self.sel_anchor = DocPos::default();
+            self.sel_head = self.document.end_pos(self.document.blocks.len() - 1);
+            cx.notify();
+        }
+    }
+
+    /// The document canvas's menu, from the state at open time: selection actions when text is
+    /// selected, Paste + Insert when it is not, Paste alone in a header/footer cell (bands have
+    /// a caret, never a selection).
+    fn canvas_context_items(&self, cx: &mut Context<Self>) -> Vec<MenuItem> {
+        let view = cx.entity();
+        let paste = cx.read_from_clipboard().and_then(|i| i.text()).is_none_or(|t| t.is_empty());
+        let item = |label: &'static str, disabled: bool, run: fn(&mut EditorShell, &mut Window, &mut Context<EditorShell>)| {
+            let v = view.clone();
+            MenuItem::new(label).disabled(disabled).on_select(move |window, cx| {
+                v.update(cx, |this, cx| run(this, window, cx));
+            })
+        };
+        if matches!(self.edit_target, EditTarget::Band { .. }) {
+            return vec![item("Paste", paste, |s, w, cx| s.paste_clipboard(w, cx))];
+        }
+        let (start, end) = self.ordered_selection();
+        if start < end {
+            let mut items = vec![
+                item("Cut", false, |s, w, cx| s.cut_selection(w, cx)),
+                item("Copy", false, |s, w, cx| s.copy_selection(w, cx)),
+                MenuItem::separator(),
+            ];
+            items.extend(format_context_items(&view, &self.effective_typing_format()));
+            items.push(MenuItem::separator());
+            items.push(item("Select All", false, |s, _, cx| s.select_all_body(cx)));
+            return items;
+        }
+        let inserts: Vec<MenuItem> = INSERTS
+            .iter()
+            .map(|&(_, _, title, _, run)| {
+                let v = view.clone();
+                MenuItem::new(title).on_select(move |window, cx| {
+                    v.update(cx, |this, cx| run(this, window, cx));
+                })
+            })
+            .collect();
+        let v = view.clone();
+        let mut with_figure = inserts;
+        with_figure.push(MenuItem::new("Figure").on_select(move |window, cx| {
+            v.update(cx, |this, cx| this.stage_figure(ImageVisualKind::CircuitSchematic, window, cx));
+        }));
+        vec![
+            item("Paste", paste, |s, w, cx| s.paste_clipboard(w, cx)),
+            MenuItem::separator(),
+            MenuItem::submenu("Insert", with_figure),
+            MenuItem::separator(),
+            item("Select All", false, |s, _, cx| s.select_all_body(cx)),
+        ]
+    }
+
+    /// Cut/Copy/Paste/Select All for one text field, by kind: the title and the find query sync
+    /// their document state after a menu edit, exactly as a typed Change does (set_text emits
+    /// none). The replace field is read live, so it needs no sync.
+    fn field_context_items(&self, kind: FieldKind, field: &Entity<TextField>, cx: &mut Context<Self>) -> Vec<MenuItem> {
+        let view = cx.entity();
+        let collapsed = field.read(cx).selection().is_collapsed();
+        let no_clip = cx.read_from_clipboard().and_then(|i| i.text()).is_none_or(|t| t.is_empty());
+        let act = |action: fn(&mut EditorShell, FieldKind, &Entity<TextField>, &mut Window, &mut Context<EditorShell>)| {
+            let v = view.clone();
+            let f = field.clone();
+            move |window: &mut Window, cx: &mut App| {
+                v.update(cx, |this, cx| action(this, kind, &f, window, cx));
+            }
+        };
+        vec![
+            MenuItem::new("Cut").disabled(collapsed).on_select(act(Self::field_cut)),
+            MenuItem::new("Copy").disabled(collapsed).on_select(act(Self::field_copy)),
+            MenuItem::new("Paste").disabled(no_clip).on_select(act(Self::field_paste)),
+            MenuItem::separator(),
+            MenuItem::new("Select All").on_select(act(Self::field_select_all)),
+        ]
+    }
+
+    /// After a menu edit to a field: title → document title + window title; find query → matches.
+    fn sync_field_kind(&mut self, kind: FieldKind, field: &Entity<TextField>, window: &mut Window, cx: &mut Context<Self>) {
+        match kind {
+            FieldKind::Title => {
+                let t = field.read(cx).text().to_string();
+                window.set_window_title(if t.trim().is_empty() { "everyword" } else { &t });
+                self.edit(EditGroup::Typing, cx, |d| d.title = t);
+            }
+            FieldKind::FindQuery => {
+                self.find_query = field.read(cx).text().to_string();
+                self.refresh_find();
+                self.select_current_match(window, cx);
+            }
+            FieldKind::FindReplace => {}
+        }
+    }
+
+    fn field_copy(&mut self, _kind: FieldKind, field: &Entity<TextField>, _window: &mut Window, cx: &mut Context<Self>) {
+        let text = field.update(cx, |f, _| {
+            let text = f.text().to_string();
+            let sel = f.selection();
+            let range = text.floor_char_boundary(sel.start())..text.floor_char_boundary(sel.end());
+            text[range].to_string()
+        });
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn field_cut(&mut self, kind: FieldKind, field: &Entity<TextField>, window: &mut Window, cx: &mut Context<Self>) {
+        self.field_copy(kind, field, window, cx);
+        field.update(cx, |f, cx| {
+            let text = f.text().to_string();
+            let sel = f.selection();
+            let (s, e) = (text.floor_char_boundary(sel.start()), text.floor_char_boundary(sel.end()));
+            let new: String = format!("{}{}", &text[..s], &text[e..]);
+            f.set_text(&new, window, cx);
+            let mut caret = f.selection();
+            caret.base = s;
+            caret.extent = s;
+            f.set_selection(caret, window, cx);
+        });
+        self.sync_field_kind(kind, field, window, cx);
+    }
+
+    fn field_paste(&mut self, kind: FieldKind, field: &Entity<TextField>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(clip) = cx.read_from_clipboard().and_then(|i| i.text()) else { return };
+        let clip: String = clip.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        field.update(cx, |f, cx| {
+            let text = f.text().to_string();
+            let sel = f.selection();
+            let (s, e) = (text.floor_char_boundary(sel.start()), text.floor_char_boundary(sel.end()));
+            let new = format!("{}{}{}", &text[..s], clip, &text[e..]);
+            f.set_text(&new, window, cx);
+            let mut caret = f.selection();
+            caret.base = s + clip.len();
+            caret.extent = caret.base;
+            f.set_selection(caret, window, cx);
+        });
+        self.sync_field_kind(kind, field, window, cx);
+    }
+
+    fn field_select_all(&mut self, _kind: FieldKind, field: &Entity<TextField>, window: &mut Window, cx: &mut Context<Self>) {
+        field.update(cx, |f, cx| {
+            let mut sel = f.selection();
+            sel.base = 0;
+            sel.extent = f.text().len();
+            f.set_selection(sel, window, cx);
+        });
+    }
+
     /// Undo (`undo == true`) or redo one step, restoring the selection, title and find matches.
     fn step_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
         // No field guard here: a focused text field handles its own undo before the action
@@ -2915,6 +3078,11 @@ struct BarState {
     labels: bool,
     /// Phone width: the insert cluster, undo/redo and export live in one overflow dropdown.
     overflow: bool,
+    /// The title field's selection is collapsed (its context menu's Cut/Copy enable from this,
+    /// so selecting title text re-renders the cached bar).
+    title_collapsed: bool,
+    /// The clipboard holds no text (Paste enablement for the title's menu).
+    clipboard_empty: bool,
     navigator_open: bool,
     inspector: Option<InspectorMode>,
     staging_open: bool,
@@ -2971,6 +3139,32 @@ pub(crate) const SELBAR: [(FormatFlag, &str, &str); 4] = [
     (FormatFlag::Underline, "U", "Underline"),
     (FormatFlag::Strikethrough, "S", "Strikethrough"),
 ];
+/// The format rows shared by the canvas and selection-bar context menus: each toggle shows its
+/// state as a check, and acts on the selection (or the caret's next typing) like the buttons do.
+pub(crate) fn format_context_items(view: &Entity<EditorShell>, format: &TextFormat) -> Vec<MenuItem> {
+    let flags: [(FormatFlag, &str); 5] = [
+        (FormatFlag::Bold, "Bold"),
+        (FormatFlag::Italic, "Italic"),
+        (FormatFlag::Underline, "Underline"),
+        (FormatFlag::Strikethrough, "Strikethrough"),
+        (FormatFlag::InlineCode, "Inline Code"),
+    ];
+    let mut items: Vec<MenuItem> = flags
+        .into_iter()
+        .map(|(flag, label)| {
+            let v = view.clone();
+            MenuItem::checkbox(label, format.has(flag)).on_select(move |window, cx| {
+                v.update(cx, |this, cx| this.toggle_format_on_active(flag, window, cx));
+            })
+        })
+        .collect();
+    let v = view.clone();
+    items.push(MenuItem::new("Clear Formatting").on_select(move |window, cx| {
+        v.update(cx, |this, cx| this.clear_character_overrides(window, cx));
+    }));
+    items
+}
+
 /// A text format's glyph (B, I, U, S) set in the look it gives, for the selection bar's buttons and the
 /// inspector's format toggles. Either changes a selection's text, or a bare caret's next typing.
 pub(crate) fn format_glyph(cx: &App, flag: FormatFlag, glyph_text: &'static str, serif: SharedString) -> parallax::gpui::Div {
@@ -3006,6 +3200,7 @@ impl EditorShell {
                 }
             });
         });
+        let close_for_ctx = close.clone();
         let (dots_hot, on_dots_hover) = ui::hovered(&"traffic-dots".into(), window, cx);
         // No container gap: each dot's hit box is exactly the design pitch (dot + 2u), so the
         // three boxes tile back-to-back. A gap on top of enlarged targets pushed the visible
@@ -3086,6 +3281,20 @@ impl EditorShell {
                     }
                 })
         };
+        let close_item = {
+            let c = close_for_ctx;
+            MenuItem::new("Close Window").on_select(move |w, cx| c(w, cx))
+        };
+        let dots = ui::ctx_menu(
+            "traffic-context",
+            "Window",
+            dots,
+            vec![
+                close_item,
+                MenuItem::new("Minimize").on_select(|w, _| w.minimize_window()),
+                MenuItem::new("Zoom").on_select(|w, _| w.zoom_window()),
+            ],
+        );
         let left = div()
             .flex_1()
             .flex_basis(px(0.))
@@ -3106,7 +3315,14 @@ impl EditorShell {
                         cx.notify();
                     })),
             )
-            .child(div().flex_shrink_1().min_w(px(Grid::U * 10.)).w(px(state.title_w)).child(self.title_field.clone()))
+            .child(
+                div().flex_shrink_1().min_w(px(Grid::U * 10.)).w(px(state.title_w)).child(ui::ctx_menu(
+                    "title-context",
+                    "Document title",
+                    self.title_field.clone(),
+                    self.field_context_items(FieldKind::Title, &self.title_field, cx),
+                )),
+            )
             .when(labels, |d| d.child(save))
             .child(drag_area("bar-drag-start"));
 
@@ -3384,6 +3600,7 @@ fn page_thumb(
     let Some(sheet) = layout.pages.get(page).map(|p| p.sheet_bounds) else {
         return div().into_any_element();
     };
+    let v_ctx = view.clone();
     let thumb_w = (nav_w - Grid::NAV_THUMB_INSET * 2.).max(Grid::U * 10.);
     let k = thumb_w / sheet.size.width.as_f32().max(1.);
     let thumb_h = sheet.size.height.as_f32() * k;
@@ -3459,10 +3676,18 @@ fn page_thumb(
         )
         .child((page + 1).to_string())
         .transition(Props::COLORS, motion::hover());
-    pressable(id, false, button, |d| d, window, cx)
+    let thumb = pressable(id.clone(), false, button, |d| d, window, cx)
         .animate(SharedString::from(format!("nav-page-in-{page}")))
-        .add_effects(row_in(page))
-        .into_any_element()
+        .add_effects(row_in(page));
+    ui::ctx_menu(
+        SharedString::from(format!("nav-page-ctx-{page}")),
+        "Page",
+        thumb,
+        vec![MenuItem::new(format!("Go to Page {}", page + 1)).on_select(move |_, cx| {
+            v_ctx.update(cx, |this, cx| this.reveal_page(page, cx));
+        })],
+    )
+    .into_any_element()
 }
 
 /// An outline row: headings in ink, questions and second-level headings indented.
@@ -3480,7 +3705,8 @@ fn outline_row(
     let level = inspector::OUTLINE_STYLES.iter().find(|(id, _)| style.as_str() == *id).map(|(_, level)| *level);
     let (strong, indented) =
         (level == Some(inspector::OutlineLevel::Top), level == Some(inspector::OutlineLevel::Nested));
-    div()
+    let (v_ctx, heading_text) = (view.clone(), text.clone());
+    let row = div()
         .id(id)
         .role(parallax::gpui::Role::Button)
         .aria_label(SharedString::from(text.clone()))
@@ -3510,8 +3736,20 @@ fn outline_row(
         .child(div().min_w_0().truncate().child(text))
         .transition(Props::COLORS, motion::hover())
         .animate(SharedString::from(format!("nav-outline-in-{block}")))
-        .add_effects(row_in(index))
-        .into_any_element()
+        .add_effects(row_in(index));
+    ui::ctx_menu(
+        SharedString::from(format!("nav-outline-ctx-{block}")),
+        "Heading",
+        row,
+        vec![MenuItem::new(format!("Go to {heading_text}")).on_select(move |window, cx| {
+            v_ctx.update(cx, |this, cx| {
+                this.move_cursor_to(DocPos::at(block, 0), false, None, window, cx);
+                window.focus(&this.doc_focus, cx);
+                cx.notify();
+            });
+        })],
+    )
+    .into_any_element()
 }
 
 impl Render for EditorShell {
@@ -3692,6 +3930,8 @@ impl Render for EditorShell {
         let bar_state = BarState {
             labels: mode.labels(),
             overflow: mode.bar_overflow(),
+            title_collapsed: self.title_field.read(cx).selection().is_collapsed(),
+            clipboard_empty: cx.read_from_clipboard().and_then(|i| i.text()).is_none_or(|t| t.is_empty()),
             navigator_open: nav_tab.is_some(),
             inspector: inspector_mode,
             staging_open,
@@ -4103,7 +4343,10 @@ impl Render for EditorShell {
             .on_action(cx.listener(|this, _: &EditorDocHome, window, cx| this.nav_line_edge(false, true, false, window, cx)))
             .on_action(cx.listener(|this, _: &EditorDocEnd, window, cx| this.nav_line_edge(true, true, false, window, cx)))
             .child(canvas(move |b, _, _| anchors.stage.set(b), |_, _, _, _| {}).absolute().inset_0())
-            // The desk: the canvas runs under the bar and the docked panels.
+            // The desk: the canvas runs under the bar and the docked panels. The context menu
+            // wraps the ScrollView INSIDE the desk div: around the desk itself its wrapper
+            // would collapse (its only child is absolute, and GPUI absolutes size against
+            // their parent), taking the canvas hit area with it.
             .child(
                 div().absolute().inset_0().child(
                     ScrollView::new("canvas-scroll")
@@ -4111,7 +4354,9 @@ impl Render for EditorShell {
                         .track_scroll(&self.canvas_scroll)
                         .scrollbar(Scrollbars::Mode(ScrollbarMode::Scrolling))
                         .accessibility_label("Paginated document canvas")
-                        .child(
+                        .child(ui::ctx_menu(
+                            "canvas-context",
+                            "Document",
                             div()
                                 .id("paper-body")
                                 .key_context("Editor")
@@ -4126,6 +4371,29 @@ impl Render for EditorShell {
                                         this.handle_canvas_mouse_down(event, window, cx);
                                     }),
                                 )
+                                // Right-click first puts the caret where the pointer is (no drag
+                                // follows) — unless the pointer is inside the current selection,
+                                // which stays for the menu's Cut/Copy/format actions. Then it
+                                // bubbles to the context menu, rebuilt from that state as it opens.
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        let (start, end) = this.ordered_selection();
+                                        let pos = this.doc_layout.pos_for_point(event.position);
+                                        let inside = this.edit_target == EditTarget::Body
+                                            && start < end
+                                            && start <= pos
+                                            && pos <= end;
+                                        if inside {
+                                            this.history.seal();
+                                            window.focus(&this.doc_focus, cx);
+                                        } else {
+                                            this.handle_canvas_point_down(event.position, 1, false, window, cx);
+                                            this.is_dragging = false;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
                                 // A tap puts the caret down where the finger lands, at once —
                                 // a click would only arrive once the finger leaves. Drags still
                                 // scroll: this handler never stops propagation.
@@ -4135,7 +4403,8 @@ impl Render for EditorShell {
                                     }
                                 }))
                                 .child(paper),
-                        ),
+                            self.canvas_context_items(cx),
+                        )),
                 ),
             )
             .child(navigator)
@@ -4206,7 +4475,7 @@ impl EditorShell {
                 }
             })
         }
-        float_glass(div(), cx, Grid::MENU_RADIUS)
+        let pill = float_glass(div(), cx, Grid::MENU_RADIUS)
             .block_mouse_except_scroll()
             .id("page-counter")
             .aria_label("Zoom and page count")
@@ -4251,8 +4520,26 @@ impl EditorShell {
                         d.child(div().mx(px(Grid::U * 2.)).size(px(3.)).rounded_full().bg(palette(cx).ink2_h()))
                             .child(format!("{words} words"))
                     }),
-            )
-            .into_any_element()
+            );
+        // Right-clicking the pill offers every zoom preset, Fit first.
+        let view = cx.entity();
+        let preset = |label: String, zoom: Zoom, checked: bool| {
+            let v = view.clone();
+            MenuItem::radio(label, checked).on_select(move |_, cx| {
+                v.update(cx, |this, cx| {
+                    this.zoom = zoom;
+                    this.caret_reveal = CaretReveal::Pending;
+                    cx.notify();
+                });
+            })
+        };
+        let mut presets = vec![preset("Fit Page".to_string(), Zoom::Fit, self.zoom == Zoom::Fit)];
+        presets.extend(
+            Grid::ZOOM_STEPS
+                .into_iter()
+                .map(|step| preset(format!("{step}%"), Zoom::Percent(step), self.zoom == Zoom::Percent(step))),
+        );
+        ui::ctx_menu("hud-context", "Zoom", pill, presets).into_any_element()
     }
 
     /// `SelBar`: bold, italic, underline and strikethrough, inline code and clear, just above the selection.
@@ -4266,7 +4553,7 @@ impl EditorShell {
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.toggle_format_on_active(flag, window, cx)))
                 .into_any_element()
         });
-        float_glass(div(), cx, Grid::MENU_RADIUS)
+        let bar = float_glass(div(), cx, Grid::MENU_RADIUS)
             .block_mouse_except_scroll()
             .id("selection-bar")
             .role(parallax::gpui::Role::Toolbar)
@@ -4289,7 +4576,9 @@ impl EditorShell {
                     .icon(IconGlyph::Close)
                     .title("Clear formatting")
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.clear_character_overrides(window, cx))),
-            )
+            );
+        // Right-clicking the bar itself offers the same format toggles as checked rows.
+        ui::ctx_menu("selbar-context", "Text format", bar, format_context_items(&cx.entity(), &format))
             .into_any_element()
     }
 }

@@ -12,13 +12,14 @@
 use std::rc::Rc;
 
 use parallax::gpui::{
-    AnyElement, App, Bounds, ClickEvent, Div, ElementId, Hsla, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderOnce, Role, SharedString, Stateful,
-    TouchEvent, TouchPhase, Window, canvas, div, point, prelude::*, px, rgb,
+    AnyElement, App, Bounds, ClipboardItem, ClickEvent, Div, ElementId, Hsla, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderOnce, Role, SharedString,
+    Stateful, TouchEvent, TouchPhase, Window, canvas, div, point, prelude::*, px, rgb,
 };
 use parallax::motion::Presence;
 use parallax::widgets::{
-    Button, ButtonGroup, ButtonGroupKind, ButtonGroupSelection, ButtonVariant, ControlSize, SegmentItem, SegmentedControl, SegmentedPart, Select, SelectState,
+    Button, ButtonGroup, ButtonGroupKind, ButtonGroupSelection, ButtonVariant, ContextMenu, ControlSize,
+    MenuBuilder as _, MenuItem, PreviewOn, SegmentItem, SegmentedControl, SegmentedPart, Select, SelectState,
     SpinButton, SpinButtonState, generic,
 };
 
@@ -620,9 +621,23 @@ impl RenderOnce for Swatches {
                     })
                     .on_click(move |_, w, cx| pick(color, w, cx));
                 // The well stays 20px; its hit box is the 24px minimum target, centred.
-                pressable(id, false, well, |d| {
+                let well = pressable(id.clone(), false, well, |d| {
                     d.min_w(px(Grid::MIN_TARGET)).min_h(px(Grid::MIN_TARGET)).items_center().justify_center()
                 }, window, cx)
+                .into_any_element();
+                // A colour well's context menu copies its hex to the clipboard.
+                match color {
+                    Some(hex) => ctx_menu(
+                        ElementId::Name(SharedString::from(format!("{id}-ctx"))),
+                        "Colour",
+                        well,
+                        vec![MenuItem::new(format!("Copy #{hex:06X}")).on_select(move |_, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(format!("#{hex:06X}")));
+                        })],
+                    )
+                    .into_any_element(),
+                    None => well,
+                }
             })
             .collect();
         div()
@@ -879,4 +894,21 @@ pub fn swap(
 /// A point inside an element, as fractions of its size: where floating glass grows from.
 pub fn anchor(x: f32, y: f32) -> Point<f32> {
     point(x, y)
+}
+
+/// A contextual right-click (and long-press / Shift+F10) menu around `child`: plain menu at the
+/// pointer, never the lifted preview (lifting a canvas or a bar would be absurd). Left clicks
+/// pass through to the child untouched. Every surface that has something to offer wraps itself
+/// in this; surfaces with nothing to offer don't, so the menu is never empty.
+pub fn ctx_menu(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    child: impl IntoElement,
+    items: Vec<MenuItem>,
+) -> ContextMenu {
+    ContextMenu::new(id.into())
+        .accessibility_label(label)
+        .preview_on(PreviewOn::Never)
+        .child(child)
+        .items(items)
 }
