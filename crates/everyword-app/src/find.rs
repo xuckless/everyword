@@ -32,14 +32,15 @@ const OPTION_TOGGLES: [OptionToggle; 2] = [
 ];
 
 pub(crate) fn new_field(id: &'static str, placeholder: &'static str, cx: &mut App) -> Entity<TextField> {
-    let pal = palette(cx);
+    // Geometry only: colours come from the per-appearance theme (`theme.styles.text_field`),
+    // never captured here — a palette captured before the appearance sync drew dark-on-dark.
     cx.new(move |cx| {
         TextField::new(id, cx)
             .placeholder(placeholder)
             .part(TextFieldPart::Field, move |s| {
-                s.bg(pal.veil(Veil::WELL)).rounded(px(Grid::CONTROL_RADIUS)).px(px(Grid::U * 2.)).h(px(Grid::CONTROL_H))
+                s.rounded(px(Grid::CONTROL_RADIUS)).px(px(Grid::U * 2.)).h(px(Grid::CONTROL_H))
             })
-            .part(TextFieldPart::Input, move |s| s.text_size(px(Grid::TEXT_LABEL)).text_color(pal.ink_h()))
+            .part(TextFieldPart::Input, move |s| s.text_size(px(Grid::TEXT_LABEL)))
     })
 }
 

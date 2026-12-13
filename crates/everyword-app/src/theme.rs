@@ -752,7 +752,9 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
     theme.styles.text_field = StyleSheet::default()
         .part(TextFieldPart::Field, move |s| {
             // A control's height, not the theme's taller field: a stepper's value fits its well.
-            s.bg(none)
+            // At rest a well (the find fields, a stepper's value); the title overrides geometry
+            // only and takes the same well — a faint box that reads as the name's home in the bar.
+            s.bg(well)
                 .rounded(px(Grid::INNER_RADIUS))
                 .border_1()
                 .border_color(none)
@@ -760,15 +762,20 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
                 .py(px(0.))
                 .min_h(px(Grid::CONTROL_H))
         })
+        // Text colours live here, in the per-appearance theme — never captured into a field at
+        // construction, where a stale palette once drew dark ink on dark glass unreadably.
         .part(TextFieldPart::Input, move |s| {
-            s.text_size(px(Grid::TEXT_LABEL)).line_height(relative(Grid::TEXT_LINE_HEIGHT))
+            s.text_size(px(Grid::TEXT_LABEL))
+                .line_height(relative(Grid::TEXT_LINE_HEIGHT))
+                .text_color(ink)
         })
         // A placeholder is a hint, but it must still read: ink-2, never the ramp's faint muted.
         .part(TextFieldPart::Placeholder, move |s| s.text_color(ink_2))
         .part_state(TextFieldPart::Field, State::Hovered, move |s| s.bg(well_hover))
-        // Focus is the 1px hairline ring hugging the field (parts.ring) plus this quiet ink-2
-        // border — not a second, thick violet frame floating over the neighbours.
-        .part_state(TextFieldPart::Field, State::Focused, move |s| s.bg(well).border_color(ink_2));
+        // Focus is one very thin violet line: the 1px ring hugging the field (parts.ring,
+        // offset 0). No coloured border here — stacking border + ring made the thick frame
+        // that leaked onto neighbouring buttons.
+        .part_state(TextFieldPart::Field, State::Focused, move |s| s.bg(well));
 
     theme.styles.checkbox = StyleSheet::default()
         .part(TogglePart::Indicator, move |s| s.rounded(px(Grid::INNER_RADIUS)).bg(thumb).border_0())

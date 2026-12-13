@@ -38,7 +38,7 @@ use parallax::motion::{AnimateExt as _, Chain as _, Implicit, ImplicitExt as _, 
 use parallax::widgets::text_field::{TextField, TextFieldEvent, TextFieldPart};
 use parallax::widgets::{
     Appearance, DropdownMenu, MenuBuilder as _, MenuItem, Root, ScrollView, ScrollbarMode, Scrollbars,
-    SelectEvent, SelectItem, SelectState, SpinButtonEvent, SpinButtonState, State, Theme,
+    SelectEvent, SelectItem, SelectState, SpinButtonEvent, SpinButtonState, Theme,
 };
 
 use crate::editor::{DocumentCanvas, DocumentLayout, FontCatalog, VisualRowKind, paint_vector_figure, word_range_at};
@@ -480,39 +480,26 @@ impl EditorShell {
                 _ => {}
             },
         ));
-        // `.doc-title`: always editable; glass at rest, a well on hover, a violet ring while focused.
-        let pal = palette(cx);
+        // `.doc-title`: always editable. Geometry only here — every colour (ink text, ink-2
+        // "Untitled" placeholder, well fills, the thin violet focus ring) comes from the
+        // per-appearance theme. Colours captured into this entity at construction once drew
+        // the wrong appearance's ink here, dark on dark and unreadable.
         let title_field = cx.new(|cx| {
-            let well = pal.veil(Veil::WELL);
             let mut tf = TextField::new("doc-title-field", cx)
                 .label("Document title")
                 .placeholder("Untitled")
                 .part(TextFieldPart::Field, |s| {
-                    s.bg(parallax::gpui::transparent_black())
-                        .rounded(px(Grid::CONTROL_RADIUS))
+                    s.rounded(px(Grid::CONTROL_RADIUS))
                         .border_1()
-                        .border_color(parallax::gpui::transparent_black())
                         .px(px(Grid::U * 2.))
                         .py(px(0.))
                         .h(px(Grid::CONTROL_BAR_H))
                 })
-                .part_state(TextFieldPart::Field, State::Hovered, move |s| s.bg(well))
-                // Focus reads through the field's quiet well and ink-2 border (the theme's 1px
-                // ring hugs it); a violet border here doubled the ring into a thick frame.
-                .part_state(TextFieldPart::Field, State::Focused, move |s| {
-                    s.bg(well).border_color(pal.ink2_h())
-                })
                 .part(TextFieldPart::Input, |s| {
-                    s.text_size(px(Grid::TEXT_LABEL))
-                        .font_weight(GpuiFontWeight::MEDIUM)
-                        .text_color(pal.ink_h())
+                    s.text_size(px(Grid::TEXT_LABEL)).font_weight(GpuiFontWeight::MEDIUM)
                 })
-                // The name at rest — "Untitled" while empty — is the document's own title,
-                // not a hint: full ink, never the placeholder's dimmed colour.
                 .part(TextFieldPart::Placeholder, |s| {
-                    s.text_size(px(Grid::TEXT_LABEL))
-                        .font_weight(GpuiFontWeight::MEDIUM)
-                        .text_color(pal.ink_h())
+                    s.text_size(px(Grid::TEXT_LABEL)).font_weight(GpuiFontWeight::MEDIUM)
                 });
             tf.set_text(&initial_title, window, cx);
             tf
