@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use everyword_core::{
     Block, BlockKind, CharacterStyle, DocPos, FormatFlag, Document, FontWeight, HeaderFooter, ImageVisualKind,
-    InlineRun, StyleDef, TextAlign as CoreAlign, highlight_code_line,
+    InlineRun, StyleDef, TextAlign as CoreAlign, highlight_code_line_for,
 };
 use parallax::gpui::{
     App, BorderStyle, Bounds, CornerShape, CursorStyle, Hitbox, HitboxBehavior, Corners, Edges, Element, ElementId, ElementInputHandler,
@@ -1582,6 +1582,26 @@ pub fn build_document_layout(
                     window,
                 );
             }
+            BlockKind::Checklist(_) | BlockKind::Math(_) => {
+                layout_paragraph_or_code(
+                    doc,
+                    block_idx,
+                    block,
+                    &[],
+                    &style,
+                    None,
+                    fonts,
+                    scale,
+                    &mut pages,
+                    &mut cur_page,
+                    &mut cursor_y,
+                    &advance_page,
+                    &mut rows,
+                    &mut decorations,
+                    None,
+                    window,
+                );
+            }
             BlockKind::Table(table) => {
                 let font_size = px(11.0 * scale);
                 let cell_lh = px((17.0 * scale).max(14.0));
@@ -1681,7 +1701,9 @@ pub fn build_document_layout(
                 let total_h = img_h + cap_extra + px(8.0 * scale);
                 let page_bot =
                     pages[cur_page].body_bounds.origin.y + pages[cur_page].body_bounds.size.height;
-                if cursor_y + total_h > page_bot && cursor_y > pages[cur_page].body_bounds.origin.y {
+                if (img.page_break_before && cursor_y > pages[cur_page].body_bounds.origin.y)
+                    || (cursor_y + total_h > page_bot && cursor_y > pages[cur_page].body_bounds.origin.y)
+                {
                     advance_page(&mut pages, &mut cur_page, &mut cursor_y);
                 }
                 let bx = pages[cur_page].body_bounds.origin.x;
@@ -1691,7 +1713,11 @@ pub fn build_document_layout(
                     CoreAlign::Center => bx + (bw - img_w) * 0.5,
                     CoreAlign::Right => bx + (bw - img_w),
                 };
-                let image_bounds = Bounds::new(point(ix, cursor_y + px(4.0 * scale)), size(img_w, img_h));
+                let crop = img.crop.clamped();
+                let image_bounds = Bounds::new(
+                    point(ix + img_w * crop.left, cursor_y + px(4.0 * scale) + img_h * crop.top),
+                    size(img_w * crop.width, img_h * crop.height),
+                );
                 let caption = (!img.alt_text.is_empty()).then(|| {
                     let cap_runs = vec![TextRun {
                         len: img.alt_text.len(),
@@ -1832,6 +1858,12 @@ fn layout_paragraph_or_code(
     window: &mut Window,
 ) {
     let is_code = matches!(block.kind, BlockKind::Code(_));
+    let is_checklist = matches!(block.kind, BlockKind::Checklist(_));
+    let is_math = matches!(block.kind, BlockKind::Math(_));
+    let code_language = match &block.kind {
+        BlockKind::Code(code) => code.language.clone(),
+        _ => String::new(),
+    };
     let first_row = rows.len();
     let show_line_nums = matches!(&block.kind, BlockKind::Code(c) if c.show_line_numbers);
 
@@ -1842,7 +1874,7 @@ fn layout_paragraph_or_code(
         px(0.)
     };
     let indent = px(doc.effective_indent_pt(block_idx) * scale);
-    let align = doc.effective_align(block_idx);
+    let align = if is_math { CoreAlign::Center } else { doc.effective_align(block_idx) };
     let code_gutter = if show_line_nums {
         px(28.0 * scale)
     } else {
@@ -1890,6 +1922,38 @@ fn layout_paragraph_or_code(
         shaped_prefix.as_ref().map_or(px(0.), |s| s.width)
     } else {
         px(0.)
+    };
+
+    // Checklist lines each carry their own ☐/☑ marker (shaped once per item, like the
+    // paragraph prefix but per line): text starts after the marker on every item line.
+    let checklist_prefixes: Vec<Option<Arc<ShapedLine>>> = if is_checklist {
+        let items = match &block.kind {
+            BlockKind::Checklist(list) => &list.items[..],
+            _ => &[],
+        };
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                let marker = everyword_core::ChecklistBlock::marker(items, i);
+                let m_runs = vec![TextRun {
+                    len: marker.len(),
+                    font: Font { family: base_family.clone(), weight: base_weight, style: FontStyle::Normal, ..Default::default() },
+                    color: base_color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }];
+                Some(Arc::new(window.text_system().shape_line(
+                    SharedString::from(marker),
+                    base_font_size,
+                    &m_runs,
+                    None,
+                )))
+            })
+            .collect()
+    } else {
+        Vec::new()
     };
 
     let has_deco = style.decoration.background_rgb.is_some()
@@ -1944,7 +2008,9 @@ fn layout_paragraph_or_code(
 
     for (raw_line_idx, raw_line) in raw_lines.iter().enumerate() {
         let line_len = raw_line.len();
-        let first_line_prefix_w = if raw_line_idx == 0 {
+        let first_line_prefix_w = if is_checklist {
+            checklist_prefixes.get(raw_line_idx).and_then(Option::as_ref).map_or(px(0.), |shaped| shaped.width)
+        } else if raw_line_idx == 0 {
             inline_prefix_w
         } else {
             px(0.)
@@ -1958,7 +2024,7 @@ fn layout_paragraph_or_code(
         let mut runs: Vec<TextRun> = Vec::new();
         if line_len > 0 {
             if is_code {
-                for (span, kind) in highlight_code_line(raw_line) {
+                for (span, kind) in highlight_code_line_for(&code_language, raw_line) {
                     runs.push(TextRun {
                         len: span.len(),
                         font: Font {
@@ -1981,6 +2047,20 @@ fn layout_paragraph_or_code(
                         strikethrough: None,
                     });
                 }
+            } else if is_checklist || is_math {
+                runs.push(TextRun {
+                    len: line_len,
+                    font: Font {
+                        family: base_family.clone(),
+                        weight: base_weight,
+                        style: if is_math || base_italic { FontStyle::Italic } else { FontStyle::Normal },
+                        ..Default::default()
+                    },
+                    color: base_color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
             } else {
                 append_styled_runs_for_slice(
                     doc_runs,
@@ -2034,7 +2114,9 @@ fn layout_paragraph_or_code(
 
             let body = pages[*cur_page].body_bounds;
             let base_x = body.origin.x + pad + accent_inset + indent + code_gutter;
-            let prefix_shift = if raw_line_idx == 0 && sub_idx == 0 {
+            let prefix_shift = if is_checklist {
+                if sub_idx == 0 { first_line_prefix_w } else { px(0.) }
+            } else if raw_line_idx == 0 && sub_idx == 0 {
                 inline_prefix_w
             } else {
                 px(0.)
@@ -2050,9 +2132,16 @@ fn layout_paragraph_or_code(
                 None
             };
 
-            let marker = if raw_line_idx == 0 && sub_idx == 0 {
-                shaped_prefix.as_ref().map(|sp| {
-                    let mx = if style.numbering.is_some() {
+            let line_prefix = if is_checklist {
+                checklist_prefixes.get(raw_line_idx).and_then(Option::as_ref)
+            } else if raw_line_idx == 0 {
+                shaped_prefix.as_ref()
+            } else {
+                None
+            };
+            let marker = if sub_idx == 0 {
+                line_prefix.map(|sp| {
+                    let mx = if is_checklist || style.numbering.is_some() {
                         base_x
                     } else {
                         (base_x - px(14.0 * scale)).max(body.origin.x)
@@ -2430,7 +2519,7 @@ fn paint_row_selection(
 /// `paper.tsx`'s `Ghost` drawings, in a 200 × 112 box: each figure kind is a few rectilinear strokes.
 /// `(origin, path)` pairs: an SVG-style path of `M`, `h`, `v`, `H`, `V` and `z` commands drawn at a
 /// vertical offset.
-const GHOSTS: [(ImageVisualKind, &[(f32, &str)]); 3] = [
+const GHOSTS: [(ImageVisualKind, &[(f32, &str)]); 4] = [
     (
         ImageVisualKind::CircuitSchematic,
         &[
@@ -2443,6 +2532,10 @@ const GHOSTS: [(ImageVisualKind, &[(f32, &str)]); 3] = [
     (
         ImageVisualKind::ArchitectureDiagram,
         &[(0., "M82 12h36v20H82zM26 76h36v20H26zM82 76h36v20H82zM138 76h36v20h-36zM100 32v22M44 76V54h112v22M100 54v22")],
+    ),
+    (
+        ImageVisualKind::External,
+        &[(24., "M16 84 L64 30 L102 66 L128 42 L184 84zM58 22h16v16H58z")],
     ),
     (
         ImageVisualKind::WaveformPlot,

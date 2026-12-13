@@ -18,9 +18,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use everyword_core::{
-    BlockKind, CharacterStyle, CodeBlock, DeleteUnit, DocPos, Document, EditGroup, EditHistory,
+    BlockKind, CharacterStyle, ChecklistBlock, ChecklistItem, CodeBlock, DeleteUnit, DocPos, Document, EditGroup, EditHistory,
     ExportFormat, FindOptions, FitOutcome, FontWeight, FormatFlag, ImageBlock, ImageStagingEvent, ImageStagingState,
-    ImageVisualKind, ListKind, SpaceBudget, StyleDef, StyleId, TableBlock, TemplateKind, TextAlign, TextFormat,
+    ImageVisualKind, ListKind, MathBlock, SpaceBudget, StyleDef, StyleId, TableBlock, TemplateKind, TextAlign, TextFormat,
     check_image_fit, next_char_boundary, next_word_boundary, prev_char_boundary,
     prev_word_boundary, transition_image_staging,
 };
@@ -64,6 +64,13 @@ parallax::gpui::actions!(
         NewDocument,
         OpenDocumentCopy,
         ExportDocument,
+        ExportPdf,
+        ExportDocx,
+        ImportPdf,
+        ImportDocx,
+        ImportPages,
+        ImportHtml,
+        ImportImageFile,
         ExportText,
         ExportMarkdown,
         ExportHtml,
@@ -381,6 +388,11 @@ pub struct EditorShell {
     pub(crate) find_query: String,
     pub(crate) find_field: Entity<TextField>,
     pub(crate) replace_field: Entity<TextField>,
+    /// Vault browser search text (Document panel), mirrored for filtering on each render.
+    pub(crate) vault_query: String,
+    pub(crate) vault_query_field: Entity<TextField>,
+    /// Tags editor (Document panel): comma-separated, applied on submit/blur.
+    pub(crate) tags_field: Entity<TextField>,
     is_dragging: bool,
     doc_focus: FocusHandle,
     pub(crate) fonts: FontCatalog,
@@ -470,6 +482,9 @@ impl EditorShell {
                 && let Some(vault) = this.vault.clone()
                 && let Err(error) = vault.save_document(&mut this.document) {
                 log::error!("Saving document on close failed: {error}");
+            } else if let Some(vault) = &this.vault {
+                let _ = vault.save_history(&this.document.id, &this.history);
+                let _ = vault.clear_journal(&this.document.id);
             }
         }));
         subs.push(cx.on_app_quit(|this, cx| {
@@ -480,6 +495,7 @@ impl EditorShell {
         }));
 
         let initial_title = document.title.clone();
+        let initial_tags = document.tags.join(", ");
         window.set_window_title(&initial_title);
         let find_field = find::new_field("find-query-field", "Find", cx);
         let replace_field = find::new_field("find-replace-field", "Replace with", cx);
@@ -927,6 +943,33 @@ impl EditorShell {
         let doc_focus = cx.focus_handle();
         window.focus(&doc_focus, cx);
 
+        let vault_query_field = find::new_field("vault-search-field", "Search vault", cx);
+        subs.push(cx.subscribe_in(
+            &vault_query_field,
+            window,
+            |this, field, _event: &TextFieldEvent, _window, cx| {
+                this.vault_query = field.read(cx).text().to_string();
+                cx.notify();
+            },
+        ));
+        let tags_field = find::new_field("doc-tags-field", "Tags, comma separated", cx);
+        tags_field.update(cx, |f, cx| f.set_text(&initial_tags, window, cx));
+        subs.push(cx.subscribe_in(
+            &tags_field,
+            window,
+            |this, field, event: &TextFieldEvent, _window, cx| {
+                if matches!(event, TextFieldEvent::Submit | TextFieldEvent::Blur) {
+                    let raw = field.read(cx).text().to_string();
+                    let tags: Vec<String> = raw
+                        .split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    this.edit(EditGroup::Discrete, cx, |d| d.tags = tags);
+                }
+            },
+        ));
+
         let owner = cx.entity();
         let inspector_content = cx.new(|cx| {
             cx.observe(&owner, |_, _, cx| cx.notify()).detach();
@@ -936,10 +979,14 @@ impl EditorShell {
         // A phone-width first frame starts with both panels shut behind their bar buttons.
         let initial_mode = LayoutMode::from_width(window.viewport_size().width.as_f32());
         let panels_open = initial_mode.panels_open_by_default();
+        let history_doc_id = document.id.clone();
         let mut shell = Self {
             document_counts: document.word_and_char_count(),
             document,
-            history: EditHistory::new(120),
+            history: vault
+                .as_ref()
+                .and_then(|v| v.load_history(&history_doc_id).ok().flatten())
+                .unwrap_or_else(|| EditHistory::new(120)),
             save_state: SaveState::Saved { revision: 1 },
             inspector: if panels_open { Dock::Open(InspectorMode::Format) } else { Dock::Shut(InspectorMode::Format) },
             format_tab: FormatTab::Style,
@@ -986,6 +1033,9 @@ impl EditorShell {
             find_query: String::new(),
             find_field,
             replace_field,
+            vault_query: String::new(),
+            vault_query_field,
+            tags_field,
             inspector_content,
             title_field,
             style_select,
@@ -1664,7 +1714,7 @@ impl EditorShell {
         let key = event.keystroke.key.as_str();
         // Cmd/Ctrl letter shortcuts (`Ctrl+B`, `Ctrl+Z`, ...) dispatch to Actions instead.
         if (mods.control || mods.platform)
-            && !matches!(key, "left" | "right" | "home" | "end" | "backspace" | "delete")
+            && !matches!(key, "left" | "right" | "home" | "end" | "backspace" | "delete" | "enter")
         {
             return;
         }
@@ -1729,7 +1779,18 @@ impl EditorShell {
                 self.nav_vertical(if key == "up" { -1 } else { 1 }, shift, window, cx);
             }
             "enter" => {
-                if let Some((rows, cols)) = table_dims
+                let is_checklist = matches!(self.document.blocks[cur_idx].kind, BlockKind::Checklist(_));
+                if is_checklist && (mods.control || mods.platform) {
+                    self.toggle_checklist_at_caret(cx);
+                } else if is_checklist {
+                    let caret = self.edit(EditGroup::Discrete, cx, |d| {
+                        let pos = if start < end { d.delete_doc_range(start, end) } else { start };
+                        let id = d.blocks[pos.block_idx].id;
+                        let _ = id;
+                        d.split_checklist_at(pos).unwrap_or(pos)
+                    });
+                    self.set_caret(caret, window, cx);
+                } else if let Some((rows, cols)) = table_dims
                     && cur_cell / cols + 1 < rows
                 {
                     self.move_cursor_to(DocPos::cell(cur_idx, cur_cell + cols, 0), false, None, window, cx);
@@ -2292,6 +2353,92 @@ impl EditorShell {
         cx.notify();
     }
 
+    fn insert_checklist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let list = BlockKind::Checklist(ChecklistBlock {
+            items: vec![ChecklistItem::new("First task", false), ChecklistItem::new("Second task", false)],
+        });
+        self.insert_block_here("body", list, 0, window, cx);
+    }
+
+    fn insert_math(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let math = BlockKind::Math(MathBlock { source: "e = mc^2".to_string(), display: true });
+        self.insert_block_here("body", math, 0, window, cx);
+    }
+
+    /// Ticks/unticks the checklist item holding the caret (Ctrl/Cmd+Enter and the inspector).
+    pub(crate) fn toggle_checklist_at_caret(&mut self, cx: &mut Context<Self>) {
+        let head = self.sel_head;
+        let Some(block) = self.document.blocks.get(head.block_idx) else { return };
+        let BlockKind::Checklist(list) = &block.kind else { return };
+        let item = ChecklistBlock::item_at_offset(&list.items, head.offset);
+        let id = block.id;
+        self.edit(EditGroup::Discrete, cx, |d| {
+            let _ = d.toggle_checklist_item(id, item);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn mutate_active_image(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut ImageBlock)) {
+        let idx = self.sel_head.block_idx;
+        self.edit(EditGroup::Discrete, cx, |d| {
+            if let Some(BlockKind::Image(img)) = d.blocks.get_mut(idx).map(|b| &mut b.kind) {
+                f(img);
+            }
+        });
+    }
+
+    /// One named version-history entry for the current document (Document panel button).
+    pub(crate) fn save_snapshot_now(&mut self, cx: &mut Context<Self>) {
+        let Some(vault) = &self.vault else {
+            self.status_note = Some("Local vault unavailable".to_string());
+            cx.notify();
+            return;
+        };
+        let count = vault.list_snapshots(&self.document.id).map(|v| v.len()).unwrap_or(0);
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let name = format!("Snapshot {} — {}", count + 1, everyword_store::format_unix(secs));
+        match vault.create_snapshot(&self.document, name.clone()) {
+            Ok(_) => self.status_note = Some(format!("Saved {name}")),
+            Err(e) => self.status_note = Some(format!("Could not save snapshot: {e}")),
+        }
+        cx.notify();
+    }
+
+    /// Restores a snapshot as one undoable edit, keeping the vault revision of the live copy
+    /// so the next save still passes the stale-copy check.
+    pub(crate) fn restore_snapshot(&mut self, snapshot_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.clone() else { return };
+        let Ok(snapshot) = vault.load_snapshot(&self.document.id, snapshot_id) else {
+            self.status_note = Some("Snapshot could not be loaded".to_string());
+            cx.notify();
+            return;
+        };
+        let revision = self.document.saved_revision;
+        let name = snapshot.name.clone();
+        self.edit(EditGroup::Discrete, cx, |d| {
+            let mut restored = snapshot.document.clone();
+            restored.saved_revision = revision;
+            *d = restored;
+        });
+        window.set_window_title(&self.document.title);
+        let title = self.document.title.clone();
+        self.title_field.update(cx, |f, cx| f.set_text(&title, window, cx));
+        self.set_caret(DocPos::default(), window, cx);
+        self.status_note = Some(format!("Restored {name}"));
+        cx.notify();
+    }
+
+    /// Opens a vault document in its own window (the Document panel browser's rows).
+    pub(crate) fn open_vault_document(&self, doc_id: &str, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.clone() else { return };
+        if let Ok(doc) = vault.load_document(doc_id) {
+            open_document_window(doc, Some(vault), None, |_, _, _| {}, cx);
+        }
+    }
+
     pub(crate) fn mutate_active_table(
         &mut self,
         cx: &mut Context<Self>,
@@ -2410,11 +2557,14 @@ impl EditorShell {
     /// Places the staged figure when it fits the space left on its page, or an empty page when it does
     /// not (the layout starts it on the next page). Returns whether it was placed.
     pub fn commit_staged_image(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let ImageStagingState::Staging { visual, ref caption, intrinsic, width_pt, height_pt, align, ref fit, .. } =
-            self.image_staging
+        let ImageStagingState::Staging {
+            visual, ref caption, intrinsic, width_pt, height_pt, align, ref fit,
+            crop, ref asset_bytes, ref asset_format, ..
+        } = self.image_staging
         else {
             return false;
         };
+        let to_next_page = matches!(fit, FitOutcome::NotEnoughSpace { .. });
         let figure = BlockKind::Image(ImageBlock {
             asset_id: format!("fig-{visual:?}").to_lowercase(),
             alt_text: caption.clone(),
@@ -2423,6 +2573,10 @@ impl EditorShell {
             display_height_pt: height_pt,
             visual,
             align,
+            crop,
+            page_break_before: to_next_page,
+            asset_bytes: asset_bytes.clone(),
+            asset_format: asset_format.clone(),
         });
         let event = match fit {
             FitOutcome::Fits { .. } => ImageStagingEvent::Commit,
@@ -2711,6 +2865,11 @@ impl EditorShell {
     }
 
     pub(crate) fn mark_dirty(&mut self, cx: &mut Context<Self>) {
+        // Crash-recovery journal: the pre-autosave edit, written now (atomically) so a crash
+        // inside the 600ms debounce window still recovers it. Cleared by the next good save.
+        if let Some(vault) = &self.vault {
+            let _ = vault.write_journal(&self.document);
+        }
         self.save_state = transition_save_state(self.save_state.clone(), SaveEvent::Edited);
         let now = std::time::Instant::now();
         let since = *self.dirty_since.get_or_insert(now);
@@ -2741,6 +2900,11 @@ impl EditorShell {
                     this.save_state = transition_save_state(this.save_state.clone(), match result {
                         Ok(rev) => {
                             this.document.saved_revision = rev;
+                            if let Some(vault) = &this.vault {
+                                let id = this.document.id.clone();
+                                let _ = vault.save_history(&id, &this.history);
+                                let _ = vault.clear_journal(&id);
+                            }
                             this.dirty_since = None;
                             this.save_retry_pending = false;
                             this.confirm_saved(cx);
@@ -2886,6 +3050,10 @@ impl EditorShell {
         let failed = outcome.is_err();
         self.save_state = match outcome {
             Ok(()) => {
+                if let Some(vault) = &self.vault {
+                    let _ = vault.save_history(&self.document.id, &self.history);
+                    let _ = vault.clear_journal(&self.document.id);
+                }
                 self.dirty_since = None;
                 self.save_retry_pending = false;
                 self.confirm_saved(cx);
@@ -3143,7 +3311,7 @@ impl Render for Bar {
 type Insert = (&'static str, &'static str, &'static str, IconGlyph, fn(&mut EditorShell, &mut Window, &mut Context<EditorShell>));
 
 /// `.bar-mid`: the bar's insert buttons, in order. The figure sheet's button sits after Table.
-const INSERTS: [Insert; 6] = [
+const INSERTS: [Insert; 8] = [
     ("bar-text", "Text", "Insert paragraph", IconGlyph::Text, |s, w, cx| {
         s.insert_block_here("body", BlockKind::paragraph(""), 0, w, cx)
     }),
@@ -3151,6 +3319,8 @@ const INSERTS: [Insert; 6] = [
     ("bar-code", "Code", "Insert code block", IconGlyph::Code, |s, w, cx| s.insert_code_block(w, cx)),
     ("bar-callout", "Callout", "Insert callout", IconGlyph::Callout, |s, w, cx| s.insert_callout(w, cx)),
     ("bar-rule", "Rule", "Insert rule", IconGlyph::Rule, |s, w, cx| s.insert_divider(w, cx)),
+    ("bar-checklist", "Checklist", "Insert checklist", IconGlyph::Checklist, |s, w, cx| s.insert_checklist(w, cx)),
+    ("bar-math", "Math", "Insert equation", IconGlyph::Math, |s, w, cx| s.insert_math(w, cx)),
     ("bar-break", "Break", "Insert page break", IconGlyph::PageBreak, |s, w, cx| s.insert_page_break(w, cx)),
 ];
 
@@ -3158,11 +3328,13 @@ const INSERTS: [Insert; 6] = [
 type ExportRow = (&'static str, fn() -> menus::Export);
 
 /// The export menu's rows.
-const EXPORTS: [ExportRow; 4] = [
+const EXPORTS: [ExportRow; 6] = [
     ("Document…", || menus::Export::Document),
     ("Plain text…", || menus::Export::Rendered(ExportFormat::PlainText)),
     ("Markdown…", || menus::Export::Rendered(ExportFormat::Markdown)),
     ("HTML…", || menus::Export::Rendered(ExportFormat::Html)),
+    ("PDF…", || menus::Export::Binary(menus::BinaryExport::Pdf)),
+    ("Word (DOCX)…", || menus::Export::Binary(menus::BinaryExport::Docx)),
 ];
 
 /// The selection bar's buttons: the format each toggles, its glyph and how the glyph is drawn.
@@ -4385,6 +4557,13 @@ impl Render for EditorShell {
             .on_action(cx.listener(|this, _: &ExportText, window, cx| this.export(menus::Export::Rendered(ExportFormat::PlainText), window, cx)))
             .on_action(cx.listener(|this, _: &ExportMarkdown, window, cx| this.export(menus::Export::Rendered(ExportFormat::Markdown), window, cx)))
             .on_action(cx.listener(|this, _: &ExportHtml, window, cx| this.export(menus::Export::Rendered(ExportFormat::Html), window, cx)))
+            .on_action(cx.listener(|this, _: &ExportPdf, window, cx| this.export(menus::Export::Binary(menus::BinaryExport::Pdf), window, cx)))
+            .on_action(cx.listener(|this, _: &ExportDocx, window, cx| this.export(menus::Export::Binary(menus::BinaryExport::Docx), window, cx)))
+            .on_action(cx.listener(|this, _: &ImportPdf, window, cx| menus::pick_import(this.vault.clone(), menus::ImportKind::Pdf, window, cx)))
+            .on_action(cx.listener(|this, _: &ImportDocx, window, cx| menus::pick_import(this.vault.clone(), menus::ImportKind::Docx, window, cx)))
+            .on_action(cx.listener(|this, _: &ImportPages, window, cx| menus::pick_import(this.vault.clone(), menus::ImportKind::Pages, window, cx)))
+            .on_action(cx.listener(|this, _: &ImportHtml, window, cx| menus::pick_import(this.vault.clone(), menus::ImportKind::Html, window, cx)))
+            .on_action(cx.listener(|this, _: &ImportImageFile, window, cx| this.pick_image_file(window, cx)))
             .on_action(cx.listener(|this, _: &ShowVault, window, cx| match &this.vault {
                 Some(vault) => cx.reveal_path(&vault.root().join("documents")),
                 None => menus::show_error("Document vault unavailable", "The vault directory could not be opened.".into(), window, cx),
@@ -4934,6 +5113,10 @@ pub fn showcase_document() -> Document {
             display_height_pt: 161.0,
             visual: ImageVisualKind::CircuitSchematic,
             align: TextAlign::Left,
+            crop: Default::default(),
+            page_break_before: false,
+            asset_bytes: Vec::new(),
+            asset_format: String::new(),
         },
     );
 
@@ -4959,7 +5142,18 @@ pub fn open_window(cx: &mut App) {
     let scene = std::env::var("EVERYWORD_SCENE").unwrap_or_default();
     let vault = Vault::default_root().map(Vault::open).transpose();
     let restored = match &vault {
-        Ok(Some(storage)) if scene.is_empty() => storage.latest_document().map_err(|e| e.to_string()),
+        Ok(Some(storage)) if scene.is_empty() => storage
+            .latest_document()
+            .map_err(|e| e.to_string())
+            .map(|latest| match latest {
+                // A journal newer than the saved copy is the crashed session's last edits:
+                // reopen those, not the older saved revision.
+                Some(doc) => {
+                    let recovered = storage.recoverable_document(&doc.id).ok().flatten();
+                    Some(recovered.unwrap_or(doc))
+                }
+                None => None,
+            }),
         Err(error) => Err(error.to_string()),
         _ => Ok(None),
     };

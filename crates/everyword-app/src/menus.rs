@@ -16,6 +16,14 @@ pub(super) fn install(cx: &mut App) {
             MenuItem::action("Export Plain Text…", ExportText),
             MenuItem::action("Export Markdown…", ExportMarkdown),
             MenuItem::action("Export Web Page…", ExportHtml),
+            MenuItem::action("Export PDF…", ExportPdf),
+            MenuItem::action("Export Word Document…", ExportDocx),
+            Separator,
+            MenuItem::action("Import PDF…", ImportPdf),
+            MenuItem::action("Import Word Document…", ImportDocx),
+            MenuItem::action("Import Pages Document…", ImportPages),
+            MenuItem::action("Import Web Page (HTML)…", ImportHtml),
+            MenuItem::action("Insert Image from File…", ImportImageFile),
             MenuItem::action("Show Document Vault", ShowVault),
         ]),
         Menu::new("Edit").items([
@@ -169,6 +177,152 @@ pub(super) fn pick_document(vault: Option<Vault>, window: &mut Window, cx: &mut 
 pub(super) enum Export {
     Document,
     Rendered(everyword_core::ExportFormat),
+    Binary(BinaryExport),
+}
+
+/// Binary export formats whose bytes come from the pure interop codecs.
+#[derive(Clone, Copy)]
+pub(super) enum BinaryExport {
+    Pdf,
+    Docx,
+}
+
+impl BinaryExport {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Pdf => "pdf",
+            Self::Docx => "docx",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pdf => "PDF document",
+            Self::Docx => "Word document",
+        }
+    }
+    fn bytes(self, doc: &Document) -> Vec<u8> {
+        match self {
+            Self::Pdf => everyword_core::export_pdf(doc),
+            Self::Docx => everyword_core::export_docx(doc),
+        }
+    }
+}
+
+/// Import formats (File ▸ Import): each decodes in the background through its pure codec.
+#[derive(Clone, Copy)]
+pub(super) enum ImportKind {
+    Pdf,
+    Docx,
+    Pages,
+    Html,
+}
+
+impl ImportKind {
+    fn filter(self) -> PathFilter {
+        match self {
+            Self::Pdf => PathFilter::new("PDF document").extensions(["pdf"]),
+            Self::Docx => PathFilter::new("Word document").extensions(["docx"]),
+            Self::Pages => PathFilter::new("Pages document").extensions(["pages"]),
+            Self::Html => PathFilter::new("Web page").extensions(["html", "htm"]),
+        }
+    }
+    fn decode(self, bytes: &[u8]) -> Result<Document, String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        match self {
+            Self::Pdf => everyword_core::import_pdf(bytes, id),
+            Self::Docx => everyword_core::import_docx(bytes, id),
+            Self::Pages => everyword_core::import_pages(bytes, id),
+            Self::Html => {
+                let text = String::from_utf8_lossy(bytes);
+                everyword_core::import_html(&text, id)
+            }
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// File ▸ Import…: pick a file, decode it off the UI thread, open it as a working copy.
+pub(super) fn pick_import(vault: Option<Vault>, kind: ImportKind, window: &mut Window, cx: &mut App) {
+    let dialog = native::pick_files(window, cx, native::FilePick::new().filter(kind.filter()));
+    window
+        .spawn(cx, async move |cx| {
+            let result = async {
+                let Some(file) = dialog.await.map_err(|e| e.to_string())?.into_iter().next() else {
+                    return Ok(None);
+                };
+                let bytes = cx
+                    .update(|_, cx| file.read(cx))
+                    .map_err(|e| e.to_string())?
+                    .await
+                    .map_err(|e| e.to_string())?;
+                cx.background_spawn(async move { kind.decode(&bytes) })
+                    .await
+                    .map(Some)
+            }
+            .await;
+            let _ = cx.update(|window, cx| match result {
+                Ok(Some(doc)) => open_working_copy(doc, vault, cx),
+                Ok(None) => {}
+                Err(error) => show_error("Couldn’t import document", error, window, cx),
+            });
+        })
+        .detach();
+}
+
+impl EditorShell {
+    /// File ▸ Insert Image from File…: pick a real image, sniff its size, stage it in the
+    /// figure sheet (crop / fit / next-page rules apply exactly as to built-in figures).
+    pub(super) fn pick_image_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = native::pick_files(
+            window,
+            cx,
+            native::FilePick::new()
+                .filter(PathFilter::new("Image").extensions(["png", "jpg", "jpeg", "gif", "bmp", "webp"])),
+        );
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let result = async {
+                    let Some(file) = dialog.await.map_err(|e| e.to_string())?.into_iter().next() else {
+                        return Ok(None);
+                    };
+                    let bytes = cx
+                        .update(|_, cx| file.read(cx))
+                        .map_err(|e| e.to_string())?
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    match everyword_core::sniff_image(&bytes) {
+                        Some((intrinsic, format)) => Ok(Some((bytes, intrinsic, format))),
+                        None => Err("That file is not a recognised image (PNG, JPEG, GIF, BMP, or WebP)".to_string()),
+                    }
+                }
+                .await;
+                let _ = cx.update(|window, cx| match result {
+                    Ok(Some((bytes, intrinsic, format))) => {
+                        if let Some(shell) = weak.upgrade() {
+                            shell.update(cx, |this, cx| {
+                                let budget = this.doc_layout.remaining_page_space_pt(this.sel_head, &this.document);
+                                let name = format!("Imported image ({}x{})", intrinsic.width_px, intrinsic.height_px);
+                                this.dispatch_image_staging(
+                                    everyword_core::ImageStagingEvent::OpenExternal {
+                                        caption: name,
+                                        intrinsic,
+                                        budget,
+                                        asset_bytes: bytes,
+                                        asset_format: format.to_string(),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => show_error("Couldn’t insert image", error, window, cx),
+                });
+            })
+            .detach();
+    }
 }
 
 impl EditorShell {
@@ -189,6 +343,11 @@ impl EditorShell {
             Export::Rendered(format) => {
                 let ext = format.extension();
                 native::SaveFile::new(format!("{title}.{ext}"), format.render(&self.document).into_bytes())
+                    .filter(PathFilter::new(format.label()).extensions([ext]))
+            }
+            Export::Binary(format) => {
+                let ext = format.extension();
+                native::SaveFile::new(format!("{title}.{ext}"), format.bytes(&self.document))
                     .filter(PathFilter::new(format.label()).extensions([ext]))
             }
         };

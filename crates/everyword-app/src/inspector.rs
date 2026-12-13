@@ -10,10 +10,12 @@ use everyword_core::{
     TemplateKind, TextAlign,
 };
 use parallax::gpui::{
-    AnyElement, App, ClickEvent, Entity, Role, SharedString, Window, canvas, div, prelude::*, px,
+    AnyElement, App, ClipboardItem, ClickEvent, Entity, Role, SharedString, Window, canvas, div, prelude::*, px,
 };
 use parallax::motion::{AnimateExt as _, Chain as _};
 use parallax::widgets::{ScrollView, ScrollbarMode, Scrollbars};
+
+use everyword_store::{browser_filter, format_unix};
 
 use crate::icons::IconGlyph;
 use crate::motion::row_in;
@@ -156,24 +158,128 @@ fn format_panel(view: Entity<EditorShell>, window: &mut Window, cx: &mut App) ->
     let shell = view.read(cx);
     let kind = shell.document.blocks.get(shell.sel_head.block_idx).map(|b| b.kind.clone());
     match kind {
-        Some(BlockKind::Image(img)) => figure_section(&view, img.display_width_pt, shell.empty_page_budget(), cx),
+        Some(BlockKind::Image(ref img)) => figure_section(&view, img.clone(), shell.empty_page_budget(), cx),
         Some(BlockKind::Table(table)) => table_section(&view, table.header_row, cx),
         Some(BlockKind::Code(code)) => sections(
             "code",
-            vec![section(cx, "Code").child(toggle("code-line-numbers", code.show_line_numbers, "Line numbers", {
-                let view = view.clone();
-                move |on, _, cx| view.update(cx, |this, cx| this.mutate_active_code(cx, |c| c.show_line_numbers = on))
-            })).into_any_element()],
+            vec![section(cx, "Code")
+                .child(row(cx, "Language", value(code.language.clone())))
+                .child(toggle("code-line-numbers", code.show_line_numbers, "Line numbers", {
+                    let view = view.clone();
+                    move |on, _, cx| view.update(cx, |this, cx| this.mutate_active_code(cx, |c| c.show_line_numbers = on))
+                }))
+                .child(
+                    Btn::new("code-copy", Kind::Well)
+                        .icon(IconGlyph::Copy)
+                        .label("Copy code")
+                        .wide()
+                        .on_click(on_shell(&view, |this, _, cx| {
+                            let idx = this.sel_head.block_idx;
+                            let text = this.document.blocks.get(idx).map(|b| b.plain_text()).unwrap_or_default();
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            this.status_note = Some("Copied code block".to_string());
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()],
+        ),
+        Some(BlockKind::Checklist(list)) => {
+            let items: Vec<AnyElement> = list
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    let block_idx = shell.sel_head.block_idx;
+                    let view = view.clone();
+                    row(
+                        cx,
+                        if item.text.is_empty() { "(empty item)".to_string() } else { item.text.clone() },
+                        row_ctl(toggle(
+                        SharedString::from(format!("checklist-item-{i}")),
+                        item.done,
+                        "Mark done",
+                        move |on, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit(EditGroup::Discrete, cx, |d| {
+                                    if let Some(BlockKind::Checklist(list)) =
+                                        d.blocks.get_mut(block_idx).map(|b| &mut b.kind)
+                                        && let Some(entry) = list.items.get_mut(i)
+                                    {
+                                        entry.done = on;
+                                    }
+                                });
+                            })
+                        },
+                    )))
+                    .into_any_element()
+                })
+                .collect();
+            sections("checklist", vec![section(cx, "Checklist").children(items).into_any_element()])
+        }
+        Some(BlockKind::Math(math)) => sections(
+            "math",
+            vec![section(cx, "Equation")
+                .child(toggle("math-display", math.display, "Display (centred, own line)", {
+                    let view = view.clone();
+                    let block_idx = shell.sel_head.block_idx;
+                    move |on, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.edit(EditGroup::Discrete, cx, |d| {
+                                if let Some(BlockKind::Math(m)) = d.blocks.get_mut(block_idx).map(|b| &mut b.kind) {
+                                    m.display = on;
+                                }
+                            });
+                        })
+                    }
+                }))
+                .into_any_element()],
         ),
         Some(BlockKind::Paragraph { .. }) => paragraph_panel(view, window, cx),
         Some(BlockKind::Divider) | None => empty(cx, "Select a paragraph to edit its style.").into_any_element(),
     }
 }
 
-fn figure_section(view: &Entity<EditorShell>, width_pt: f32, page: SpaceBudget, cx: &App) -> AnyElement {
+fn figure_section(view: &Entity<EditorShell>, img: everyword_core::ImageBlock, page: SpaceBudget, cx: &App) -> AnyElement {
     let kind_select = view.read(cx).figure_kind_select.clone();
     let max = page.available_width_pt.floor();
-    let width = width_pt.min(max);
+    let width = img.display_width_pt.min(max);
+    let crop = img.crop.clamped();
+    let page_break_view = view.clone();
+    let mut crop_controls: Vec<AnyElement> = Vec::new();
+    for (id, label, frac) in [
+        ("left", "Crop left", crop.left),
+        ("top", "Crop top", crop.top),
+        ("width", "Crop width", crop.width),
+        ("height", "Crop height", crop.height),
+    ] {
+        let slider_view = view.clone();
+        let base = crop;
+        let pct = (frac * 100.0).round();
+        crop_controls.push(row(cx, label, value(format!("{pct}%"))).into_any_element());
+        crop_controls.push(
+            Slider::new(
+                SharedString::from(format!("figure-crop-{id}")),
+                SharedString::from(format!("{label} percent")),
+                frac * 100.0,
+                (2.0, 100.0),
+                move |v, _, cx| {
+                    slider_view.update(cx, |this, cx| {
+                        this.mutate_active_image(cx, |im| {
+                            let mut c = base;
+                            match id {
+                                "left" => c.left = v / 100.0,
+                                "top" => c.top = v / 100.0,
+                                "width" => c.width = v / 100.0,
+                                _ => c.height = v / 100.0,
+                            }
+                            im.crop = c.clamped();
+                        });
+                    })
+                },
+            )
+            .into_any_element(),
+        );
+    }
     let resize = view.clone();
     sections(
         "figure",
@@ -184,6 +290,10 @@ fn figure_section(view: &Entity<EditorShell>, width_pt: f32, page: SpaceBudget, 
                     resize.update(cx, |this, cx| this.resize_active_image(w, cx));
                 }))
                 .child(row(cx, "Kind", row_ctl(select("figure-kind", &kind_select, "Figure kind"))))
+                .child(toggle("figure-page-break", img.page_break_before, "Start on new page", move |on, _, cx| {
+                    page_break_view.update(cx, |this, cx| this.mutate_active_image(cx, |im| im.page_break_before = on));
+                }))
+                .children(crop_controls)
                 .into_any_element(),
         ],
     )
@@ -518,6 +628,59 @@ fn document_panel(view: Entity<EditorShell>, cx: &mut App) -> AnyElement {
                 .into_any_element()
         })
         .collect();
+    let vault_infos = shell
+        .vault
+        .as_ref()
+        .and_then(|v| v.list_documents().ok())
+        .unwrap_or_default();
+    let vault_rows: Vec<AnyElement> = {
+        let found = browser_filter(&vault_infos, &shell.vault_query, None, None);
+        if found.is_empty() {
+            vec![row(cx, "Documents", value("none found")).into_any_element()]
+        } else {
+            found
+                .into_iter()
+                .take(8)
+                .map(|info| {
+                    let doc_id = info.id.clone();
+                    let whereabouts = match (info.folder.is_empty(), info.tags.is_empty()) {
+                        (true, true) => String::new(),
+                        (false, true) => format!(" · {}", info.folder),
+                        (true, false) => format!(" · {}", info.tags.join(", ")),
+                        (false, false) => format!(" · {} · {}", info.folder, info.tags.join(", ")),
+                    };
+                    let label = format!(
+                        "{} — {} · {} words{whereabouts}",
+                        info.title,
+                        format_unix(info.modified_unix),
+                        info.words
+                    );
+                    Btn::new(SharedString::from(format!("vault-open-{}", info.id)), Kind::Ghost)
+                        .label(label)
+                        .wide()
+                        .on_click(on_shell(&view, move |this, _, cx| this.open_vault_document(&doc_id, cx)))
+                        .into_any_element()
+                })
+                .collect()
+        }
+    };
+    let snapshot_rows: Vec<AnyElement> = shell
+        .vault
+        .as_ref()
+        .and_then(|v| v.list_snapshots(&shell.document.id).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .take(6)
+        .map(|snapshot| {
+            let snap_id = snapshot.id.clone();
+            Btn::new(SharedString::from(format!("snapshot-{}", snapshot.id)), Kind::Ghost)
+                .label(snapshot.name.clone())
+                .wide()
+                .title("Restore this snapshot (one undo step)")
+                .on_click(on_shell(&view, move |this, window, cx| this.restore_snapshot(&snap_id, window, cx)))
+                .into_any_element()
+        })
+        .collect();
     sections(
         "document",
         vec![
@@ -538,6 +701,22 @@ fn document_panel(view: Entity<EditorShell>, cx: &mut App) -> AnyElement {
                 .child(row(cx, "Pages", value(pages.to_string())))
                 .child(row(cx, "Words", value(words.to_string())))
                 .child(row(cx, "Characters", value(chars.to_string())))
+                .into_any_element(),
+            section(cx, "Tags")
+                .child(div().child(shell.tags_field.clone()))
+                .into_any_element(),
+            section(cx, "Vault")
+                .child(div().child(shell.vault_query_field.clone()))
+                .children(vault_rows)
+                .into_any_element(),
+            section(cx, "Version history")
+                .child(
+                    Btn::new("snapshot-save", Kind::Well)
+                        .label("Save snapshot")
+                        .wide()
+                        .on_click(on_shell(&view, |this, _, cx| this.save_snapshot_now(cx))),
+                )
+                .children(snapshot_rows)
                 .into_any_element(),
         ],
     )
@@ -564,7 +743,7 @@ pub fn render_image_staging_panel(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let ImageStagingState::Staging { visual, width_pt, height_pt, align, budget, ref fit, .. } = *staging else {
+    let ImageStagingState::Staging { visual, width_pt, height_pt, align, budget, ref fit, crop, .. } = *staging else {
         return div().into_any_element();
     };
     // Short windows (landscape phones) get the compact sheet: flatter tiles, tighter gaps, no
@@ -639,7 +818,6 @@ pub fn render_image_staging_panel(
     })
     .build(false);
     let resize = view.clone();
-    let _ = window;
     // A short window (landscape phone) caps the sheet below the bar and scrolls it, instead of
     // clipping Cancel/Place past the window's bottom edge onto the HUD. On short windows the
     // HUD's strip at the bottom is reserved too, so the sheet never paints over the pill.
@@ -684,6 +862,48 @@ pub fn render_image_staging_panel(
                     },
                 ))
                 .child(row(cx, "Align", aligns))
+                .child(disclosure(
+                    "stage-crop",
+                    "Crop",
+                    false,
+                    None,
+                    {
+                        let mut controls: Vec<AnyElement> = Vec::new();
+                        for (id, label, value) in [
+                            ("left", "Crop left", crop.left),
+                            ("top", "Crop top", crop.top),
+                            ("width", "Crop width", crop.width),
+                            ("height", "Crop height", crop.height),
+                        ] {
+                            let crop_view = view.clone();
+                            let base = crop.clamped();
+                            controls.push(
+                                Slider::new(
+                                    SharedString::from(format!("stage-crop-{id}")),
+                                    SharedString::from(format!("{label} percent")),
+                                    value * 100.0,
+                                    (2.0, 100.0),
+                                    move |v, window, cx| {
+                                        let mut c = base;
+                                        match id {
+                                            "left" => c.left = v / 100.0,
+                                            "top" => c.top = v / 100.0,
+                                            "width" => c.width = v / 100.0,
+                                            _ => c.height = v / 100.0,
+                                        }
+                                        crop_view.update(cx, |this, cx| {
+                                            this.dispatch_image_staging(ImageStagingEvent::SetCrop(c), window, cx)
+                                        });
+                                    },
+                                )
+                                .into_any_element(),
+                            );
+                        }
+                        div().flex().flex_col().gap(px(Grid::INSPECTOR_ROW_GAP)).children(controls)
+                    },
+                    window,
+                    cx,
+                ))
                 .child(status.id("figure-fit").role(Role::Status))
                 .child(
                     div()

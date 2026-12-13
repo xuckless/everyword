@@ -38,6 +38,9 @@ pub enum IconGlyph {
     Next,
     /// The compact bar's single overflow dropdown.
     More,
+    Checklist,
+    Math,
+    Copy,
 }
 
 impl IconGlyph {
@@ -72,6 +75,9 @@ impl IconGlyph {
             Self::Previous => "arrow-up",
             Self::Next => "arrow-down",
             Self::More => "ellipsis",
+            Self::Checklist => "list-checks",
+            Self::Math => "sigma",
+            Self::Copy => "copy",
         }
     }
 }

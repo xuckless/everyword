@@ -17,8 +17,8 @@ use everyword_app::{
     showcase_document,
 };
 use everyword_core::{
-    DocPos, Document, ExportFormat, FitOutcome, ImageStagingEvent, ImageStagingState, ImageVisualKind, ListKind,
-    StyleSet, TemplateKind,
+    BlockKind, ChecklistItem, DocPos, Document, ExportFormat, FitOutcome, ImageStagingEvent, ImageStagingState,
+    ImageVisualKind, ListKind, StyleSet, TemplateKind,
 };
 use parallax::gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, point, px, size};
 use parallax::widgets::Root;
@@ -577,4 +577,44 @@ fn canvas_right_click_opens_context_menu(cx: &mut TestAppContext) {
     let menu = labels(vcx);
     assert!(menu.iter().any(|l| l == "Cut"), "selection menu offers Cut: {menu:?}");
     assert!(menu.iter().any(|l| l == "Bold"), "selection menu offers Bold: {menu:?}");
+}
+
+/// Enter inside a checklist item splits it (tail unticked), and Ctrl+Enter ticks the item
+/// under the caret — the two checklist gestures, through the real key pipeline.
+#[parallax::gpui::test]
+fn checklist_enter_splits_and_ctrl_enter_toggles(cx: &mut TestAppContext) {
+    let mut doc = Document::new("cl", "Checklist Test", StyleSet::default_presets());
+    doc.push_paragraph("body", "Intro").expect("body style exists");
+    doc.insert_checklist_after(
+        0,
+        vec![ChecklistItem::new("alpha", true), ChecklistItem::new("beta", false)],
+    );
+    let (shell, vcx) = setup_editor(cx, doc);
+
+    // Caret inside "beta" (joined offset 8), Enter splits it.
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.set_caret_for_test(DocPos::at(1, 8), window, cx));
+    });
+    let read_items = |vcx: &mut VisualTestContext, shell: &Entity<EditorShell>| -> Vec<(String, bool)> {
+        let mut got = Vec::new();
+        vcx.update(|_, cx| {
+            got = shell.read_with(cx, |s, _| match &s.document().blocks[1].kind {
+                BlockKind::Checklist(list) => list.items.iter().map(|i| (i.text.clone(), i.done)).collect(),
+                other => panic!("expected checklist block, found {other:?}"),
+            });
+        });
+        got
+    };
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    let owned = read_items(vcx, &shell);
+    let got: Vec<(&str, bool)> = owned.iter().map(|(t, d)| (t.as_str(), *d)).collect();
+    assert_eq!(got, vec![("alpha", true), ("be", false), ("ta", false)]);
+
+    // Caret now starts the "ta" item; Ctrl+Enter ticks it without touching the others.
+    vcx.simulate_keystrokes("ctrl-enter");
+    vcx.run_until_parked();
+    let owned = read_items(vcx, &shell);
+    let got: Vec<(&str, bool)> = owned.iter().map(|(t, d)| (t.as_str(), *d)).collect();
+    assert_eq!(got, vec![("alpha", true), ("be", false), ("ta", true)]);
 }
