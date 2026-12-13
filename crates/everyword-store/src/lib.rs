@@ -2,4 +2,7 @@
 
 pub mod vault;
 
-pub use vault::{SaveEvent, SaveState, Vault, VaultError, transition_save_state};
+pub use vault::{
+    DocumentInfo, SaveEvent, SaveState, Snapshot, Vault, VaultError, browser_filter, format_unix,
+    transition_save_state,
+};

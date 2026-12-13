@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use everyword_core::{Document, StyleSet};
+use everyword_core::{Document, EditHistory, StyleSet};
 
 #[derive(Debug, thiserror::Error)]
 pub enum VaultError {
@@ -83,6 +83,9 @@ pub fn transition_save_state(state: SaveState, event: SaveEvent) -> SaveState {
 type VaultArea = (&'static str, &'static str);
 const DOCUMENTS: VaultArea = ("documents", ".ewd.json");
 const STYLES: VaultArea = ("styles", ".json");
+const JOURNAL: VaultArea = ("journal", ".ewd.json");
+const HISTORY: VaultArea = ("history", ".json");
+const SNAPSHOTS: VaultArea = ("snapshots", ".json");
 
 /// Local-first directory storing documents and the user's global style sets.
 #[derive(Debug, Clone)]
@@ -127,7 +130,7 @@ impl PendingDocument {
 impl Vault {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
         let root = root.into();
-        for (subdir, _) in [DOCUMENTS, STYLES] {
+        for (subdir, _) in [DOCUMENTS, STYLES, JOURNAL, HISTORY, SNAPSHOTS] {
             let dir = root.join(subdir);
             fs::create_dir_all(&dir).map_err(|source| VaultError::Io { path: dir.clone(), source })?;
             // Sweep temp files a crash inside the prepare→commit window left behind: nothing is
@@ -314,6 +317,218 @@ impl Vault {
         Ok(self.root.join(subdir).join(format!("{name}{suffix}")))
     }
 }
+
+/// Seconds since the Unix epoch (0 before it / on clock failure): snapshot and browser stamps.
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `YYYY-MM-DD HH:MM` in UTC for a Unix timestamp (civil-from-days; no clock dependencies).
+pub fn format_unix(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let (hour, minute) = (tod / 3_600, (tod % 3_600) / 60);
+    // Howard Hinnant's civil_from_days, shifted so day 0 is 1970-01-01.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+/// One named, restorable copy of a document in the vault's version history.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Snapshot {
+    pub id: String,
+    pub name: String,
+    pub created_unix: u64,
+    pub document: Document,
+}
+
+/// One row of the vault document browser: enough to list, search, and open a document
+/// without loading its blocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentInfo {
+    pub id: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub folder: String,
+    pub modified_unix: u64,
+    pub saved_revision: u64,
+    pub words: usize,
+}
+
+impl Vault {
+    /// Writes the crash-recovery journal for `doc`: the latest edit before the debounced
+    /// auto-save lands. Written on every edit (stage + atomic rename, like a save), cleared
+    /// by the next successful save.
+    pub fn write_journal(&self, doc: &Document) -> Result<PathBuf, VaultError> {
+        let path = self.entry_path(JOURNAL, &doc.id)?;
+        Self::stage(path, &Self::document_bytes(doc)?)?.commit()
+    }
+
+    pub fn clear_journal(&self, id: &str) -> Result<(), VaultError> {
+        let path = self.entry_path(JOURNAL, id)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(VaultError::Io { path, source }),
+        }
+    }
+
+    /// The journal copy of `id` when it is newer than the saved document (or no saved copy
+    /// exists): the edits that were inside the auto-save debounce window when the app died.
+    pub fn recoverable_document(&self, id: &str) -> Result<Option<Document>, VaultError> {
+        let journal_path = self.entry_path(JOURNAL, id)?;
+        let Ok(journal_bytes) = fs::read(&journal_path) else {
+            return Ok(None);
+        };
+        let journal = Self::decode_document(&journal_bytes)?;
+        if journal.id != id {
+            return Ok(None);
+        }
+        let saved_path = self.entry_path(DOCUMENTS, id)?;
+        let journal_mtime = fs::metadata(&journal_path).and_then(|m| m.modified()).ok();
+        let saved_mtime = fs::metadata(&saved_path).and_then(|m| m.modified()).ok();
+        let newer = match (journal_mtime, saved_mtime) {
+            (Some(j), Some(s)) => j >= s,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        Ok(newer.then_some(journal))
+    }
+
+    /// Persists the undo/redo log for `id` so it survives closing and reopening the app.
+    pub fn save_history(&self, id: &str, history: &EditHistory) -> Result<PathBuf, VaultError> {
+        let path = self.entry_path(HISTORY, id)?;
+        Self::stage(path, &serde_json::to_vec(history)?)?.commit()
+    }
+
+    pub fn load_history(&self, id: &str) -> Result<Option<EditHistory>, VaultError> {
+        let path = self.entry_path(HISTORY, id)?;
+        match fs::read(&path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(VaultError::Io { path, source }),
+        }
+    }
+
+    /// Takes a named snapshot of `doc` into the version history (newest first when listed).
+    pub fn create_snapshot(&self, doc: &Document, name: impl Into<String>) -> Result<Snapshot, VaultError> {
+        let created_unix = now_unix();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!("{stamp:020}");
+        let snapshot = Snapshot { id: id.clone(), name: name.into(), created_unix, document: doc.clone() };
+        let path = self.entry_path(SNAPSHOTS, &format!("{}--{id}", doc.id))?;
+        Self::stage(path, &serde_json::to_vec_pretty(&snapshot)?)?.commit()?;
+        Ok(snapshot)
+    }
+
+    /// Snapshot headers for `doc_id`, newest first (the version-history timeline order).
+    pub fn list_snapshots(&self, doc_id: &str) -> Result<Vec<Snapshot>, VaultError> {
+        let dir = self.root.join(SNAPSHOTS.0);
+        let prefix = format!("{doc_id}--");
+        let mut out = Vec::new();
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
+                if !name.starts_with(&prefix) || !name.ends_with(".json") {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&path)
+                    && let Ok(snapshot) = serde_json::from_slice::<Snapshot>(&bytes)
+                    && snapshot.document.id == doc_id
+                {
+                    out.push(snapshot);
+                }
+            }
+        }
+        // Newest first; same-second snapshots keep creation order by id suffix descending.
+        out.sort_by(|a, b| b.created_unix.cmp(&a.created_unix).then_with(|| b.id.cmp(&a.id)));
+        Ok(out)
+    }
+
+    pub fn load_snapshot(&self, doc_id: &str, snapshot_id: &str) -> Result<Snapshot, VaultError> {
+        let path = self.entry_path(SNAPSHOTS, &format!("{doc_id}--{snapshot_id}"))?;
+        let bytes = fs::read(&path).map_err(|source| VaultError::Io { path: path.clone(), source })?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub fn delete_snapshot(&self, doc_id: &str, snapshot_id: &str) -> Result<(), VaultError> {
+        let path = self.entry_path(SNAPSHOTS, &format!("{doc_id}--{snapshot_id}"))?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(VaultError::Io { path, source }),
+        }
+    }
+
+    /// Every valid document in the vault, newest first — the browser's data source. Corrupt
+    /// or id-mismatched files are skipped, exactly as in `latest_document`.
+    pub fn list_documents(&self) -> Result<Vec<DocumentInfo>, VaultError> {
+        let dir = self.root.join(DOCUMENTS.0);
+        let entries = fs::read_dir(&dir).map_err(|source| VaultError::Io { path: dir.clone(), source })?;
+        let mut infos = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(DOCUMENTS.1)).map(str::to_string) else { continue };
+            let Ok(document) = self.load_document(&id) else { continue };
+            if document.id != id {
+                continue;
+            }
+            let modified_unix = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            infos.push(DocumentInfo {
+                title: document.title.clone(),
+                tags: document.tags.clone(),
+                folder: document.folder.clone(),
+                saved_revision: document.saved_revision,
+                words: document.word_and_char_count().0,
+                modified_unix,
+                id,
+            });
+        }
+        infos.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix).then_with(|| a.title.cmp(&b.title)));
+        Ok(infos)
+    }
+}
+
+/// Pure vault-browser filter: case-insensitive substring over title/id/tags (the `query`),
+/// plus optional exact tag and folder matches. Empty everything lists all, newest first
+/// (callers pass `list_documents` output, already sorted).
+pub fn browser_filter<'a>(infos: &'a [DocumentInfo], query: &str, tag: Option<&str>, folder: Option<&str>) -> Vec<&'a DocumentInfo> {
+    let q = query.trim().to_ascii_lowercase();
+    infos
+        .iter()
+        .filter(|info| {
+            let text_ok = q.is_empty()
+                || info.title.to_ascii_lowercase().contains(&q)
+                || info.id.to_ascii_lowercase().contains(&q)
+                || info.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q));
+            let tag_ok = tag.is_none_or(|t| info.tags.iter().any(|x| x == t));
+            let folder_ok = folder.is_none_or(|f| info.folder == f);
+            text_ok && tag_ok && folder_ok
+        })
+        .collect()
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -516,6 +731,91 @@ mod tests {
         doc.blocks[1].style = everyword_core::StyleId::new("deleted-elsewhere");
         let loaded = Vault::decode_document(&Vault::document_bytes(&doc)?)?;
         assert_eq!(loaded.blocks[1].style.as_str(), "body");
+        Ok(())
+    }
+
+    #[test]
+    fn journal_recovers_edits_newer_than_the_save() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        let mut doc = Document::sample_assignment();
+        vault.save_document(&mut doc)?;
+        assert_eq!(vault.recoverable_document(&doc.id)?, None, "clean save has no journal");
+        // An edit made inside the debounce window, then a crash: the journal is newer.
+        let mut edited = doc.clone();
+        edited.title = "Typed just before the crash".into();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        vault.write_journal(&edited)?;
+        let recovered = vault.recoverable_document(&doc.id)?.ok_or("journal recovered")?;
+        assert_eq!(recovered.title, "Typed just before the crash");
+        // The next successful save clears the journal.
+        vault.save_document(&mut edited)?;
+        vault.clear_journal(&edited.id)?;
+        assert_eq!(vault.recoverable_document(&doc.id)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn history_survives_a_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        use everyword_core::EditGroup;
+        let mut history = EditHistory::new(10);
+        let d0 = Document::sample_assignment();
+        let mut d1 = d0.clone();
+        d1.title = "After one edit".into();
+        history.record(d0.clone(), EditGroup::Discrete);
+        vault.save_history(&d0.id, &history)?;
+        let mut loaded = vault.load_history(&d0.id)?.ok_or("history loads")?;
+        assert!(loaded.can_undo());
+        assert_eq!(loaded.undo(d1.clone()), Some(d0));
+        assert!(vault.load_history("never-saved")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshots_list_newest_first_and_restore() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        let mut doc = Document::sample_assignment();
+        vault.save_document(&mut doc)?;
+        let first = vault.create_snapshot(&doc, "before rewrite")?;
+        doc.title = "Rewritten".into();
+        let second = vault.create_snapshot(&doc, "after rewrite")?;
+        let listed = vault.list_snapshots(&doc.id)?;
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, second.id, "newest first");
+        assert_eq!(listed[0].name, "after rewrite");
+        assert_eq!(vault.load_snapshot(&doc.id, &first.id)?.document.title, "CS 101 — Assignment 1");
+        vault.delete_snapshot(&doc.id, &second.id)?;
+        assert_eq!(vault.list_snapshots(&doc.id)?.len(), 1);
+        assert_eq!(format_unix(0), "1970-01-01 00:00");
+        assert_eq!(format_unix(1_700_000_000), "2023-11-14 22:13");
+        Ok(())
+    }
+
+    #[test]
+    fn browser_lists_recent_and_filters_by_query_tag_folder() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        let mut a = Document::sample_assignment();
+        a.title = "Alpha Report".into();
+        a.tags = vec!["work".to_string(), "q1".to_string()];
+        a.folder = "Projects".to_string();
+        vault.save_document(&mut a)?;
+        let mut b = Document::sample_assignment();
+        b.id = "beta-notes".into();
+        b.title = "Beta Notes".into();
+        b.folder = "Personal".to_string();
+        vault.save_document(&mut b)?;
+
+        let all = vault.list_documents()?;
+        assert_eq!(all.len(), 2);
+        let ids = |v: Vec<&DocumentInfo>| v.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(browser_filter(&all, "alpha", None, None)), vec![a.id.clone()]);
+        assert_eq!(ids(browser_filter(&all, "", Some("work"), None)), vec![a.id.clone()]);
+        assert_eq!(ids(browser_filter(&all, "", None, Some("Personal"))), vec!["beta-notes".to_string()]);
+        assert!(browser_filter(&all, "missing", None, None).is_empty());
         Ok(())
     }
 }
