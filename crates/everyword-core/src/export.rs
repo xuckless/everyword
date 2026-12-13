@@ -58,7 +58,19 @@ fn plain_text(doc: &Document) -> String {
     doc.blocks
         .iter()
         .zip(prefixes)
-        .map(|(block, prefix)| format!("{}{}", prefix.unwrap_or_default(), block.plain_text()))
+        .map(|(block, prefix)| {
+            let text = match &block.kind {
+                BlockKind::Checklist(list) => list
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| format!("{}{}", crate::document::ChecklistBlock::marker(&list.items, i), item.text))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => block.plain_text(),
+            };
+            format!("{}{text}", prefix.unwrap_or_default())
+        })
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -199,6 +211,19 @@ fn markdown(doc: &Document) -> String {
             }
             BlockKind::Image(img) => format!("![{}]({})", md_escape(&img.alt_text), md_destination(&img.asset_id)),
             BlockKind::Divider => "---".to_string(),
+            BlockKind::Checklist(list) => list
+                .items
+                .iter()
+                .map(|item| format!("- [{}] {}", if item.done { "x" } else { " " }, md_escape(&item.text)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            BlockKind::Math(math) => {
+                if math.display {
+                    format!("$$\n{}\n$$", math.source)
+                } else {
+                    format!("${}$", math.source)
+                }
+            }
         };
         out.push(text);
     }
@@ -331,6 +356,20 @@ fn html(doc: &Document) -> String {
                 html_escape(&img.alt_text)
             ),
             BlockKind::Divider => "<hr>".to_string(),
+            BlockKind::Checklist(list) => {
+                let items: String = list
+                    .items
+                    .iter()
+                    .map(|item| {
+                        let mark = if item.done { "☑" } else { "☐" };
+                        format!("<li>{mark} {}</li>", html_escape(&item.text))
+                    })
+                    .collect();
+                format!("<ul class=\"ew-checklist\">{items}</ul>")
+            }
+            BlockKind::Math(math) => {
+                format!("<p class=\"ew-math\">{}</p>", html_escape(&math.source))
+            }
         };
         body.push_str(&html_block);
         body.push('\n');
@@ -441,6 +480,10 @@ mod tests {
             display_height_pt: 10.0,
             visual: Default::default(),
             align: Default::default(),
+            crop: Default::default(),
+            page_break_before: false,
+            asset_bytes: Vec::new(),
+            asset_format: String::new(),
         });
 
         let md = ExportFormat::Markdown.render(&d);

@@ -2,6 +2,8 @@
 
 use std::collections::VecDeque;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{DocPos, Document};
 
 /// How an edit groups with the edits around it for undo.
@@ -9,7 +11,7 @@ use crate::{DocPos, Document};
 /// Consecutive edits of one coalescing group (`Typing`, `Deleting`, or `Adjusting` a continuous
 /// control such as a colour drag) form one undo step, like every Mac and Windows text editor; any
 /// other edit, an undo/redo, or [`EditHistory::seal`] (caret moved, drag released) ends the run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EditGroup {
     Discrete,
     Typing,
@@ -17,8 +19,9 @@ pub enum EditGroup {
     Adjusting,
 }
 
-/// Bounded undo/redo stack for document edits.
-#[derive(Debug, Clone)]
+/// Bounded undo/redo stack for document edits. Serialised whole into the vault, so undo/redo
+/// survive closing and reopening the app (the vault caps the file by `max_entries`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EditHistory {
     /// Each snapshot carries the caret from before its edit (the run's first caret for a
     /// coalesced run), so undo/redo restore where the edit happened, not a clamped stale caret.

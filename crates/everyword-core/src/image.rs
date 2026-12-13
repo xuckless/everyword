@@ -58,6 +58,113 @@ pub enum ImageVisualKind {
     CircuitSchematic,
     ArchitectureDiagram,
     WaveformPlot,
+    /// A real imported image file: the bytes live on the `ImageBlock`, not a built-in drawing.
+    External,
+}
+
+/// Visible rectangle of an image as fractions of the source frame (`0.`–`1.`); the full frame
+/// by default. Sanitised by [`ImageCrop::clamped`] so a hand-edited file can never crop to
+/// nothing or outside the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ImageCrop {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Default for ImageCrop {
+    fn default() -> Self {
+        Self { left: 0.0, top: 0.0, width: 1.0, height: 1.0 }
+    }
+}
+
+impl ImageCrop {
+    /// The smallest visible fraction on a side: a crop can zoom, never vanish.
+    pub const MIN_FRACTION: f32 = 0.02;
+
+    pub fn is_full(self) -> bool {
+        self.clamped() == Self::default()
+    }
+
+    /// Every component finite and inside the frame, the rect at least [`Self::MIN_FRACTION`]
+    /// on each side and wholly within the source. The one sanitiser every crop goes through.
+    pub fn clamped(self) -> Self {
+        let side = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        let width = side(self.width, 1.0).clamp(Self::MIN_FRACTION, 1.0);
+        let height = side(self.height, 1.0).clamp(Self::MIN_FRACTION, 1.0);
+        let left = side(self.left, 0.0).clamp(0.0, 1.0 - width);
+        let top = side(self.top, 0.0).clamp(0.0, 1.0 - height);
+        Self { left, top, width, height }
+    }
+
+    /// Pixel dimensions of the visible rect (floored, at least 1×1).
+    pub fn cropped_dimensions(self, intrinsic: ImageDimensions) -> ImageDimensions {
+        let c = self.clamped();
+        ImageDimensions {
+            width_px: ((intrinsic.width_px as f32 * c.width) as u32).max(1),
+            height_px: ((intrinsic.height_px as f32 * c.height) as u32).max(1),
+        }
+    }
+}
+
+/// Sniffs a real image file's format and pixel dimensions from its header bytes (PNG, JPEG,
+/// GIF, BMP, WebP), returning `None` for anything else. Pure header math: no decoding, so a
+/// corrupt body still stages (and fails loudly when drawn/exported), never lies about size.
+pub fn sniff_image(bytes: &[u8]) -> Option<(ImageDimensions, &'static str)> {
+    let le16 = |at: usize| -> Option<u16> { Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?)) };
+    let be16 = |at: usize| -> Option<u16> { Some(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?)) };
+    let le32 = |at: usize| -> Option<u32> { Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?)) };
+    let be32 = |at: usize| -> Option<u32> { Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?)) };
+    let dims = |w: u32, h: u32, format: &'static str| {
+        (w > 0 && h > 0).then_some((ImageDimensions { width_px: w, height_px: h }, format))
+    };
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        // IHDR is the first chunk: length(4) type(4) width(4 BE) height(4 BE).
+        return dims(be32(16)?, be32(20)?, "png");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return dims(u32::from(le16(6)?), u32::from(le16(8)?), "gif");
+    }
+    if bytes.starts_with(b"BM") {
+        return dims(le32(18)?, (le32(22)? as i32).unsigned_abs(), "bmp");
+    }
+    if bytes.starts_with(b"\xff\xd8") {
+        // Walk JPEG markers to a start-of-frame: FF Cn (except C4/C8/CC) carries H then W.
+        let mut i = 2usize;
+        while i + 9 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let marker = bytes[i + 1];
+            if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+                return dims(u32::from(be16(i + 7)?), u32::from(be16(i + 5)?), "jpeg");
+            }
+            if marker == 0xDA {
+                break; // start of scan: no frame header follows
+            }
+            let seg_len = usize::from(be16(i + 2)?);
+            i += 2 + seg_len.max(2);
+        }
+        return None;
+    }
+    if bytes.len() >= 21 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return match &bytes[12..16] {
+            b"VP8 " => dims(le16(26)? as u32 & 0x3FFF, le16(28)? as u32 & 0x3FFF, "webp"),
+            b"VP8L" => {
+                let b0 = bytes.get(21)?;
+                dims(
+                    (u32::from(le16(21)?) & 0x3FFF) + 1,
+                    (((u32::from(le16(23)?) >> 6) | (u32::from(*b0 & 0xC0) << 8)) & 0x3FFF) + 1,
+                    "webp",
+                )
+            }
+            b"VP8X" => dims(le32(24)? & 0x00FF_FFFF, le32(27)? & 0x00FF_FFFF, "webp"),
+            _ => None,
+        };
+    }
+    None
 }
 
 impl ImageVisualKind {
@@ -166,6 +273,11 @@ pub enum ImageStagingState {
         align: TextAlign,
         budget: SpaceBudget,
         fit: FitOutcome,
+        /// Visible fraction of the source; fit math and locked aspect use the cropped size.
+        crop: ImageCrop,
+        /// Real imported image bytes for `ImageVisualKind::External`, empty for built-in figures.
+        asset_bytes: Vec<u8>,
+        asset_format: String,
     },
 }
 
@@ -176,10 +288,19 @@ pub enum ImageStagingEvent {
         caption: String,
         budget: SpaceBudget,
     },
+    /// Stages a real imported image file (its sniffed dimensions and bytes ride along).
+    OpenExternal {
+        caption: String,
+        intrinsic: ImageDimensions,
+        budget: SpaceBudget,
+        asset_bytes: Vec<u8>,
+        asset_format: String,
+    },
     SetWidth(f32),
     SetHeight(f32),
     SetLockAspect(bool),
     SetAlign(TextAlign),
+    SetCrop(ImageCrop),
     ShrinkToFit,
     Cancel,
     Commit,
@@ -189,204 +310,109 @@ pub enum ImageStagingEvent {
 }
 
 /// Pure transition table for [`ImageStagingState`]. Every transition is handled here; add a variant
-/// or arm rather than scattering flags across UI views.
+/// or arm rather than scattering flags across UI views. Field updates mutate the one staging
+/// value in place, so a new field can never be dropped by a reconstruction arm.
 pub fn transition_image_staging(
     state: ImageStagingState,
     event: ImageStagingEvent,
 ) -> ImageStagingState {
+    // Every field update recomputes `fit` against the cropped size: cropping zoom changes the
+    // aspect the budget sees, and an uncropped check would happily commit an overflow.
+    fn refit(
+        intrinsic: ImageDimensions,
+        crop: ImageCrop,
+        width_pt: f32,
+        height_pt: f32,
+        budget: SpaceBudget,
+    ) -> FitOutcome {
+        check_image_fit(crop.cropped_dimensions(intrinsic), width_pt, height_pt, budget)
+    }
     match (state, event) {
         (_, ImageStagingEvent::Open { visual, caption, budget }) => {
             let intrinsic = ImageVisualKind::ALL
                 .iter()
                 .find(|(k, _, _)| *k == visual)
                 .map(|(_, _, dims)| *dims)
-                .unwrap_or(ImageDimensions {
-                    width_px: 420,
-                    height_px: 200,
-                });
+                .unwrap_or(ImageDimensions { width_px: 420, height_px: 200 });
             let width_pt = intrinsic.width_px as f32;
             let height_pt = intrinsic.height_px as f32;
             let fit = check_image_fit(intrinsic, width_pt, height_pt, budget);
             ImageStagingState::Staging {
-                visual,
-                caption,
-                intrinsic,
-                width_pt,
-                height_pt,
-                lock_aspect: true,
-                align: TextAlign::Left,
-                budget,
-                fit,
+                visual, caption, intrinsic, width_pt, height_pt,
+                lock_aspect: true, align: TextAlign::Left, budget, fit,
+                crop: ImageCrop::default(), asset_bytes: Vec::new(), asset_format: String::new(),
+            }
+        }
+        (_, ImageStagingEvent::OpenExternal { caption, intrinsic, budget, asset_bytes, asset_format }) => {
+            let width_pt = intrinsic.width_px as f32;
+            let height_pt = intrinsic.height_px as f32;
+            let fit = check_image_fit(intrinsic, width_pt, height_pt, budget);
+            ImageStagingState::Staging {
+                visual: ImageVisualKind::External, caption, intrinsic, width_pt, height_pt,
+                lock_aspect: true, align: TextAlign::Left, budget, fit,
+                crop: ImageCrop::default(), asset_bytes, asset_format,
             }
         }
         (ImageStagingState::Closed, _) => ImageStagingState::Closed,
         (_, ImageStagingEvent::Cancel) => ImageStagingState::Closed,
         (
-            ImageStagingState::Staging {
-                fit: FitOutcome::Fits { .. },
-                width_pt,
-                height_pt,
-                ..
-            },
+            ImageStagingState::Staging { fit: FitOutcome::Fits { .. }, width_pt, height_pt, .. },
             ImageStagingEvent::Commit,
         ) if width_pt.is_finite() && height_pt.is_finite() && width_pt > 0.0 && height_pt > 0.0 => {
             ImageStagingState::Closed
         }
-        // Refuses silent overflow: committing an oversized image keeps Staging open so the warning stays visible.
-        (
-            s @ ImageStagingState::Staging {
-                fit: FitOutcome::NotEnoughSpace { .. },
-                ..
-            },
-            ImageStagingEvent::Commit,
-        ) => s,
-        // A `Fits` recorded for a non-positive or non-finite size (hand-built state) still refuses.
+        // Refuses silent overflow (and a hand-built `Fits` for a non-positive size): committing
+        // an oversized image keeps Staging open so the warning stays visible.
         (s @ ImageStagingState::Staging { .. }, ImageStagingEvent::Commit) => s,
         (
-            s @ ImageStagingState::Staging { intrinsic, width_pt, height_pt, .. },
+            s @ ImageStagingState::Staging { intrinsic, crop, width_pt, height_pt, .. },
             ImageStagingEvent::CommitToNextPage { page },
-        ) => match check_image_fit(intrinsic, width_pt, height_pt, page) {
+        ) => match refit(intrinsic, crop, width_pt, height_pt, page) {
             FitOutcome::Fits { .. } => ImageStagingState::Closed,
             FitOutcome::NotEnoughSpace { .. } => s,
         },
-        (
-            ImageStagingState::Staging {
-                visual,
-                caption,
-                intrinsic,
-                width_pt: prev_width,
-                mut height_pt,
-                lock_aspect,
-                align,
-                budget,
-                ..
-            },
-            ImageStagingEvent::SetWidth(raw_w),
-        ) => {
-            // A non-finite width (a runaway slider value) keeps the previous size: `f32::clamp`
-            // would pass NaN straight through into the staged geometry.
-            let width_pt = if raw_w.is_finite() { raw_w.clamp(40.0, 1200.0) } else { prev_width };
-            if lock_aspect {
-                height_pt = (width_pt / intrinsic.aspect_ratio()).max(24.0).round();
+        (mut s @ ImageStagingState::Staging { .. }, event) => {
+            let ImageStagingState::Staging {
+                intrinsic, crop, width_pt, height_pt, lock_aspect, align, budget, fit, ..
+            } = &mut s else { return s };
+            let dims = crop.cropped_dimensions(*intrinsic);
+            match event {
+                ImageStagingEvent::SetWidth(raw_w) => {
+                    // A non-finite width (a runaway slider value) keeps the previous size:
+                    // `f32::clamp` would pass NaN straight through into the staged geometry.
+                    if raw_w.is_finite() {
+                        *width_pt = raw_w.clamp(40.0, 1200.0);
+                    }
+                    if *lock_aspect {
+                        *height_pt = (*width_pt / dims.aspect_ratio()).max(24.0).round();
+                    }
+                }
+                ImageStagingEvent::SetHeight(raw_h) => {
+                    if raw_h.is_finite() {
+                        *height_pt = raw_h.clamp(24.0, 1200.0);
+                    }
+                    if *lock_aspect {
+                        *width_pt = (*height_pt * dims.aspect_ratio()).max(40.0).round();
+                    }
+                }
+                ImageStagingEvent::SetCrop(new_crop) => {
+                    *crop = new_crop.clamped();
+                    let dims = crop.cropped_dimensions(*intrinsic);
+                    if *lock_aspect {
+                        *height_pt = (*width_pt / dims.aspect_ratio()).max(24.0).round();
+                    }
+                }
+                ImageStagingEvent::ShrinkToFit => {
+                    let (w, h) = dims.scaled_to_fit(budget.available_width_pt, budget.remaining_height_pt);
+                    *width_pt = w;
+                    *height_pt = h;
+                }
+                ImageStagingEvent::SetLockAspect(on) => *lock_aspect = on,
+                ImageStagingEvent::SetAlign(a) => *align = a,
+                _ => {}
             }
-            let fit = check_image_fit(intrinsic, width_pt, height_pt, budget);
-            ImageStagingState::Staging {
-                visual,
-                caption,
-                intrinsic,
-                width_pt,
-                height_pt,
-                lock_aspect,
-                align,
-                budget,
-                fit,
-            }
-        }
-        (
-            ImageStagingState::Staging {
-                visual,
-                caption,
-                intrinsic,
-                mut width_pt,
-                height_pt: prev_height,
-                lock_aspect,
-                align,
-                budget,
-                ..
-            },
-            ImageStagingEvent::SetHeight(raw_h),
-        ) => {
-            let height_pt = if raw_h.is_finite() { raw_h.clamp(24.0, 1200.0) } else { prev_height };
-            if lock_aspect {
-                width_pt = (height_pt * intrinsic.aspect_ratio()).max(40.0).round();
-            }
-            let fit = check_image_fit(intrinsic, width_pt, height_pt, budget);
-            ImageStagingState::Staging {
-                visual,
-                caption,
-                intrinsic,
-                width_pt,
-                height_pt,
-                lock_aspect,
-                align,
-                budget,
-                fit,
-            }
-        }
-        (
-            ImageStagingState::Staging {
-                visual,
-                caption,
-                intrinsic,
-                width_pt,
-                height_pt,
-                align,
-                budget,
-                fit,
-                ..
-            },
-            ImageStagingEvent::SetLockAspect(lock_aspect),
-        ) => ImageStagingState::Staging {
-            visual,
-            caption,
-            intrinsic,
-            width_pt,
-            height_pt,
-            lock_aspect,
-            align,
-            budget,
-            fit,
-        },
-        (
-            ImageStagingState::Staging {
-                visual,
-                caption,
-                intrinsic,
-                width_pt,
-                height_pt,
-                lock_aspect,
-                budget,
-                fit,
-                ..
-            },
-            ImageStagingEvent::SetAlign(align),
-        ) => ImageStagingState::Staging {
-            visual,
-            caption,
-            intrinsic,
-            width_pt,
-            height_pt,
-            lock_aspect,
-            align,
-            budget,
-            fit,
-        },
-        (
-            ImageStagingState::Staging {
-                visual,
-                caption,
-                intrinsic,
-                lock_aspect,
-                align,
-                budget,
-                ..
-            },
-            ImageStagingEvent::ShrinkToFit,
-        ) => {
-            let (width_pt, height_pt) =
-                intrinsic.scaled_to_fit(budget.available_width_pt, budget.remaining_height_pt);
-            let fit = check_image_fit(intrinsic, width_pt, height_pt, budget);
-            ImageStagingState::Staging {
-                visual,
-                caption,
-                intrinsic,
-                width_pt,
-                height_pt,
-                lock_aspect,
-                align,
-                budget,
-                fit,
-            }
+            *fit = refit(*intrinsic, *crop, *width_pt, *height_pt, *budget);
+            s
         }
     }
 }

@@ -1682,6 +1682,7 @@ dependencies = [
 name = "everyword-core"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "serde",
  "thiserror 2.0.21",
 ]

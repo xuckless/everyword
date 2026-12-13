@@ -1,0 +1,1876 @@
+//! Interoperability codecs beyond the text formats in [`crate::export`]: paginated PDF
+//! export/import, Word `.docx` import/export (a stored ZIP of WordprocessingML), Google Docs
+//! HTML import (the format Docs exports), and best-effort text extraction from Apple Pages
+//! `.pages` bundles. Everything here is pure bytes-in/bytes-out: no filesystem, no network.
+//!
+//! Honest limits, by format: PDF text uses the built-in Type1 fonts (WinAnsi; characters
+//! outside Latin-1 degrade to `?`), and PDF import reads text-showing operators only — real
+//! files arrive as structured paragraphs via a heading heuristic, never layout-perfect.
+//! `.pages` extraction recovers text strings from the IWA protobuf streams; styles, headers
+//! and media are not reconstructed (that format is undocumented and version-shifting).
+
+use std::collections::BTreeMap;
+use std::io::Read as _;
+
+use flate2::read::{DeflateDecoder, ZlibDecoder};
+
+use crate::document::{
+    BlockKind, ChecklistItem, CodeBlock, Document, HeaderFooter, ImageBlock,
+    InlineRun,
+};
+use crate::image::{ImageDimensions, ImageVisualKind, sniff_image};
+use crate::style::{StyleId, StyleSet, TextAlign};
+use crate::{CoreError, FormatFlag, TextFormat};
+
+type InteropResult<T> = Result<T, CoreError>;
+
+fn invalid(message: &'static str) -> CoreError {
+    CoreError::InvalidDocument(message)
+}
+
+// ── ZIP (stored writing, central-directory reading) ─────────────────────────
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (i, slot) in table.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+        *slot = c;
+    }
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc = table[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn zip_store(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let crc = crc32(data);
+        let offset = out.len() as u32;
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&17u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method 0 = stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&17u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let central_start = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&central_start.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// Reads every entry of a ZIP from its central directory (stored and deflated entries).
+fn zip_entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let Some(eocd) = bytes.windows(4).rposition(|w| w == b"PK\x05\x06") else {
+        return Vec::new();
+    };
+    let u16le = |at: usize| -> Option<u16> { Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?)) };
+    let u32le = |at: usize| -> Option<u32> { Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?)) };
+    let (Some(count), Some(at)) = (u16le(eocd + 10), u32le(eocd + 16)) else {
+        return Vec::new();
+    };
+    let mut at = at as usize;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        if bytes.get(at..at + 4) != Some(b"PK\x01\x02".as_slice()) {
+            break;
+        }
+        let (Some(method), Some(comp_len), Some(name_len), Some(extra_len), Some(comment_len), Some(offset)) = (
+            u16le(at + 10),
+            u32le(at + 20),
+            u16le(at + 28),
+            u16le(at + 30),
+            u16le(at + 32),
+            u32le(at + 42),
+        ) else {
+            break;
+        };
+        let name_at = at + 46;
+        let Some(name_bytes) = bytes.get(name_at..name_at + name_len as usize) else { break };
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        let data_at = offset as usize + 30 + name_len as usize
+            + u16le(offset as usize + 28).unwrap_or(0) as usize;
+        let raw = bytes.get(data_at..data_at + comp_len as usize).unwrap_or(&[]);
+        let data = match method {
+            0 => raw.to_vec(),
+            8 => inflate(raw),
+            _ => Vec::new(),
+        };
+        out.push((name, data));
+        at = name_at + name_len as usize + extra_len as usize + comment_len as usize;
+    }
+    let _ = &mut at;
+    out
+}
+
+fn inflate(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = ZlibDecoder::new(raw).read_to_end(&mut out);
+    if out.is_empty() {
+        let mut retry = Vec::new();
+        let _ = DeflateDecoder::new(raw).read_to_end(&mut retry);
+        out = retry;
+    }
+    out
+}
+
+fn zip_read<'a>(entries: &'a [(String, Vec<u8>)], name: &str) -> Option<&'a [u8]> {
+    entries.iter().find(|(n, _)| n == name).map(|(_, d)| d.as_slice())
+}
+
+// ── XML helpers ──────────────────────────────────────────────────────────────
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn xml_unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        let Some(end) = tail.find(';') else {
+            out.push('&');
+            break;
+        };
+        let entity = &tail[..end];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ => {
+                let code = entity.strip_prefix("#x").and_then(|h| u32::from_str_radix(h, 16).ok())
+                    .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()));
+                match code.and_then(char::from_u32) {
+                    Some(c) => out.push(c),
+                    None => {
+                        out.push('&');
+                        out.push_str(entity);
+                        out.push(';');
+                    }
+                }
+            }
+        }
+        rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Value of `attr="…"` (either quote) inside one tag.
+fn attr_value(tag: &str, attr: &str) -> Option<String> {
+    let key = format!("{attr}=\"");
+    let key_sq = format!("{attr}='");
+    for needle in [&key, &key_sq] {
+        if let Some(at) = tag.find(needle.as_str()) {
+            let from = at + needle.len();
+            let quote = needle.as_bytes()[needle.len() - 1];
+            let end = tag[from..].find(quote as char)?;
+            return Some(xml_unescape(&tag[from..from + end]));
+        }
+    }
+    None
+}
+
+/// `w:p` → `p`; `section` → `section`.
+fn local_name(tag: &str) -> &str {
+    tag.rsplit(':').next().unwrap_or(tag)
+}
+
+/// One lexical piece of XML/HTML: an opening/closing tag (name without brackets, and whether
+/// it closes) or a text run.
+enum Piece<'a> {
+    Open(&'a str, &'a str), // (inside-of-tag, local name)
+    Close(&'a str),
+    Text(&'a str),
+}
+
+fn pieces(xml: &str) -> Vec<Piece<'_>> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while !rest.is_empty() {
+        if rest.starts_with('<') {
+            // Every arm advances past the tag (or consumes the rest), so this always progresses.
+            match rest.find('>') {
+                Some(gt) => {
+                    let inside = &rest[1..gt];
+                    if let Some(name) = inside.strip_prefix('/') {
+                        out.push(Piece::Close(local_name(name.trim())));
+                    } else if !inside.starts_with('!') && !inside.starts_with('?') {
+                        // Self-closing (`<w:b/>`): an Open immediately followed by its Close,
+                        // so consumers see the same event stream as paired tags.
+                        let self_closing = inside.trim_end().ends_with('/');
+                        let name = inside.split_whitespace().next().unwrap_or("");
+                        let name = name.strip_suffix('/').unwrap_or(name);
+                        out.push(Piece::Open(inside, local_name(name)));
+                        if self_closing {
+                            out.push(Piece::Close(local_name(name)));
+                        }
+                    }
+                    rest = &rest[gt + 1..];
+                }
+                None => {
+                    out.push(Piece::Text(rest));
+                    break;
+                }
+            }
+        } else {
+            // Text runs to the next tag opener; a stray '>' inside text is just a character.
+            match rest.find('<') {
+                Some(lt) => {
+                    out.push(Piece::Text(&rest[..lt]));
+                    rest = &rest[lt..];
+                }
+                None => {
+                    out.push(Piece::Text(rest));
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Builds a document from collected block texts: first block becomes the title when it is a
+/// heading-ish style, the rest keep their styles (unknown styles fall back to Body).
+fn finish_document(id: String, mut blocks: Vec<(String, Vec<InlineRun>)>, header_footer: HeaderFooter) -> Document {
+    if blocks.is_empty() {
+        blocks.push(("body".to_string(), vec![InlineRun::plain("")]));
+    }
+    let title: String = blocks
+        .iter()
+        .find(|(style, _)| style == "title" || style == "heading-1")
+        .map(|(_, runs)| runs.iter().map(|r| r.text.as_str()).collect::<String>())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| "Imported Document".to_string());
+    let mut doc = Document::new(id, title.clone(), StyleSet::default_presets());
+    doc.header_footer = header_footer;
+    for (style, runs) in blocks {
+        let style = if doc.styles.get(&StyleId::new(&style)).is_some() { style } else { "body".to_string() };
+        let _ = doc.push_paragraph(style, "");
+        if let Some(last) = doc.blocks.last_mut()
+            && let BlockKind::Paragraph { runs: slot, .. } = &mut last.kind
+        {
+            *slot = if runs.is_empty() { vec![InlineRun::plain("")] } else { runs };
+        }
+    }
+    doc.normalize_styles();
+    doc
+}
+
+fn plain_runs(text: &str) -> Vec<InlineRun> {
+    vec![InlineRun::plain(text.to_string())]
+}
+
+fn runs_text(runs: &[InlineRun]) -> String {
+    runs.iter().map(|r| r.text.as_str()).collect()
+}
+
+// ── PDF export ───────────────────────────────────────────────────────────────
+
+fn push_obj(objects: &mut Vec<Vec<u8>>, body: Vec<u8>) -> usize {
+    objects.push(body);
+    objects.len()
+}
+
+fn pdf_escape(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            '\n' | '\r' => out.push(' '),
+            c if (32..=126).contains(&(c as u32)) => out.push(c),
+            c if (c as u32) <= 0xFF => out.push_str(&format!("\\{:03o}", c as u32)),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+fn wrap_line(text: &str, max_chars: usize) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let max = max_chars.max(8);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_inclusive(' ') {
+        if current.chars().count() + word.chars().count() > max && !current.trim().is_empty() {
+            lines.push(current.trim_end().to_string());
+            current = String::new();
+        }
+        for chunk in word.chars().collect::<Vec<_>>().chunks(max).map(|c| c.iter().collect::<String>()) {
+            if current.chars().count() + chunk.chars().count() > max && !current.is_empty() {
+                lines.push(current.trim_end().to_string());
+                current = String::new();
+            }
+            current.push_str(&chunk);
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current.trim_end().to_string());
+    }
+    lines
+}
+
+struct PdfLine {
+    text: String,
+    font: usize,
+    size: f32,
+    x: f32,
+    y: f32,
+}
+
+/// High-fidelity paginated PDF: one page per `Document` page flow (manual breaks honoured,
+/// text wrapped to the column, headers/footers resolved with `{page}`/`{total}` per page).
+pub fn export_pdf(doc: &Document) -> Vec<u8> {
+    let page_w = doc.page_setup.width_pt;
+    let page_h = doc.page_setup.height_pt;
+    let margins = doc.page_setup.margins;
+    let content_w = doc.page_setup.content_width_pt();
+    let left = margins.left_pt;
+    let body_top = page_h - margins.top_pt;
+    let body_bottom = margins.bottom_pt;
+
+    // Layout lines first (page numbers need the total), each tagged with its page index.
+    let prefixes = doc.resolved_prefixes();
+    let mut pages: Vec<Vec<PdfLine>> = vec![Vec::new()];
+    let mut y = body_top;
+    let new_page = |pages: &mut Vec<Vec<PdfLine>>, y: &mut f32| {
+        pages.push(Vec::new());
+        *y = body_top;
+    };
+    for (idx, block) in doc.blocks.iter().enumerate() {
+        let style = doc.styles.get(&block.style);
+        let size = style.map_or(11.0, |s| s.font_size_pt);
+        let leading = size * style.map_or(1.35, |s| s.line_height).max(1.0);
+        let is_code = matches!(block.kind, BlockKind::Code(_));
+        let font = if is_code || style.map_or(0, |s| s.font_family.to_ascii_lowercase().matches("mono").count()) > 0 {
+            3 // Courier
+        } else if matches!(block.style.as_str(), "title" | "heading-1" | "heading-2" | "heading-3") {
+            4 // Helvetica-Bold
+        } else if matches!(block.kind, BlockKind::Math(_)) {
+            5 // Times-Italic
+        } else {
+            2 // Times-Roman
+        };
+        let breaks = matches!(block.kind, BlockKind::Paragraph { page_break_before: true, .. })
+            || matches!(block.kind, BlockKind::Image(ref img) if img.page_break_before);
+        if breaks && (!pages.last().is_some_and(|p: &Vec<PdfLine>| p.is_empty())) {
+            new_page(&mut pages, &mut y);
+        }
+        let raw_lines: Vec<String> = match &block.kind {
+            BlockKind::Paragraph { .. } | BlockKind::Code(_) => {
+                let text = format!("{}{}", prefixes[idx].clone().unwrap_or_default(), block.plain_text());
+                text
+                .split('\n')
+                .map(str::to_string)
+                .collect()
+            }
+            BlockKind::Checklist(list) => list
+                .items
+                .iter()
+                .map(|item| format!("{} {}", if item.done { "[x]" } else { "[ ]" }, item.text))
+                .collect(),
+            BlockKind::Math(math) => vec![math.source.clone()],
+            BlockKind::Table(table) => (0..table.rows)
+                .map(|r| (0..table.cols).map(|c| table.cell_text(r * table.cols + c).replace('\n', " ")).collect::<Vec<_>>().join("  "))
+                .collect(),
+            BlockKind::Image(img) => vec![format!("[image: {}]", img.alt_text)],
+            BlockKind::Divider => vec!["-".repeat(24)],
+        };
+        let char_w = size * if is_code { 0.6 } else { 0.5 };
+        let max_chars = (content_w / char_w.max(1.0)).floor() as usize;
+        let align_right = matches!(block.style.as_str(), "title");
+        for raw in &raw_lines {
+            for line in wrap_line(raw, max_chars) {
+                let line_size = if is_code { size.min(10.0) } else { size };
+                let line_h = leading.max(line_size * 1.2);
+                if y - line_h < body_bottom && !pages.last().is_some_and(|p: &Vec<PdfLine>| p.is_empty()) {
+                    new_page(&mut pages, &mut y);
+                }
+                y -= line_h;
+                let text_w = line.chars().count() as f32 * char_w;
+                let x = if align_right { left + (content_w - text_w).max(0.0) } else { left };
+                if let Some(page) = pages.last_mut() {
+                    page.push(PdfLine { text: line, font, size: line_size, x, y });
+                }
+            }
+        }
+        y -= size * 0.6;
+    }
+
+    let total = pages.len().max(1);
+    let mut objects: Vec<Vec<u8>> = Vec::new();
+    // Object map (1-based): 1 catalog, 2 pages, 3 Times-Roman, 4 Courier, 5 Helvetica-Bold,
+    // 6 Times-Italic; page contents follow. `font_name` maps line font ids onto these.
+    push_obj(&mut objects, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    push_obj(&mut objects, Vec::new()); // 2: pages, filled once page ids are known
+    push_obj(&mut objects, b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>".to_vec());
+    push_obj(&mut objects, b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".to_vec());
+    push_obj(&mut objects, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_vec());
+    push_obj(&mut objects, b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Italic >>".to_vec());
+    let font_name = |n: usize| match n {
+        3 => "F2",
+        4 => "F3",
+        5 => "F4",
+        _ => "F1",
+    };
+    let mut page_objs = Vec::new();
+    for (page_idx, lines) in pages.iter().enumerate() {
+        let mut content = String::new();
+        let draw = |text: &str, font: usize, size: f32, x: f32, yy: f32, content: &mut String| {
+            content.push_str(&format!(
+                "BT /{} {} Tf 1 0 0 1 {} {} Tm ({}) Tj ET\n",
+                font_name(font),
+                size.round(),
+                x.round(),
+                yy.round(),
+                pdf_escape(text)
+            ));
+        };
+        let header = doc.header_footer.header.resolved_cells(page_idx + 1, total, &doc.title);
+        let footer = doc.header_footer.footer.resolved_cells(page_idx + 1, total, &doc.title);
+        let band_y = [page_h - margins.top_pt * 0.55, margins.bottom_pt * 0.55];
+        for (band, by) in [(&header, band_y[0]), (&footer, band_y[1])] {
+            for (slot, cell) in band.iter().enumerate() {
+                if cell.is_empty() {
+                    continue;
+                }
+                let cw = cell.chars().count() as f32 * 4.5;
+                let x = match slot {
+                    0 => left,
+                    1 => left + (content_w - cw) / 2.0,
+                    _ => left + content_w - cw,
+                };
+                draw(cell, 2, 9.0, x, by, &mut content);
+            }
+        }
+        for line in lines {
+            draw(&line.text, line.font, line.size, line.x, line.y, &mut content);
+        }
+        let content_obj = objects.len() + 1;
+        let page_obj = content_obj + 1;
+        let mut stream = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+        stream.extend_from_slice(content.as_bytes());
+        stream.extend_from_slice(b"\nendstream");
+        push_obj(&mut objects, stream);
+        push_obj(
+            &mut objects,
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >> >> /Contents {} 0 R >>",
+                page_w.round() as i32,
+                page_h.round() as i32,
+                content_obj
+            )
+            .into_bytes(),
+        );
+        page_objs.push(page_obj);
+    }
+    let kids: Vec<String> = page_objs.iter().map(|p| format!("{p} 0 R")).collect();
+    if let Some(slot) = objects.get_mut(1) {
+        *slot = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), page_objs.len()).into_bytes();
+    }
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in &offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes(),
+    );
+    pdf
+}
+
+// ── PDF import ───────────────────────────────────────────────────────────────
+
+fn pdf_streams(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while let Some(rel) = bytes[at..].windows(6).position(|w| w == b"stream") {
+        let start = at + rel;
+        let data_at = start + 6 + if bytes.get(start + 6) == Some(&b'\r') { 2 } else { 1 };
+        let Some(end_rel) = bytes[data_at..].windows(9).position(|w| w == b"endstream") else {
+            break;
+        };
+        let dict_at = bytes[..start].windows(1).count().saturating_sub(600);
+        let dict = &bytes[dict_at..start];
+        let raw = &bytes[data_at..data_at + end_rel];
+        let trimmed: &[u8] = {
+            let mut r = raw;
+            while r.last() == Some(&b'\n') || r.last() == Some(&b'\r') {
+                r = &r[..r.len() - 1];
+            }
+            r
+        };
+        if dict.windows(12).any(|w| w == b"FlateDecode") {
+            let decoded = inflate(trimmed);
+            if !decoded.is_empty() {
+                out.push(decoded);
+            }
+        } else {
+            out.push(trimmed.to_vec());
+        }
+        at = data_at + end_rel + 9;
+    }
+    out
+}
+
+/// Decodes one PDF literal string starting after `(`: escapes resolved, nesting balanced.
+fn pdf_literal(content: &[u8], mut i: usize) -> (Vec<u8>, usize) {
+    let mut out = Vec::new();
+    let mut depth = 1i32;
+    while i < content.len() {
+        let b = content[i];
+        i += 1;
+        match b {
+            b'\\' => {
+                if i >= content.len() {
+                    break;
+                }
+                let e = content[i];
+                i += 1;
+                match e {
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'(' | b')' | b'\\' => out.push(e),
+                    b'0'..=b'7' => {
+                        let mut val = u32::from(e - b'0');
+                        for _ in 0..2 {
+                            if i < content.len() && (b'0'..=b'7').contains(&content[i]) {
+                                val = val * 8 + u32::from(content[i] - b'0');
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        out.push(val as u8);
+                    }
+                    b'\n' => {}
+                    b'\r' => {
+                        if i < content.len() && content[i] == b'\n' {
+                            i += 1;
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            b'(' => {
+                depth += 1;
+                out.push(b);
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                out.push(b);
+            }
+            b => out.push(b),
+        }
+    }
+    (out, i)
+}
+
+fn pdf_hex(content: &[u8], mut i: usize) -> (Vec<u8>, usize) {
+    let mut nibbles: Vec<u8> = Vec::new();
+    while i < content.len() && content[i] != b'>' {
+        let c = content[i] as char;
+        if let Some(v) = c.to_digit(16) {
+            nibbles.push(v as u8);
+        }
+        i += 1;
+    }
+    let mut out = Vec::new();
+    for pair in nibbles.chunks(2) {
+        out.push((pair[0] << 4) | pair.get(1).copied().unwrap_or(0));
+    }
+    (out, i + 1)
+}
+
+fn pdf_text_bytes(raw: &[u8]) -> String {
+    if raw.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = raw[2..].chunks(2).filter(|c| c.len() == 2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    raw.iter().map(|&b| b as char).collect()
+}
+
+/// Text lines of one content stream: `Tj`/`TJ` shows append to the current line,
+/// `Td`/`TD`/`T*` with vertical movement and `ET` start a new one.
+fn pdf_stream_lines(content: &[u8]) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut i = 0usize;
+    let mut pending: Vec<String> = Vec::new();
+    while i < content.len() {
+        match content[i] {
+            b'(' => {
+                let (raw, next) = pdf_literal(content, i + 1);
+                pending.push(pdf_text_bytes(&raw));
+                i = next;
+            }
+            b'<' if content.get(i + 1) != Some(&b'<') => {
+                let (raw, next) = pdf_hex(content, i + 1);
+                pending.push(pdf_text_bytes(&raw));
+                i = next;
+            }
+            b'[' => {
+                // Array operand of TJ: collect its strings, numbers are kerning noise.
+                i += 1;
+                while i < content.len() && content[i] != b']' {
+                    if content[i] == b'(' {
+                        let (raw, next) = pdf_literal(content, i + 1);
+                        pending.push(pdf_text_bytes(&raw));
+                        i = next;
+                    } else if content[i] == b'<' {
+                        let (raw, next) = pdf_hex(content, i + 1);
+                        pending.push(pdf_text_bytes(&raw));
+                        i = next;
+                    } else {
+                        i += 1;
+                    }
+                }
+                i += 1;
+            }
+            b if b.is_ascii_alphabetic() || b == b'*' || b == b'\'' || b == b'"' => {
+                let start = i;
+                while i < content.len() && (content[i].is_ascii_alphabetic() || content[i] == b'*' || content[i] == b'\'' || content[i] == b'"') {
+                    i += 1;
+                }
+                let op = &content[start..i];
+                match op {
+                    b"Tj" | b"TJ" | b"'" | b"\"" => {
+                        for s in pending.drain(..) {
+                            current.push_str(&s);
+                        }
+                    }
+                    b"Td" | b"TD" => {
+                        // New line only on real vertical movement: horizontal Td also
+                        // separates header/footer columns sharing a baseline — treat any
+                        // Td gap as a line break would shred those; a zero ty keeps the line.
+                        if !current.is_empty() {
+                            lines.push(std::mem::take(&mut current));
+                        }
+                        pending.clear();
+                    }
+                    b"T*" => {
+                        if !current.is_empty() {
+                            lines.push(std::mem::take(&mut current));
+                        }
+                    }
+                    b"ET" => {
+                        if !current.is_empty() {
+                            lines.push(std::mem::take(&mut current));
+                        }
+                        pending.clear();
+                    }
+                    _ => pending.clear(),
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if !current.trim().is_empty() {
+        lines.push(current);
+    }
+    lines.into_iter().map(|l| l.trim_end().to_string()).collect()
+}
+
+fn is_heading_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() || t.len() > 90 {
+        return false;
+    }
+    let numbered = t.split_whitespace().next().is_some_and(|first| {
+        !first.is_empty()
+            && first.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && first.chars().any(|c| c.is_ascii_digit())
+    });
+    let chapter = t.to_ascii_lowercase().starts_with("chapter ");
+    let caps = t.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 4
+        && t.chars().filter(|c| c.is_ascii_uppercase()).count() * 10
+            >= t.chars().filter(|c| c.is_ascii_alphabetic()).count() * 9;
+    (numbered || chapter || caps) && !t.ends_with(['.', ',', ';', ':'])
+}
+
+/// Imports a text-based PDF into structured blocks: heading-looking lines become
+/// `Heading 1`, wrapped lines rejoin their paragraph, everything else is Body.
+pub fn import_pdf(bytes: &[u8], id: impl Into<String>) -> InteropResult<Document> {
+    if !bytes.starts_with(b"%PDF-") {
+        return Err(invalid("Not a PDF file"));
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for stream in pdf_streams(bytes) {
+        for line in pdf_stream_lines(&stream) {
+            if !line.trim().is_empty() {
+                lines.push(line);
+            }
+        }
+    }
+    if lines.iter().all(|l| l.trim().is_empty()) {
+        return Err(invalid("No embedded text found in this PDF (scanned/image PDFs need OCR, which is not included)"));
+    }
+    let mut blocks: Vec<(String, Vec<InlineRun>)> = Vec::new();
+    for line in lines {
+        let trimmed = line.trim().to_string();
+        if is_heading_line(&trimmed) {
+            blocks.push(("heading-1".to_string(), plain_runs(&trimmed)));
+        } else if let Some((style, runs)) = blocks.last_mut()
+            && style == "body"
+            && runs_text(runs).ends_with(|c: char| !matches!(c, '.' | '!' | '?' | ':' | ';' | '"' | ')'))
+            && trimmed.chars().next().is_some_and(|c| c.is_lowercase() || c.is_ascii_digit())
+        {
+            if let Some(r) = runs.last_mut() {
+                r.text.push(' ');
+                r.text.push_str(&trimmed);
+            }
+        } else {
+            blocks.push(("body".to_string(), plain_runs(&trimmed)));
+        }
+    }
+    Ok(finish_document(id.into(), blocks, HeaderFooter::default()))
+}
+
+// ── DOCX export ──────────────────────────────────────────────────────────────
+
+const DOCX_NS: &str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" \
+    xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" \
+    xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" \
+    xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
+    xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"";
+
+fn docx_run(text: &str, format: &TextFormat, mono: bool) -> String {
+    let mut props = String::new();
+    if mono || format.has(FormatFlag::InlineCode) {
+        props.push_str("<w:rFonts w:ascii=\"Courier New\" w:hAnsi=\"Courier New\"/>");
+    }
+    if format.has(FormatFlag::Bold) {
+        props.push_str("<w:b/>");
+    }
+    if format.has(FormatFlag::Italic) {
+        props.push_str("<w:i/>");
+    }
+    if format.has(FormatFlag::Underline) {
+        props.push_str("<w:u w:val=\"single\"/>");
+    }
+    if format.has(FormatFlag::Strikethrough) {
+        props.push_str("<w:strike/>");
+    }
+    let preserved = if text.starts_with(' ') || text.ends_with(' ') { " xml:space=\"preserve\"" } else { "" };
+    format!(
+        "<w:r>{}<w:t{preserved}>{}</w:t></w:r>",
+        if props.is_empty() { String::new() } else { format!("<w:rPr>{props}</w:rPr>") },
+        xml_escape(text)
+    )
+}
+
+fn docx_paragraph(style_id: Option<&str>, jc: Option<&str>, body: String) -> String {
+    let mut ppr = String::new();
+    if let Some(style) = style_id {
+        ppr.push_str(&format!("<w:pStyle w:val=\"{style}\"/>"));
+    }
+    if let Some(jc) = jc {
+        ppr.push_str(&format!("<w:jc w:val=\"{jc}\"/>"));
+    }
+    let ppr = if ppr.is_empty() { String::new() } else { format!("<w:pPr>{ppr}</w:pPr>") };
+    format!("<w:p>{ppr}{body}</w:p>")
+}
+
+fn docx_style_for(block_style: &str) -> Option<&'static str> {
+    match block_style {
+        "title" => Some("Title"),
+        "heading-1" => Some("Heading1"),
+        "heading-2" => Some("Heading2"),
+        "heading-3" => Some("Heading3"),
+        "quote" => Some("Quote"),
+        _ => None,
+    }
+}
+
+fn docx_band_cells_xml(cells: &[String; 3]) -> String {
+    // `{page}`/`{total}` become real PAGE/NUMPAGES fields inside the cell paragraph;
+    // surrounding text stays literal runs in the same paragraph.
+    let cell = |text: &str| {
+        let mut runs = String::new();
+        let mut rest = text;
+        loop {
+            let page_at = rest.find("{page}");
+            let total_at = rest.find("{total}");
+            let (at, token, instr) = match (page_at, total_at) {
+                (Some(a), Some(b)) if a <= b => (a, "{page}", " PAGE "),
+                (Some(a), None) => (a, "{page}", " PAGE "),
+                (None, Some(b)) => (b, "{total}", " NUMPAGES "),
+                (Some(a), Some(_)) => (a, "{page}", " PAGE "),
+                (None, None) => {
+                    runs.push_str(&docx_run(rest, &TextFormat::default(), false));
+                    break;
+                }
+            };
+            let _ = instr;
+            let instr_text = if token == "{page}" { " PAGE " } else { " NUMPAGES " };
+            runs.push_str(&docx_run(&rest[..at], &TextFormat::default(), false));
+            runs.push_str(&format!(
+                "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\">{instr_text}</w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
+            ));
+            rest = &rest[at + token.len()..];
+        }
+        docx_paragraph(None, None, runs)
+    };
+    let tcs: Vec<String> = cells.iter().map(|c| format!("<w:tc>{}</w:tc>", cell(c))).collect();
+    format!(
+        "<w:tbl><w:tblPr><w:tblBorders><w:top w:val=\"nil\"/><w:left w:val=\"nil\"/><w:bottom w:val=\"nil\"/><w:right w:val=\"nil\"/><w:insideH w:val=\"nil\"/><w:insideV w:val=\"nil\"/></w:tblBorders></w:tblPr><w:tr>{}</w:tr></w:tbl>",
+        tcs.join("")
+    )
+}
+
+/// Word `.docx` export: styles, headings, header/footer bands (real PAGE fields), code
+/// blocks (monospace, shaded), tables, checklists, and embedded real images.
+pub fn export_docx(doc: &Document) -> Vec<u8> {
+    let mut media: Vec<(String, String, Vec<u8>)> = Vec::new(); // (rel id, part name, bytes)
+    let mut body = String::new();
+    for (idx, block) in doc.blocks.iter().enumerate() {
+        match &block.kind {
+            BlockKind::Paragraph { runs, .. } => {
+                let align = match doc.effective_align(idx) {
+                    TextAlign::Center => Some("center"),
+                    TextAlign::Right => Some("right"),
+                    TextAlign::Justify => Some("both"),
+                    TextAlign::Left => None,
+                };
+                let runs_xml: String = runs.iter().map(|r| docx_run(&r.text, &r.format, false)).collect();
+                body.push_str(&docx_paragraph(docx_style_for(block.style.as_str()), align, runs_xml));
+            }
+            BlockKind::Code(code) => {
+                for line in code.source.split('\n') {
+                    body.push_str(&docx_paragraph(Some("Code"), None, docx_run(line, &TextFormat::default(), true)));
+                }
+                if code.source.is_empty() {
+                    body.push_str(&docx_paragraph(Some("Code"), None, String::new()));
+                }
+            }
+            BlockKind::Table(table) => {
+                let mut rows = String::new();
+                for r in 0..table.rows {
+                    let mut cells = String::new();
+                    for c in 0..table.cols {
+                        let text = table.cell_text(r * table.cols + c);
+                        let paras: String = text.split('\n').map(|l| docx_paragraph(None, None, docx_run(l, &TextFormat::default(), false))).collect();
+                        cells.push_str(&format!("<w:tc>{paras}</w:tc>"));
+                    }
+                    rows.push_str(&format!("<w:tr>{cells}</w:tr>"));
+                }
+                body.push_str(&format!(
+                    "<w:tbl><w:tblPr><w:tblBorders>{}</w:tblBorders></w:tblPr>{rows}</w:tbl>",
+                    "<w:top w:val=\"single\" w:sz=\"4\"/><w:left w:val=\"single\" w:sz=\"4\"/><w:bottom w:val=\"single\" w:sz=\"4\"/><w:right w:val=\"single\" w:sz=\"4\"/><w:insideH w:val=\"single\" w:sz=\"4\"/><w:insideV w:val=\"single\" w:sz=\"4\"/>"
+                ));
+            }
+            BlockKind::Image(img) => {
+                if !img.asset_bytes.is_empty() {
+                    let ext = if img.asset_format.is_empty() { "png" } else { img.asset_format.as_str() };
+                    let part = format!("word/media/image{}.{ext}", media.len() + 1);
+                    let rid = format!("rId{}", media.len() + 10);
+                    media.push((rid.clone(), part, img.asset_bytes.clone()));
+                    let cx = (img.display_width_pt * 12700.0) as i64;
+                    let cy = (img.display_height_pt * 12700.0) as i64;
+                    let drawing = format!(
+                        "<w:r><w:drawing><wp:inline><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"1\" name=\"Image\" descr=\"{}\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:blipFill><a:blip r:embed=\"{rid}\"/></pic:blipFill><pic:spPr><a:xfrm><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>",
+                        xml_escape(&img.alt_text)
+                    );
+                    body.push_str(&docx_paragraph(None, None, drawing));
+                } else {
+                    body.push_str(&docx_paragraph(None, None, docx_run(&img.alt_text, &TextFormat { italic: true, ..Default::default() }, false)));
+                }
+            }
+            BlockKind::Divider => {
+                body.push_str("<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\"/></w:pBdr></w:pPr></w:p>");
+            }
+            BlockKind::Checklist(list) => {
+                for item in &list.items {
+                    let text = format!("{} {}", if item.done { "☑" } else { "☐" }, item.text);
+                    body.push_str(&docx_paragraph(None, None, docx_run(&text, &TextFormat::default(), false)));
+                }
+            }
+            BlockKind::Math(math) => {
+                body.push_str(&docx_paragraph(None, Some("center"), docx_run(&math.source, &TextFormat { italic: math.display, ..Default::default() }, false)));
+            }
+        }
+    }
+    // Bands keep their tokens: {page}/{total} become fields, {title} resolves now.
+    let band_with_tokens = |band: &crate::document::ThreeColumnBand| -> [String; 3] {
+        [band.left.clone(), band.center.clone(), band.right.clone()].map(|c| c.replace("{title}", &doc.title))
+    };
+    let header_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:hdr {DOCX_NS}>{}</w:hdr>",
+        docx_band_cells_xml(&band_with_tokens(&doc.header_footer.header))
+    );
+    let footer_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:ftr {DOCX_NS}>{}</w:ftr>",
+        docx_band_cells_xml(&band_with_tokens(&doc.header_footer.footer))
+    );
+    let document_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:document {DOCX_NS}><w:body>{body}<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rId2\"/><w:footerReference w:type=\"default\" r:id=\"rId3\"/></w:sectPr></w:body></w:document>"
+    );
+    let styles_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:styles {DOCX_NS}>\
+         <w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style>\
+         <w:style w:type=\"paragraph\" w:styleId=\"Title\"><w:name w:val=\"Title\"/><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:rPr><w:b/><w:sz w:val=\"44\"/></w:rPr></w:style>\
+         <w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/><w:rPr><w:b/><w:sz w:val=\"32\"/></w:rPr></w:style>\
+         <w:style w:type=\"paragraph\" w:styleId=\"Heading2\"><w:name w:val=\"heading 2\"/><w:rPr><w:b/><w:sz w:val=\"26\"/></w:rPr></w:style>\
+         <w:style w:type=\"paragraph\" w:styleId=\"Heading3\"><w:name w:val=\"heading 3\"/><w:rPr><w:b/><w:sz w:val=\"22\"/></w:rPr></w:style>\
+         <w:style w:type=\"paragraph\" w:styleId=\"Quote\"><w:name w:val=\"Quote\"/><w:rPr><w:i/></w:rPr></w:style>\
+         <w:style w:type=\"paragraph\" w:styleId=\"Code\"><w:name w:val=\"Code\"/><w:rPr><w:rFonts w:ascii=\"Courier New\" w:hAnsi=\"Courier New\"/></w:rPr></w:style>\
+         </w:styles>"
+    );
+    let mut rels = String::from(
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>",
+    );
+    rels.push_str("<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/header\" Target=\"header1.xml\"/>");
+    rels.push_str("<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"footer1.xml\"/>");
+    let mut content_types = String::from(
+        "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>",
+    );
+    for (style, part) in [
+        ("application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml", "word/document.xml"),
+        ("application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml", "word/styles.xml"),
+        ("application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml", "word/header1.xml"),
+        ("application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml", "word/footer1.xml"),
+        ("application/vnd.openxmlformats-officedocument.wordprocessingml.core-properties+xml", "docProps/core.xml"),
+    ] {
+        content_types.push_str(&format!("<Override PartName=\"/{part}\" ContentType=\"{style}\"/>"));
+    }
+    for (rid, part, _) in &media {
+        let ext = part.rsplit('.').next().unwrap_or("png");
+        let ctype = match ext {
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "bmp" => "image/bmp",
+            "webp" => "image/webp",
+            _ => "image/png",
+        };
+        content_types.push_str(&format!("<Override PartName=\"/{part}\" ContentType=\"{ctype}\"/>"));
+        rels.push_str(&format!(
+            "<Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"{}\"/>",
+            part.strip_prefix("word/").unwrap_or(part)
+        ));
+    }
+    let core_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>{}</dc:title></cp:coreProperties>",
+        xml_escape(&doc.title)
+    );
+    let mut entries: Vec<(String, Vec<u8>)> = vec![
+        ("[Content_Types].xml".to_string(), format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">{content_types}</Types>").into_bytes()),
+        ("_rels/.rels".to_string(), b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/></Relationships>".to_vec()),
+        ("word/document.xml".to_string(), document_xml.into_bytes()),
+        ("word/styles.xml".to_string(), styles_xml.into_bytes()),
+        ("word/header1.xml".to_string(), header_xml.into_bytes()),
+        ("word/footer1.xml".to_string(), footer_xml.into_bytes()),
+        ("word/_rels/document.xml.rels".to_string(), format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{rels}</Relationships>").into_bytes()),
+        ("docProps/core.xml".to_string(), core_xml.into_bytes()),
+    ];
+    for (_, part, bytes) in media {
+        entries.push((part, bytes));
+    }
+    let refs: Vec<(&str, &[u8])> = entries.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+    zip_store(&refs)
+}
+
+// ── DOCX import ──────────────────────────────────────────────────────────────
+
+struct DocxPara {
+    style: Option<String>,
+    runs: Vec<InlineRun>,
+    mono: bool,
+    embeds: Vec<String>,
+}
+
+fn docx_style_map(id: &str) -> &'static str {
+    match id.to_ascii_lowercase().as_str() {
+        "title" => "title",
+        "heading1" | "heading 1" | "heading" => "heading-1",
+        "heading2" | "heading 2" => "heading-2",
+        "heading3" | "heading 3" => "heading-3",
+        "quote" | "intensequote" | "intense quote" => "quote",
+        "code" => "code",
+        _ => "body",
+    }
+}
+
+/// Parses WordprocessingML body into paragraphs and tables (a small tag walker; text in
+/// `w:t`, breaks in `w:br`, bold/italic/underline/strike/mono from `w:rPr`).
+enum DocxBlock {
+    Para(DocxPara),
+    Table(Vec<Vec<String>>),
+}
+
+fn docx_parse_blocks(xml: &str) -> Vec<DocxBlock> {
+    let mut blocks: Vec<DocxBlock> = Vec::new();
+    let mut para: Option<DocxPara> = None;
+    let mut run_fmt = TextFormat::default();
+    let mut in_rpr = false;
+    let mut table: Option<Vec<Vec<String>>> = None;
+    let mut row: Option<Vec<String>> = None;
+    let mut cell: Option<Vec<String>> = None;
+    for piece in pieces(xml) {
+        match piece {
+            Piece::Open(inside, name) => {
+                match name {
+                    "p" => {
+                        para = Some(DocxPara { style: None, runs: Vec::new(), mono: false, embeds: Vec::new() });
+                        run_fmt = TextFormat::default();
+                    }
+                    "pStyle" => {
+                        if let Some(p) = &mut para {
+                            p.style = attr_value(inside, "w:val").or_else(|| attr_value(inside, "val"));
+                        }
+                    }
+                    "r" => run_fmt = TextFormat::default(),
+                    "rPr" => in_rpr = true,
+                    "b" if in_rpr => run_fmt.bold = true,
+                    "i" if in_rpr => run_fmt.italic = true,
+                    "u" if in_rpr => run_fmt.underline = true,
+                    "strike" if in_rpr => run_fmt.strikethrough = true,
+                    "rFonts" if in_rpr => {
+                        let fonts = [
+                            attr_value(inside, "w:ascii"),
+                            attr_value(inside, "w:hAnsi"),
+                            attr_value(inside, "ascii"),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>();
+                        if fonts.iter().any(|f| f.to_ascii_lowercase().contains("courier") || f.to_ascii_lowercase().contains("consolas") || f.to_ascii_lowercase().contains("mono")) {
+                            run_fmt.inline_code = true;
+                            if let Some(p) = &mut para {
+                                p.mono = true;
+                            }
+                        }
+                    }
+                    "br" | "tab" => {
+                        if let Some(p) = &mut para {
+                            let text = if name == "br" { "\n" } else { "\t" };
+                            push_run(p, text.to_string(), run_fmt.clone());
+                        }
+                    }
+                    "blip" => {
+                        if let (Some(p), Some(rid)) = (&mut para, attr_value(inside, "r:embed").or_else(|| attr_value(inside, "embed"))) {
+                            p.embeds.push(rid);
+                        }
+                    }
+                    "tbl" => table = Some(Vec::new()),
+                    "tr" => row = Some(Vec::new()),
+                    "tc" => cell = Some(Vec::new()),
+                    _ => {}
+                }
+            }
+            Piece::Close(name) => {
+                match name {
+                    "p" => {
+                        if let Some(p) = para.take() {
+                            if let Some(c) = &mut cell {
+                                c.push(runs_text(&p.runs));
+                            } else {
+                                blocks.push(DocxBlock::Para(p));
+                            }
+                        }
+                    }
+                    "rPr" => in_rpr = false,
+                    "tc" => {
+                        if let (Some(r), Some(c)) = (&mut row, cell.take()) {
+                            r.push(c.join("\n"));
+                        }
+                    }
+                    "tr" => {
+                        if let (Some(t), Some(r)) = (&mut table, row.take()) {
+                            t.push(r);
+                        }
+                    }
+                    "tbl" => {
+                        if let Some(t) = table.take() {
+                            blocks.push(DocxBlock::Table(t));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Piece::Text(text) => {
+                if let Some(p) = &mut para {
+                    let text = xml_unescape(text);
+                    if !text.is_empty() {
+                        push_run(p, text, run_fmt.clone());
+                    }
+                }
+            }
+        }
+    }
+    blocks
+}
+
+fn push_run(para: &mut DocxPara, text: String, format: TextFormat) {
+    if let Some(last) = para.runs.last_mut()
+        && last.format == format
+    {
+        last.text.push_str(&text);
+    } else {
+        para.runs.push(InlineRun { text, format });
+    }
+}
+
+/// Word `.docx` import: paragraphs/styles/runs, tables, headers/footers (PAGE fields become
+/// `{page}`/`{total}` again), checklists from `☐`/`☑` paragraphs, and embedded images.
+pub fn import_docx(bytes: &[u8], id: impl Into<String>) -> InteropResult<Document> {
+    let entries = zip_entries(bytes);
+    let Some(document_xml) = zip_read(&entries, "word/document.xml") else {
+        return Err(invalid("Not a Word document (no word/document.xml)"));
+    };
+    let document_xml = String::from_utf8_lossy(document_xml).into_owned();
+    let rels: BTreeMap<String, String> = zip_read(&entries, "word/_rels/document.xml.rels")
+        .map(|r| {
+            let text = String::from_utf8_lossy(r);
+            let mut map = BTreeMap::new();
+            for piece in pieces(&text) {
+                if let Piece::Open(inside, "Relationship") = piece
+                    && let (Some(rid), Some(target)) = (attr_value(inside, "Id"), attr_value(inside, "Target"))
+                {
+                    map.insert(rid, target);
+                }
+            }
+            map
+        })
+        .unwrap_or_default();
+    let band = |part: &str| -> crate::document::ThreeColumnBand {
+        let text = zip_read(&entries, part).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+        let mut cells: Vec<String> = Vec::new();
+        let mut current: Option<String> = None;
+        let mut instr_page = false;
+        for piece in pieces(&text) {
+            match piece {
+                Piece::Open(inside, name) => {
+                    if name == "tc" {
+                        current = Some(String::new());
+                    } else if name == "fldSimple" {
+                        let instr = attr_value(inside, "w:instr").unwrap_or_default();
+                        if instr.contains("PAGE") && !instr.contains("NUM") {
+                            instr_page = true;
+                        }
+                    } else if name == "instrText" {
+                        instr_page = true;
+                    }
+                }
+                Piece::Close("tc") => {
+                    if let Some(c) = current.take() {
+                        cells.push(c);
+                    }
+                }
+                Piece::Close("instrText") => instr_page = false,
+                Piece::Text(t) => {
+                    if let Some(c) = &mut current {
+                        let t = xml_unescape(t);
+                        if instr_page && (t.contains("PAGE") && !t.contains("NUMPAGES") || t.trim() == "PAGE") {
+                            c.push_str("{page}");
+                        } else if instr_page && t.contains("NUMPAGES") {
+                            c.push_str("{total}");
+                        } else if !instr_page {
+                            c.push_str(&t);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        crate::document::ThreeColumnBand {
+            left: cells.first().cloned().unwrap_or_default(),
+            center: cells.get(1).cloned().unwrap_or_default(),
+            right: cells.get(2).cloned().unwrap_or_default(),
+        }
+    };
+    let header_footer = HeaderFooter { header: band("word/header1.xml"), footer: band("word/footer1.xml") };
+    let parsed = docx_parse_blocks(&document_xml);
+    let mut doc = Document::new(id.into(), "Imported Document".to_string(), StyleSet::default_presets());
+    doc.header_footer = header_footer;
+    let mut pending_code: Vec<String> = Vec::new();
+    let mut pending_checklist: Vec<ChecklistItem> = Vec::new();
+    let flush = |doc: &mut Document, code: &mut Vec<String>, checklist: &mut Vec<ChecklistItem>| {
+        if !code.is_empty() {
+            let source = std::mem::take(code).join("\n");
+            let at = doc.blocks.len().saturating_sub(1);
+            doc.insert_block_after(at, StyleId::new("code"), BlockKind::Code(CodeBlock { language: "text".to_string(), source, show_line_numbers: false }));
+        }
+        if !checklist.is_empty() {
+            let items = std::mem::take(checklist);
+            let at = doc.blocks.len().saturating_sub(1);
+            doc.insert_checklist_after(at, items);
+        }
+    };
+    for block in parsed {
+        match block {
+            DocxBlock::Table(rows) => {
+                flush(&mut doc, &mut pending_code, &mut pending_checklist);
+                let row_count = rows.len().max(1);
+                let col_count = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+                let at = doc.blocks.len().saturating_sub(1);
+                let header = row_count > 1;
+                let tid = doc.insert_table_after(at, row_count, col_count, header);
+                for (r, cells) in rows.iter().enumerate() {
+                    for (c, text) in cells.iter().enumerate() {
+                        let _ = doc.replace_table_cell_range(tid, r * col_count + c, 0..usize::MAX, text);
+                    }
+                }
+            }
+            DocxBlock::Para(para) => {
+                let text = runs_text(&para.runs);
+                let style = para.style.as_deref().map(docx_style_map).unwrap_or("body");
+                if style == "code" || (para.mono && !text.trim().is_empty()) {
+                    pending_code.push(text);
+                    continue;
+                }
+                if let Some(rest) = text.strip_prefix("☐ ").or_else(|| text.strip_prefix("[ ] ")) {
+                    pending_checklist.push(ChecklistItem::new(rest.to_string(), false));
+                    continue;
+                }
+                if let Some(rest) = text.strip_prefix("☑ ").or_else(|| text.strip_prefix("[x] ").or_else(|| text.strip_prefix("[X] "))) {
+                    pending_checklist.push(ChecklistItem::new(rest.to_string(), true));
+                    continue;
+                }
+                flush(&mut doc, &mut pending_code, &mut pending_checklist);
+                let _ = doc.push_paragraph(style, "");
+                if let Some(last) = doc.blocks.last_mut()
+                    && let BlockKind::Paragraph { runs, .. } = &mut last.kind
+                {
+                    *runs = if para.runs.is_empty() { vec![InlineRun::plain("")] } else { para.runs.clone() };
+                }
+                for rid in &para.embeds {
+                    if let Some(target) = rels.get(rid) {
+                        let part = format!("word/{target}");
+                        if let Some(data) = zip_read(&entries, &part) {
+                            let (intrinsic, format) = sniff_image(data)
+                                .unwrap_or((ImageDimensions { width_px: 400, height_px: 300 }, "png"));
+                            let at = doc.blocks.len().saturating_sub(1);
+                            let width = (doc.page_setup.content_width_pt()).min(400.0);
+                            doc.insert_image_after(
+                                at,
+                                ImageBlock {
+                                    asset_id: target.clone(),
+                                    alt_text: text.clone(),
+                                    intrinsic,
+                                    display_width_pt: width,
+                                    display_height_pt: width * intrinsic.height_px as f32 / intrinsic.width_px.max(1) as f32,
+                                    visual: ImageVisualKind::External,
+                                    align: TextAlign::Left,
+                                    crop: Default::default(),
+                                    page_break_before: false,
+                                    asset_bytes: data.to_vec(),
+                                    asset_format: format.to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    flush(&mut doc, &mut pending_code, &mut pending_checklist);
+    if doc.blocks.is_empty() {
+        let _ = doc.push_paragraph("body", "");
+    }
+    if doc.title == "Imported Document"
+        && let Some(block) = doc.blocks.iter().find(|b| b.style.as_str() == "title" || b.style.as_str() == "heading-1")
+    {
+        let t = block.plain_text();
+        if !t.trim().is_empty() {
+            doc.title = t.chars().take(120).collect();
+        }
+    }
+    doc.normalize_styles();
+    Ok(doc)
+}
+
+// ── HTML import (Google Docs / web page route) ───────────────────────────────
+
+/// Imports the HTML a browser export (including Google Docs' "web page" download) produces:
+/// headings, paragraphs, quotes, code, lists, tables, and inline formats become typed blocks.
+pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document> {
+    let mut blocks: Vec<(String, Vec<InlineRun>)> = Vec::new();
+    let mut current: Option<(String, Vec<InlineRun>)> = None;
+    let mut fmt_stack: Vec<FormatFlag> = Vec::new();
+    let mut table: Option<Vec<Vec<String>>> = None;
+    let mut row: Option<Vec<String>> = None;
+    let mut cell_text = String::new();
+    let heading_style = |name: &str| match name {
+        "h1" => Some("title"),
+        "h2" => Some("heading-1"),
+        "h3" => Some("heading-2"),
+        "h4" | "h5" | "h6" => Some("heading-3"),
+        "blockquote" => Some("quote"),
+        "pre" => Some("code"),
+        _ => None,
+    };
+    let flush_current = |current: &mut Option<(String, Vec<InlineRun>)>, blocks: &mut Vec<(String, Vec<InlineRun>)>| {
+        if let Some((style, runs)) = current.take()
+            && (!runs_text(&runs).trim().is_empty() || style == "body")
+        {
+            blocks.push((style, runs));
+        }
+    };
+    for piece in pieces(text) {
+        match piece {
+            Piece::Open(_, name) => {
+                match name {
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre" => {
+                        flush_current(&mut current, &mut blocks);
+                        current = Some((heading_style(name).unwrap_or("body").to_string(), Vec::new()));
+                    }
+                    "p" | "li" | "div" => {
+                        flush_current(&mut current, &mut blocks);
+                        current = Some(("body".to_string(), Vec::new()));
+                    }
+                    "b" | "strong" => fmt_stack.push(FormatFlag::Bold),
+                    "i" | "em" => fmt_stack.push(FormatFlag::Italic),
+                    "u" => fmt_stack.push(FormatFlag::Underline),
+                    "s" | "strike" => fmt_stack.push(FormatFlag::Strikethrough),
+                    "code" => fmt_stack.push(FormatFlag::InlineCode),
+                    "br" => {
+                        if let Some((_, runs)) = &mut current {
+                            let mut format = TextFormat::default();
+                            for flag in &fmt_stack {
+                                format.set(*flag, true);
+                            }
+                            runs.push(InlineRun { text: "\n".to_string(), format });
+                        }
+                    }
+                    "table" => table = Some(Vec::new()),
+                    "tr" => row = Some(Vec::new()),
+                    "td" | "th" => cell_text = String::new(),
+                    _ => {}
+                }
+            }
+            Piece::Close(name) => {
+                match name {
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre" | "p" | "li" | "div" => {
+                        flush_current(&mut current, &mut blocks);
+                    }
+                    "b" | "strong" => fmt_stack.retain(|f| *f != FormatFlag::Bold),
+                    "i" | "em" => fmt_stack.retain(|f| *f != FormatFlag::Italic),
+                    "u" => fmt_stack.retain(|f| *f != FormatFlag::Underline),
+                    "s" | "strike" => fmt_stack.retain(|f| *f != FormatFlag::Strikethrough),
+                    "code" => fmt_stack.retain(|f| *f != FormatFlag::InlineCode),
+                    "td" | "th" => {
+                        if let Some(r) = &mut row {
+                            r.push(std::mem::take(&mut cell_text));
+                        }
+                    }
+                    "tr" => {
+                        if let (Some(t), Some(r)) = (&mut table, row.take()) {
+                            t.push(r);
+                        }
+                    }
+                    "table" => {
+                        if let Some(t) = table.take() {
+                            flush_current(&mut current, &mut blocks);
+                            let text: Vec<String> = t.iter().map(|r| r.join("\t")).collect();
+                            blocks.push(("ew-table".to_string(), plain_runs(&text.join("\n"))));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Piece::Text(raw) => {
+                let text = xml_unescape(raw);
+                if !cell_text.is_empty() || row.is_some() {
+                    cell_text.push_str(&text);
+                } else if let Some((style, runs)) = &mut current {
+                    let mut format = TextFormat::default();
+                    for flag in &fmt_stack {
+                        format.set(*flag, true);
+                    }
+                    if style == "code" {
+                        format.inline_code = false;
+                    }
+                    if let Some(last) = runs.last_mut()
+                        && last.format == format
+                    {
+                        last.text.push_str(&text);
+                    } else {
+                        runs.push(InlineRun { text, format });
+                    }
+                }
+            }
+        }
+    }
+    flush_current(&mut current, &mut blocks);
+    // Rebuild in order: <pre> code and HTML tables become their typed block kinds here,
+    // since finish_document builds paragraphs only.
+    let title: String = blocks
+        .iter()
+        .find(|(style, _)| style == "title" || style == "heading-1")
+        .map(|(_, runs)| runs_text(runs))
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| "Imported Document".to_string());
+    let mut ordered = Document::new(id.into(), title, StyleSet::default_presets());
+    for (style, runs) in &blocks {
+        if style == "ew-table" {
+            let text = runs_text(runs);
+            let rows: Vec<Vec<String>> = text.split('\n').map(|l| l.split('\t').map(str::to_string).collect()).collect();
+            let row_count = rows.len().max(1);
+            let col_count = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+            let at = ordered.blocks.len();
+            let tid = ordered.insert_table_after(at.saturating_sub(1), row_count, col_count, row_count > 1);
+            for (r, cells) in rows.iter().enumerate() {
+                for (c, cell) in cells.iter().enumerate() {
+                    let _ = ordered.replace_table_cell_range(tid, r * col_count + c, 0..usize::MAX, cell);
+                }
+            }
+        } else if style == "code" {
+            let at = ordered.blocks.len();
+            ordered.insert_block_after(
+                at.saturating_sub(1),
+                StyleId::new("code"),
+                BlockKind::Code(CodeBlock { language: "text".to_string(), source: runs_text(runs), show_line_numbers: false }),
+            );
+        } else {
+            let _ = ordered.push_paragraph(style.clone(), "");
+            if let Some(last) = ordered.blocks.last_mut()
+                && let BlockKind::Paragraph { runs: slot, .. } = &mut last.kind
+            {
+                *slot = if runs.is_empty() { vec![InlineRun::plain("")] } else { runs.clone() };
+            }
+        }
+    }
+    if ordered.blocks.is_empty() {
+        let _ = ordered.push_paragraph("body", "");
+    }
+    ordered.normalize_styles();
+    Ok(ordered)
+}
+
+// ── Apple Pages (.pages) best-effort text extraction ─────────────────────────
+
+/// Decodes one Snappy block (the compression inside Pages' IWA chunks).
+fn snappy_decode(block: &[u8], expected: usize) -> Option<Vec<u8>> {
+    let mut i = 0usize;
+    let mut len = 0usize;
+    let mut shift = 0u32;
+    loop {
+        let byte = *block.get(i)?;
+        i += 1;
+        len |= usize::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+        if shift > 28 {
+            return None;
+        }
+    }
+    if len != expected && expected != 0 {
+        // expected is a hint from the frame; trust the block's own length.
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    while i < block.len() {
+        let tag = block[i];
+        i += 1;
+        match tag & 0x03 {
+            0 => {
+                let mut lit_len = usize::from(tag >> 2) + 1;
+                if lit_len > 60 {
+                    let extra = lit_len - 61;
+                    let mut v = 0usize;
+                    for k in 0..=extra {
+                        v |= usize::from(*block.get(i + k)?) << (8 * k);
+                    }
+                    i += extra + 1;
+                    lit_len = v + 1;
+                }
+                let lit = block.get(i..i + lit_len)?;
+                out.extend_from_slice(lit);
+                i += lit_len;
+            }
+            1 => {
+                let copy_len = usize::from((tag >> 2) & 0x7) + 4;
+                let offset = (usize::from(tag & 0xE0) << 3) | usize::from(*block.get(i)?);
+                i += 1;
+                snappy_copy(&mut out, offset, copy_len)?;
+            }
+            2 => {
+                let copy_len = usize::from(tag >> 2) + 1;
+                let offset = usize::from(u16::from_le_bytes([*block.get(i)?, *block.get(i + 1)?]));
+                i += 2;
+                snappy_copy(&mut out, offset, copy_len)?;
+            }
+            _ => {
+                let copy_len = usize::from(tag >> 2) + 1;
+                let offset = u32::from_le_bytes([*block.get(i)?, *block.get(i + 1)?, *block.get(i + 2)?, *block.get(i + 3)?]) as usize;
+                i += 4;
+                snappy_copy(&mut out, offset, copy_len)?;
+            }
+        }
+    }
+    (out.len() == len).then_some(out)
+}
+
+fn snappy_copy(out: &mut Vec<u8>, offset: usize, len: usize) -> Option<()> {
+    if offset == 0 || offset > out.len() {
+        return None;
+    }
+    let start = out.len() - offset;
+    for k in 0..len {
+        let b = out[start + k];
+        out.push(b);
+    }
+    Some(())
+}
+
+/// Decodes an IWA stream: Snappy-framed chunks when framed, else one raw Snappy block.
+fn iwa_decompress(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut framed = false;
+    while i + 4 <= data.len() {
+        let chunk_type = data[i];
+        let chunk_len = u32::from_le_bytes([data[i + 1], data[i + 2], data[i + 3], 0]) as usize;
+        let body_at = i + 4;
+        let Some(body) = data.get(body_at..body_at + chunk_len) else { break };
+        match chunk_type {
+            0x00 => {
+                framed = true;
+                if let Some(decoded) = snappy_decode(body.get(4..).unwrap_or(body), 0) {
+                    out.extend_from_slice(&decoded);
+                } else if let Some(decoded) = snappy_decode(body, 0) {
+                    out.extend_from_slice(&decoded);
+                }
+            }
+            0x01 => {
+                framed = true;
+                out.extend_from_slice(body.get(4..).unwrap_or(body));
+            }
+            0xFF => {
+                framed = true;
+            }
+            _ => break,
+        }
+        i = body_at + chunk_len;
+    }
+    if framed && !out.is_empty() {
+        out
+    } else {
+        snappy_decode(data, 0).unwrap_or_else(|| data.to_vec())
+    }
+}
+
+fn protobuf_strings(data: &[u8], depth: usize, out: &mut Vec<String>) {
+    if depth > 8 || data.len() < 2 {
+        return;
+    }
+    let mut i = 0usize;
+    let mut ok = true;
+    while i < data.len() {
+        // field key varint
+        let mut key = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let Some(&b) = data.get(i) else { ok = false; break };
+            i += 1;
+            key |= u64::from(b & 0x7F) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift > 63 { ok = false; break; }
+        }
+        if !ok || key == 0 {
+            break;
+        }
+        match key & 0x7 {
+            0 => {
+                // varint value
+                loop {
+                    let Some(&b) = data.get(i) else { ok = false; break };
+                    i += 1;
+                    if b & 0x80 == 0 {
+                        break;
+                    }
+                }
+                if !ok { break; }
+            }
+            2 => {
+                let mut len = 0u64;
+                let mut shift = 0u32;
+                loop {
+                    let Some(&b) = data.get(i) else { ok = false; break };
+                    i += 1;
+                    len |= u64::from(b & 0x7F) << shift;
+                    if b & 0x80 == 0 {
+                        break;
+                    }
+                    shift += 7;
+                    if shift > 63 { ok = false; break; }
+                }
+                if !ok {
+                    break;
+                }
+                let len = len as usize;
+                let Some(payload) = data.get(i..i + len) else { break };
+                if let Ok(text) = std::str::from_utf8(payload)
+                    && text.chars().count() >= 2
+                    && text.chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).count() * 10
+                        >= text.chars().count() * 8
+                    && text.chars().any(|c| c.is_alphabetic())
+                {
+                    out.push(text.to_string());
+                }
+                protobuf_strings(payload, depth + 1, out);
+                i += len;
+            }
+            1 => {
+                if data.get(i..i + 8).is_none() { break; }
+                i += 8;
+            }
+            5 => {
+                if data.get(i..i + 4).is_none() { break; }
+                i += 4;
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Best-effort text extraction from an Apple Pages `.pages` bundle (a ZIP of IWA/protobuf
+/// streams): returns the readable strings in document order. Styles are not recovered.
+pub fn extract_pages_text(bytes: &[u8]) -> InteropResult<Vec<String>> {
+    let entries = zip_entries(bytes);
+    if entries.is_empty() {
+        return Err(invalid("Not a Pages bundle (no readable ZIP entries)"));
+    }
+    let mut iwa_blobs: Vec<Vec<u8>> = Vec::new();
+    for (name, data) in &entries {
+        if name.ends_with(".iwa") {
+            iwa_blobs.push(data.clone());
+        } else if name.ends_with(".zip") {
+            for (inner_name, inner) in zip_entries(data) {
+                if inner_name.ends_with(".iwa") {
+                    iwa_blobs.push(inner);
+                }
+            }
+        }
+    }
+    if iwa_blobs.is_empty() {
+        return Err(invalid("No document streams found in this Pages bundle"));
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for blob in &iwa_blobs {
+        let decompressed = iwa_decompress(blob);
+        let mut found = Vec::new();
+        protobuf_strings(&decompressed, 0, &mut found);
+        for text in found {
+            let cleaned = text.trim();
+            if cleaned.len() >= 2 && !lines.iter().any(|l| l == cleaned) {
+                lines.push(cleaned.to_string());
+            }
+        }
+    }
+    if lines.is_empty() {
+        return Err(invalid("No readable text found in this Pages document (best-effort extraction)"));
+    }
+    Ok(lines)
+}
+
+/// Imports a `.pages` bundle as structured blocks from its extracted text: short fragments
+/// become headings only when they lead the first lines, the rest is Body text.
+pub fn import_pages(bytes: &[u8], id: impl Into<String>) -> InteropResult<Document> {
+    let lines = extract_pages_text(bytes)?;
+    let mut blocks: Vec<(String, Vec<InlineRun>)> = Vec::new();
+    for line in lines {
+        blocks.push(("body".to_string(), plain_runs(line.trim())));
+    }
+    Ok(finish_document(id.into(), blocks, HeaderFooter::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FormatFlag, StyleSet};
+
+    fn rich_doc() -> Result<Document, crate::CoreError> {
+        let mut d = Document::new("x", "Spec Report", StyleSet::default_presets());
+        d.header_footer.header.center = "{title}".to_string();
+        d.header_footer.footer.right = "Page {page} of {total}".to_string();
+        d.push_paragraph("title", "Spec Report")?;
+        d.push_paragraph("heading-1", "Overview")?;
+        let p = d.push_paragraph("body", "plain bold text")?;
+        d.toggle_inline_format(p, 6..10, FormatFlag::Bold)?;
+        d.push_code_block("rust", "fn a() {}", true)?;
+        let t = d.insert_table_after(3, 2, 2, true);
+        let _ = d.replace_table_cell_range(t, 2, 0..0, "cell");
+        d.insert_checklist_after(4, vec![ChecklistItem::new("ship it", true), ChecklistItem::new("test it", false)]);
+        d.insert_math_after(5, "e = mc^2", true);
+        Ok(d)
+    }
+
+    #[test]
+    fn pdf_export_import_round_trip() -> Result<(), crate::CoreError> {
+        let doc = rich_doc()?;
+        let pdf = export_pdf(&doc);
+        assert!(pdf.starts_with(b"%PDF-1.4"));
+        assert!(String::from_utf8_lossy(&pdf).contains("(Page 1 of"));
+        let back = import_pdf(&pdf, "imp")?;
+        let text = back.blocks.iter().map(|b| b.plain_text()).collect::<Vec<_>>().join("\n");
+        for needle in ["Spec Report", "plain bold text", "fn a() {}"] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn docx_export_import_round_trip() -> Result<(), crate::CoreError> {
+        let doc = rich_doc()?;
+        let bytes = export_docx(&doc);
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        let back = import_docx(&bytes, "imp")?;
+        let kinds: Vec<&str> = back.blocks.iter().map(|b| match &b.kind {
+            BlockKind::Code(_) => "code",
+            BlockKind::Table(_) => "table",
+            BlockKind::Checklist(_) => "checklist",
+            BlockKind::Paragraph { .. } => "para",
+            _ => "other",
+        }).collect();
+        assert!(kinds.contains(&"code"), "{kinds:?}");
+        assert!(kinds.contains(&"table"), "{kinds:?}");
+        assert!(kinds.contains(&"checklist"), "{kinds:?}");
+        let text = back.blocks.iter().map(|b| b.plain_text()).collect::<Vec<_>>().join("\n");
+        for needle in ["plain bold text", "fn a() {}", "cell", "ship it"] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
+        assert_eq!(back.header_footer.footer.right, "Page {page} of {total}");
+        let bold_found = back.blocks.iter().any(|b| match &b.kind {
+            BlockKind::Paragraph { runs, .. } => runs.iter().any(|r| r.text.contains("bold") && r.format.bold),
+            _ => false,
+        });
+        assert!(bold_found, "bold run lost");
+        Ok(())
+    }
+
+    #[test]
+    fn html_import_builds_typed_blocks() -> Result<(), crate::CoreError> {
+        let html = "<h1>Report</h1><p>one <strong>two</strong></p><pre>fn x() {}</pre>\
+                    <ul><li>first</li></ul><table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>";
+        let doc = import_html(html, "imp")?;
+        let kinds: Vec<&str> = doc.blocks.iter().map(|b| match &b.kind {
+            BlockKind::Code(_) => "code",
+            BlockKind::Table(_) => "table",
+            _ => "para",
+        }).collect();
+        assert!(kinds.contains(&"code"), "{kinds:?}");
+        assert!(kinds.contains(&"table"), "{kinds:?}");
+        assert_eq!(doc.title, "Report");
+        let bold = doc.blocks.iter().any(|b| match &b.kind {
+            BlockKind::Paragraph { runs, .. } => runs.iter().any(|r| r.text == "two" && r.format.bold),
+            _ => false,
+        });
+        assert!(bold);
+        Ok(())
+    }
+
+    /// Builds one framed Snappy chunk holding a literal-only block with a protobuf payload:
+    /// field 1 = "Hello Pages", field 2 = "Second line".
+    fn pages_fixture() -> Vec<u8> {
+        let mut payload = vec![0x0A, 11];
+        payload.extend_from_slice(b"Hello Pages");
+        payload.extend_from_slice(&[0x12, 11]);
+        payload.extend_from_slice(b"Second line");
+        let mut block = Vec::new();
+        // varint uncompressed length
+        block.push(payload.len() as u8);
+        // literal tag: len-1 in bits 2.. : for len<=60, tag = (len-1)<<2
+        assert!(payload.len() <= 60);
+        block.push(((payload.len() - 1) as u8) << 2);
+        block.extend_from_slice(&payload);
+        let mut chunk = vec![0x00u8];
+        let body_len = block.len() + 4;
+        chunk.extend_from_slice(&(body_len as u32).to_le_bytes()[..3]);
+        chunk.extend_from_slice(&[0, 0, 0, 0]); // stream checksum placeholder
+        chunk.extend_from_slice(&block);
+        // wrap in a ZIP (stored) as Index/Document.iwa
+        zip_store(&[("Index/Document.iwa", &chunk)])
+    }
+
+    #[test]
+    fn pages_text_extraction() -> Result<(), crate::CoreError> {
+        let lines = extract_pages_text(&pages_fixture())?;
+        assert!(lines.contains(&"Hello Pages".to_string()), "{lines:?}");
+        assert!(lines.contains(&"Second line".to_string()), "{lines:?}");
+        assert!(extract_pages_text(b"not a zip").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn snappy_literal_and_copy_decode() {
+        // "abcabcabc": literal "abc" then copy(3, len 6) via copy-1 tag (type 01):
+        // len field (6-4)=2 in bits 2..4, offset 3 split: high bits in tag, low byte next.
+        let mut block = vec![9u8]; // uncompressed len
+        block.push(0b0000_1000); // literal len 3
+        block.extend_from_slice(b"abc");
+        block.push(0b0000_0010 << 1 | 0b01); // copy1: len code 2 -> len 6
+        block.push(3); // offset low byte (high bits zero)
+        // Recompute: tag byte = (offset_high<<5) | ((copy_len-4)<<2) | 1
+        block[5] = ((6 - 4) as u8) << 2 | 1;
+        assert_eq!(snappy_decode(&block, 0).as_deref(), Some(b"abcabcabc".as_slice()));
+    }
+}

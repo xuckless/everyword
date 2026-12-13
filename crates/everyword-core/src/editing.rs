@@ -175,7 +175,10 @@ impl Document {
         let at = pos.offset..pos.offset;
         match block.kind {
             BlockKind::Table(_) => self.replace_in_unit(pos, at, &text.replace('\n', " "), None),
-            BlockKind::Code(_) | BlockKind::Image(_) => self.replace_in_unit(pos, at, &text, None),
+            BlockKind::Code(_)
+            | BlockKind::Image(_)
+            | BlockKind::Checklist(_)
+            | BlockKind::Math(_) => self.replace_in_unit(pos, at, &text, None),
             _ => {
                 let mut caret = pos;
                 // A caret on a Divider has no text to paste into: start the new paragraph after it
@@ -318,6 +321,10 @@ mod tests {
             display_height_pt: 10.0,
             visual: Default::default(),
             align: Default::default(),
+            crop: Default::default(),
+            page_break_before: false,
+            asset_bytes: Vec::new(),
+            asset_format: String::new(),
         };
         d.insert_image_after(0, figure);
         // Backspace inside the caption erases one caption character, like forward-Delete; the

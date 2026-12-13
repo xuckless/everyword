@@ -7,14 +7,14 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
-use crate::image::{ImageDimensions, ImageVisualKind};
+use crate::image::{ImageCrop, ImageDimensions, ImageVisualKind};
 use crate::style::{CharacterStyle, ListKind, StyleDef, StyleId, StyleSet, TextAlign};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BlockId(pub u64);
 
 /// Continuous caret/selection coordinate across the whole document (paragraphs, code, and table cells).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DocPos {
     pub block_idx: usize,
     /// Row-major cell index (`row * cols + col`) when inside a `TableBlock`; `0` otherwise.
@@ -309,6 +309,73 @@ impl TableBlock {
     }
 }
 
+/// One checklist entry: text to type in, and whether it is done.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChecklistItem {
+    pub text: String,
+    pub done: bool,
+}
+
+impl ChecklistItem {
+    pub fn new(text: impl Into<String>, done: bool) -> Self {
+        Self { text: text.into(), done }
+    }
+}
+
+/// In-house checklist block: ordered items the user can tick off, typed like a table's cells.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChecklistBlock {
+    pub items: Vec<ChecklistItem>,
+}
+
+impl ChecklistBlock {
+    /// The block's editable text: item texts joined by newlines (their done flags are not text).
+    pub fn joined_text(items: &[ChecklistItem]) -> String {
+        items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Rebuilds items from edited joined text, keeping each old item's done flag by position:
+    /// typing never unticks, a split-off tail starts unticked at the next old slot's flag only
+    /// when that slot still exists. Text a user typed is never lost to a flag shuffle.
+    pub fn from_joined(old: &[ChecklistItem], joined: &str) -> Vec<ChecklistItem> {
+        joined
+            .split('\n')
+            .enumerate()
+            .map(|(i, text)| ChecklistItem {
+                text: text.to_string(),
+                done: old.get(i).is_some_and(|item| item.done),
+            })
+            .collect()
+    }
+
+    /// Item index containing byte `offset` in the joined text (the newline after an item
+    /// belongs to that item, so the caret at the start of the next line is in the next item).
+    pub fn item_at_offset(items: &[ChecklistItem], offset: usize) -> usize {
+        let mut start = 0usize;
+        for (i, item) in items.iter().enumerate() {
+            let end = start + item.text.len();
+            if offset <= end {
+                return i;
+            }
+            start = end + 1;
+        }
+        items.len().saturating_sub(1)
+    }
+
+    /// Marker drawn for `item_idx` (`☑  ` done, `☐  ` open), as plain text for every renderer.
+    pub fn marker(items: &[ChecklistItem], item_idx: usize) -> &'static str {
+        if items.get(item_idx).is_some_and(|i| i.done) { "☑  " } else { "☐  " }
+    }
+}
+
+/// In-house math/equation block: a LaTeX-flavoured source string, rendered centred on its own
+/// lines. No equation layout engine: the source *is* the content, `display` only centres it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MathBlock {
+    pub source: String,
+    pub display: bool,
+}
+
 /// Explicitly sized image block placed only after passing fit validation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageBlock {
@@ -321,6 +388,18 @@ pub struct ImageBlock {
     pub visual: ImageVisualKind,
     #[serde(default)]
     pub align: TextAlign,
+    /// Visible fraction of the source (crop rect in 0..1 fractions; full frame by default).
+    #[serde(default)]
+    pub crop: ImageCrop,
+    /// Starts at the top of a fresh page (the staging panel's "Move to next page").
+    #[serde(default)]
+    pub page_break_before: bool,
+    /// Real imported image bytes (PNG/JPEG/GIF/BMP/WebP as sniffed), empty for built-in figures.
+    #[serde(default)]
+    pub asset_bytes: Vec<u8>,
+    /// Sniffed format name for `asset_bytes` (`"png"`, `"jpeg"`, …), empty for built-in figures.
+    #[serde(default)]
+    pub asset_format: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -340,6 +419,8 @@ pub enum BlockKind {
     Table(TableBlock),
     Image(ImageBlock),
     Divider,
+    Checklist(ChecklistBlock),
+    Math(MathBlock),
 }
 
 impl BlockKind {
@@ -375,6 +456,8 @@ impl Block {
                 .join("\n"),
             BlockKind::Image(img) => img.alt_text.clone(),
             BlockKind::Divider => String::new(),
+            BlockKind::Checklist(list) => ChecklistBlock::joined_text(&list.items),
+            BlockKind::Math(math) => math.source.clone(),
         }
     }
 
@@ -434,6 +517,12 @@ pub struct Document {
     /// cannot silently overwrite each other (see `everyword-store`).
     #[serde(default)]
     pub saved_revision: u64,
+    /// Vault-browser tags (free-form labels, kept trimmed and deduplicated by the browser).
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Vault-browser folder name; empty is the vault root.
+    #[serde(default)]
+    pub folder: String,
     next_block_id: u64,
 }
 
@@ -447,6 +536,8 @@ impl Document {
             styles,
             blocks: Vec::new(),
             saved_revision: 0,
+            tags: Vec::new(),
+            folder: String::new(),
             next_block_id: 1,
         }
     }
@@ -482,9 +573,15 @@ impl Document {
                     || !img.display_width_pt.is_finite()
                     || !img.display_height_pt.is_finite()
                     || img.display_width_pt <= 0.0
-                    || img.display_height_pt <= 0.0)
+                    || img.display_height_pt <= 0.0
+                    || img.crop.clamped() != img.crop)
             {
                 return Err(CoreError::InvalidDocument("Invalid image dimensions"));
+            }
+            if let BlockKind::Checklist(list) = &block.kind
+                && list.items.is_empty()
+            {
+                return Err(CoreError::InvalidDocument("Checklist has no items"));
             }
         }
         Ok(())
@@ -688,6 +785,67 @@ impl Document {
         self.insert_block_after(index, StyleId::new("body"), BlockKind::Divider)
     }
 
+    pub fn insert_checklist_after(&mut self, index: usize, items: Vec<ChecklistItem>) -> BlockId {
+        let items = if items.is_empty() { vec![ChecklistItem::new("", false)] } else { items };
+        self.insert_block_after(index, StyleId::new("body"), BlockKind::Checklist(ChecklistBlock { items }))
+    }
+
+    pub fn insert_math_after(&mut self, index: usize, source: impl Into<String>, display: bool) -> BlockId {
+        self.insert_block_after(
+            index,
+            StyleId::new("body"),
+            BlockKind::Math(MathBlock { source: source.into(), display }),
+        )
+    }
+
+    /// Ticks or unticks one checklist item; returns its new done state.
+    pub fn toggle_checklist_item(&mut self, block_id: BlockId, item_idx: usize) -> Result<bool, CoreError> {
+        let block = self.block_mut(block_id)?;
+        let BlockKind::Checklist(list) = &mut block.kind else {
+            return Err(CoreError::InvalidDocument("Block is not a checklist"));
+        };
+        let Some(item) = list.items.get_mut(item_idx) else {
+            return Err(CoreError::InvalidDocument("Checklist item out of range"));
+        };
+        item.done = !item.done;
+        Ok(item.done)
+    }
+
+    /// Splits the checklist item holding `pos` at its offset (Enter): the tail becomes a new
+    /// unticked item right after it. Enter on an empty item exits the checklist instead: the
+    /// item is dropped and a paragraph follows the block. Returns the caret to place.
+    pub fn split_checklist_at(&mut self, pos: DocPos) -> Result<DocPos, CoreError> {
+        let index = pos.block_idx.min(self.blocks.len().saturating_sub(1));
+        let id = self.blocks[index].id;
+        let BlockKind::Checklist(list) = &self.blocks[index].kind else {
+            return Ok(pos);
+        };
+        let item_idx = ChecklistBlock::item_at_offset(&list.items, pos.offset);
+        let item_start: usize = list.items[..item_idx].iter().map(|i| i.text.len() + 1).sum();
+        let local = pos.offset.saturating_sub(item_start).min(list.items[item_idx].text.len());
+        let local = list.items[item_idx].text.floor_char_boundary(local);
+        if list.items[item_idx].text.is_empty() {
+            // Empty item: leave the checklist (or turn the block into a paragraph when it was
+            // the only item, so the document never holds an item-less checklist).
+            if let BlockKind::Checklist(list) = &mut self.blocks[index].kind {
+                list.items.remove(item_idx);
+                if list.items.is_empty() {
+                    self.blocks[index].kind = BlockKind::paragraph("");
+                    return Ok(DocPos::at(index, 0));
+                }
+            }
+            let new_id = self.insert_next_block_after(id)?;
+            let new_idx = self.index_of(new_id)?;
+            return Ok(DocPos::at(new_idx, 0));
+        }
+        if let BlockKind::Checklist(list) = &mut self.blocks[index].kind {
+            let tail = list.items[item_idx].text[local..].to_string();
+            list.items[item_idx].text.truncate(local);
+            list.items.insert(item_idx + 1, ChecklistItem::new(tail, false));
+        }
+        Ok(DocPos::at(index, item_start + local + 1))
+    }
+
     /// Inserts a new empty paragraph after `after_id` using that block style's `next_style` flow rule.
     pub fn insert_next_block_after(&mut self, after_id: BlockId) -> Result<BlockId, CoreError> {
         let index = self.index_of(after_id)?;
@@ -833,6 +991,12 @@ impl Document {
             BlockKind::Image(img) => {
                 img.alt_text = text;
             }
+            BlockKind::Checklist(list) => {
+                list.items = ChecklistBlock::from_joined(&list.items, &text);
+            }
+            BlockKind::Math(math) => {
+                math.source = text;
+            }
             BlockKind::Table(_) | BlockKind::Divider => {}
         }
         Ok(())
@@ -849,6 +1013,10 @@ impl Document {
         byte_offset: usize,
     ) -> Result<BlockId, CoreError> {
         let index = self.index_of(block_id)?;
+        if matches!(self.blocks[index].kind, BlockKind::Checklist(_)) {
+            self.split_checklist_at(DocPos::at(index, byte_offset))?;
+            return Ok(block_id);
+        }
         let current_style = self.blocks[index].style.clone();
         let active_list = self.effective_list_kind(index);
 
@@ -975,6 +1143,20 @@ impl Document {
             return Some((self.blocks[index - 1].id, 0));
         }
 
+        // Two checklists merge item-wise; a checklist tail joining anything else keeps the
+        // old rule below (its joined text as plain runs), and vice versa.
+        if let BlockKind::Checklist(prev) = &self.blocks[index - 1].kind
+            && let BlockKind::Checklist(cur) = &self.blocks[index].kind
+        {
+            let offset: usize = prev.items.iter().map(|i| i.text.len() + 1).sum();
+            let extra = cur.items.clone();
+            if let BlockKind::Checklist(prev) = &mut self.blocks[index - 1].kind {
+                prev.items.extend(extra);
+            }
+            self.blocks.remove(index);
+            return Some((self.blocks[index - 1].id, offset));
+        }
+
         // Two code blocks join seamlessly (appending sources) instead of staying split
         // mid-selection; a code block joining a paragraph keeps the old rule below.
         if let BlockKind::Code(prev) = &self.blocks[index - 1].kind
@@ -993,6 +1175,8 @@ impl Document {
             BlockKind::Paragraph { runs, .. } => runs.clone(),
             BlockKind::Code(code) if code.source.is_empty() => Vec::new(),
             BlockKind::Divider => Vec::new(),
+            BlockKind::Checklist(list) => vec![InlineRun::plain(ChecklistBlock::joined_text(&list.items))],
+            BlockKind::Math(math) => vec![InlineRun::plain(math.source.clone())],
             _ => return None,
         };
 
@@ -1007,6 +1191,24 @@ impl Document {
             BlockKind::Code(code) => {
                 let offset = code.source.len();
                 code.source.extend(current_runs.iter().map(|r| r.text.as_str()));
+                offset
+            }
+            BlockKind::Checklist(list) => {
+                let joined = ChecklistBlock::joined_text(&list.items);
+                let offset = joined.len();
+                let tail = current_runs.iter().map(|r| r.text.as_str()).collect::<String>();
+                // A joined tail that itself contains newlines becomes extra items, so a
+                // paragraph merged into a checklist keeps its line breaks as items.
+                let mut items = ChecklistBlock::from_joined(&list.items, &format!("{joined}{tail}"));
+                if items.is_empty() {
+                    items.push(ChecklistItem::new(String::new(), false));
+                }
+                list.items = items;
+                offset
+            }
+            BlockKind::Math(math) => {
+                let offset = math.source.len();
+                math.source.extend(current_runs.iter().map(|r| r.text.as_str()));
                 offset
             }
             _ => return None,
@@ -1181,6 +1383,24 @@ impl Document {
                     .alt_text
                     .floor_char_boundary(range.end.min(img.alt_text.len()).max(start));
                 img.alt_text.replace_range(start..end, replacement);
+                Ok(start + replacement.len())
+            }
+            BlockKind::Checklist(list) => {
+                // Checklist text is its items joined by newlines: edit that string, then
+                // re-derive the items (newlines typed or pasted become new items).
+                let mut joined = ChecklistBlock::joined_text(&list.items);
+                let start = joined.floor_char_boundary(range.start.min(joined.len()));
+                let end = joined.floor_char_boundary(range.end.min(joined.len()).max(start));
+                joined.replace_range(start..end, replacement);
+                list.items = ChecklistBlock::from_joined(&list.items.clone(), &joined);
+                Ok(start + replacement.len())
+            }
+            BlockKind::Math(math) => {
+                let start = math.source.floor_char_boundary(range.start.min(math.source.len()));
+                let end = math
+                    .source
+                    .floor_char_boundary(range.end.min(math.source.len()).max(start));
+                math.source.replace_range(start..end, replacement);
                 Ok(start + replacement.len())
             }
             BlockKind::Table(_) | BlockKind::Divider => Ok(0),
@@ -1902,6 +2122,10 @@ mod tests {
             display_height_pt: 10.0,
             visual: Default::default(),
             align: Default::default(),
+            crop: Default::default(),
+            page_break_before: false,
+            asset_bytes: Vec::new(),
+            asset_format: String::new(),
         };
         type MutCase = (&'static str, fn(&mut crate::ImageBlock));
         let cases: [MutCase; 3] = [
@@ -2117,6 +2341,45 @@ mod tests {
             qa.delete_style(&StyleId::new("body")),
             Err(CoreError::CannotDeleteBuiltInStyle("body".into()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn checklist_split_toggle_and_typing_preserve_done_flags() -> Result<(), CoreError> {
+        let mut doc = Document::new("cl", "Checklist", StyleSet::default_presets());
+        doc.push_paragraph("body", "Intro")?;
+        let id = doc.insert_checklist_after(
+            0,
+            vec![ChecklistItem::new("alpha", true), ChecklistItem::new("beta", false)],
+        );
+        assert_eq!(doc.blocks[1].plain_text(), "alpha\nbeta");
+
+        // Toggle by item index.
+        assert_eq!(doc.toggle_checklist_item(id, 1)?, true);
+
+        // Enter inside "beta" (joined offset 8 = local 2) splits it; the tail is unticked.
+        let caret = doc.split_checklist_at(DocPos::at(1, 8))?;
+        assert_eq!(caret, DocPos::at(1, 9));
+        let BlockKind::Checklist(list) = &doc.blocks[1].kind else {
+            return Err(CoreError::InvalidDocument("expected checklist"));
+        };
+        let got: Vec<(&str, bool)> = list.items.iter().map(|i| (i.text.as_str(), i.done)).collect();
+        assert_eq!(got, vec![("alpha", true), ("be", true), ("ta", false)]);
+
+        // Typing into a done item keeps it done (joined-text editing, flags by position).
+        doc.replace_range(id, 0..5, "ALPHA")?;
+        let BlockKind::Checklist(list) = &doc.blocks[1].kind else {
+            return Err(CoreError::InvalidDocument("expected checklist"));
+        };
+        assert_eq!((list.items[0].text.as_str(), list.items[0].done), ("ALPHA", true));
+
+        // Enter at the end of the last item starts a new empty one; Enter on it exits.
+        let end = doc.blocks[1].plain_text().len();
+        doc.split_checklist_at(DocPos::at(1, end))?;
+        let end = doc.blocks[1].plain_text().len();
+        let caret = doc.split_checklist_at(DocPos::at(1, end))?;
+        assert_eq!(caret.block_idx, 2, "empty-item Enter leaves the checklist");
+        assert!(matches!(doc.blocks[2].kind, BlockKind::Paragraph { .. }));
         Ok(())
     }
 }

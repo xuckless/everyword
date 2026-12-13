@@ -6,28 +6,30 @@ pub mod editing;
 pub mod export;
 pub mod history;
 pub mod image;
+pub mod interop;
 pub mod search;
 pub mod style;
 pub mod syntax;
 
 pub use document::{
-    Block, BlockId, BlockKind, CodeBlock, DocPos, Document, FormatFlag, HeaderFooter, ImageBlock,
-    BAND_FIELDS, InlineRun, Margins, PageSetup, TableBlock, TemplateKind, TextFormat, ThreeColumnBand,
-    next_word_boundary, prev_word_boundary,
+    Block, BlockId, BlockKind, ChecklistBlock, ChecklistItem, CodeBlock, DocPos, Document, FormatFlag,
+    HeaderFooter, ImageBlock, BAND_FIELDS, InlineRun, Margins, MathBlock, PageSetup, TableBlock,
+    TemplateKind, TextFormat, ThreeColumnBand, next_word_boundary, prev_word_boundary,
 };
 pub use editing::{DeleteUnit, next_char_boundary, prev_char_boundary};
 pub use export::ExportFormat;
 pub use history::{EditGroup, EditHistory};
+pub use interop::{export_docx, export_pdf, extract_pages_text, import_docx, import_html, import_pages, import_pdf};
 pub use image::{
-    FitOutcome, ImageDimensions, ImageStagingEvent, ImageStagingState, ImageVisualKind,
-    SpaceBudget, check_image_fit, transition_image_staging,
+    FitOutcome, ImageCrop, ImageDimensions, ImageStagingEvent, ImageStagingState, ImageVisualKind,
+    SpaceBudget, check_image_fit, sniff_image, transition_image_staging,
 };
 pub use style::{
     AutoNumbering, BlockDecoration, CharacterStyle, FontWeight, ListKind, NumberingFormat,
     StyleDef, StyleId, StyleSet, TextAlign,
 };
 pub use search::{FindMatch, FindOptions, find_all, replace_all, replace_match};
-pub use syntax::{SyntaxKind, highlight_code_line};
+pub use syntax::{SyntaxKind, highlight_code_line, highlight_code_line_for};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CoreError {
