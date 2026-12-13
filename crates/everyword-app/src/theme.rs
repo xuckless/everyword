@@ -404,13 +404,10 @@ pub const FLOAT_SHADOW: ShadowSpec = ShadowSpec { y: 12., blur: 32., alpha: 0.4 
 /// Paper.
 pub const SHEET_SHADOW: ShadowSpec = ShadowSpec { y: 1., blur: 3., alpha: 0.3 };
 
-/// Layered shadows, contact-tight over ambient-soft: floating glass lifts further off the paper,
-/// and a sheet reads as a physical page on the desk (most visible on the light desk, where the
-/// shadow has something to fall on).
-pub const FLOAT_SHADOWS: [ShadowSpec; 2] = [
-    ShadowSpec { y: 3., blur: 10., alpha: 0.22 },
-    ShadowSpec { y: 14., blur: 36., alpha: 0.38 },
-];
+/// One tight contact shadow (1px down, 2px blur): the layered wide-blur pair stepped visibly
+/// on white paper — concentric banding rings around every pill and menu. A single short
+/// shadow reads as a clean edge lift with no bands.
+pub const FLOAT_SHADOWS: [ShadowSpec; 1] = [ShadowSpec { y: 1., blur: 2., alpha: 0.32 }];
 /// The layered pair as `BoxShadow`s for one paint.
 pub fn float_shadows() -> Vec<BoxShadow> {
     FLOAT_SHADOWS.iter().map(|s| s.shadow()).collect()
@@ -771,11 +768,17 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
         })
         // A placeholder is a hint, but it must still read: ink-2, never the ramp's faint muted.
         .part(TextFieldPart::Placeholder, move |s| s.text_color(ink_2))
+        // Selected text in a field (a stepper's value on focus, a find query) highlights with a
+        // quiet veil, never a solid violet fill lighting up the whole box — the thin violet
+        // focus ring already says the field is active.
+        .part(TextFieldPart::Selection, move |s| s.bg(thumb))
         .part_state(TextFieldPart::Field, State::Hovered, move |s| s.bg(well_hover))
         // Focus is one very thin violet line: the 1px ring hugging the field (parts.ring,
         // offset 0). No coloured border here — stacking border + ring made the thick frame
-        // that leaked onto neighbouring buttons.
-        .part_state(TextFieldPart::Field, State::Focused, move |s| s.bg(well));
+        // that leaked onto neighbouring buttons. The fill must be OPAQUE: the ring is a spread
+        // box-shadow, a full violet rect behind the field, and any translucent fill lets it
+        // light the whole box violet (the bug this fixes).
+        .part_state(TextFieldPart::Field, State::Focused, move |s| s.bg(rgb(float_glass.fallback)));
 
     theme.styles.checkbox = StyleSheet::default()
         .part(TogglePart::Indicator, move |s| s.rounded(px(Grid::INNER_RADIUS)).bg(thumb).border_0())
