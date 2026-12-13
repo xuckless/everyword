@@ -111,7 +111,9 @@ impl Grid {
     pub const CANVAS_BOTTOM_PAD: f32 = Self::HUD_HEIGHT + Self::PAGE_GUTTER * 2.0;
     /// A menu from its trigger, the selection bar from the selection.
     pub const FLOAT_GAP: f32 = 8.0;
-    pub const ZOOM_FIT_MIN: f32 = 0.5;
+    /// Fit may go below the 50% zoom step: on a narrow phone the page must fit the desk width
+    /// instead of clipping its edges past the window (the canvas scrolls vertically only).
+    pub const ZOOM_FIT_MIN: f32 = 0.25;
     pub const ZOOM_FIT_MAX: f32 = 1.6;
     pub const ZOOM_STEPS: [u16; 6] = [50, 75, 100, 125, 150, 200];
 
@@ -340,6 +342,18 @@ impl Palette {
     }
 }
 
+/// Touch-density scale from the behaviour row: 1.0 for a pointer-primary device (36px target),
+/// up to 1.25 for a phone's 44–48px. One formula, shared by the theme metrics and the shell's
+/// layout math (selection-bar size), so the two never disagree.
+pub fn touch_control_scale(behaviour: &Behaviour) -> f32 {
+    (behaviour.min_touch_target.as_f32() / 36.).clamp(1.0, 1.25)
+}
+
+/// The inspector/menu control height at that scale.
+pub fn control_height(behaviour: &Behaviour) -> f32 {
+    Grid::CONTROL_H * touch_control_scale(behaviour)
+}
+
 pub fn palette_for(appearance: Appearance) -> Palette {
     match appearance {
         Appearance::Dark => Palette::DARK,
@@ -509,6 +523,12 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
     let pal = palette_for(appearance);
     let float_glass = pal.float_glass;
 
+    // Touch-primary devices (phones: 44–48px behaviour targets vs a pointer's 36) get larger
+    // inspector/menu/stepper rows and minimum targets; the bar's Medium controls stay put
+    // (the bar is a fixed 44px), so the scale caps there. Pointer devices are unchanged.
+    let touch_scale = touch_control_scale(behaviour);
+    let ctl_h = control_height(behaviour);
+
     let ink: Hsla = rgb(pal.ink).into();
     let ink_2: Hsla = rgb(pal.ink2).into();
     let ink_3: Hsla = rgb(pal.ink3).into();
@@ -546,7 +566,7 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
 
     // Sizes: Small is the inspector's 28px control, Medium the bar's 32px.
     let s = &mut theme.size;
-    s.min_touch_target = px(Grid::MIN_TARGET);
+    s.min_touch_target = px((Grid::MIN_TARGET * touch_scale).min(Grid::CONTROL_BAR_H));
     s.border_width = px(0.);
     // One hairline, hugging the control (offset 0 below): a 2px ring floating 2px out read as a
     // thick violet frame leaking onto neighbouring buttons.
@@ -555,7 +575,7 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
     s.overlay_margin = px(Grid::FLOAT_GAP);
     s.overlay_padding = px(Grid::U);
     s.list_max_height = px(Grid::MENU_MAX_H);
-    for (size, height) in [(ControlSize::Small, Grid::CONTROL_H), (ControlSize::Medium, Grid::CONTROL_BAR_H)] {
+    for (size, height) in [(ControlSize::Small, ctl_h), (ControlSize::Medium, Grid::CONTROL_BAR_H)] {
         let mut m = s.control(size);
         m.height = px(height);
         m.padding_x = px(Grid::U * 2.5);
@@ -563,7 +583,7 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
         m.icon_size = px(Grid::ICON);
         s.controls[size as usize] = m;
     }
-    s.nav.segmented_height = px(Grid::CONTROL_H);
+    s.nav.segmented_height = px(ctl_h);
     s.nav.segmented_inset = px(2.);
 
     theme.radius.sm = px(Grid::INNER_RADIUS);
@@ -642,6 +662,9 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
         .variant(ButtonVariant::Secondary, move |s| {
             s.part(ButtonPart::Surface, move |s| s.bg(well).text_color(ink))
                 .part_state(ButtonPart::Surface, State::Hovered, move |s| s.bg(well_hover))
+                // Opaque while keyboard-focused: the ring's spread shadow is a full violet rect
+                // behind the button and shows through translucent fills (see text fields).
+                .part_state(ButtonPart::Surface, State::FocusVisible, move |s| s.bg(rgb(float_glass.fallback)))
                 .part_state(ButtonPart::Surface, State::Selected, move |s| {
                     s.bg(violet_on).border_1().border_color(violet)
                 })
@@ -650,6 +673,8 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
             s.part(ButtonPart::Surface, move |s| s.bg(none).text_color(ink))
                 .part_state(ButtonPart::Surface, State::Hovered, move |s| s.bg(well))
                 .part_state(ButtonPart::Surface, State::Selected, move |s| s.bg(thumb))
+                // Opaque while keyboard-focused (ring shadow fill-through, as on Secondary).
+                .part_state(ButtonPart::Surface, State::FocusVisible, move |s| s.bg(rgb(float_glass.fallback)))
         });
 
     // `.seg`: a 2px-padded track veil, a thumb veil that slides and stretches, ink-2 labels that turn ink.
@@ -671,7 +696,7 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
     let joined = move |s: StateStyle| s.rounded(px(Grid::INNER_RADIUS));
     theme.styles.button_group = StyleSheet::default()
         .part(ButtonGroupPart::Root, move |s| s.bg(track).rounded(px(Grid::CONTROL_RADIUS)).gap(px(0.)).p(px(0.)))
-        .part(ButtonGroupPart::Item, move |s| joined(s).w_full().h(px(Grid::CONTROL_H) - ring * 2.).min_h(px(0.)))
+        .part(ButtonGroupPart::Item, move |s| joined(s).w_full().h(px(ctl_h) - ring * 2.).min_h(px(0.)))
         .part_state(ButtonGroupPart::Item, State::Pressed, joined)
         .part_state(ButtonGroupPart::Item, State::Selected, joined);
 
@@ -688,16 +713,18 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
             s.bg(well)
                 .rounded(px(Grid::CONTROL_RADIUS))
                 .border_0()
-                .h(px(Grid::CONTROL_H))
+                .h(px(ctl_h))
                 .pl(px(Grid::U * 2.5))
                 .pr(px(Grid::U * 1.5))
                 .text_color(ink)
                 .text_size(px(Grid::TEXT_LABEL))
         })
         .part_state(SelectPart::Trigger, State::Hovered, move |s| s.bg(well_hover))
+        // Opaque while keyboard-focused (ring shadow fill-through, as on buttons).
+        .part_state(SelectPart::Trigger, State::FocusVisible, move |s| s.bg(rgb(float_glass.fallback)))
         .part(SelectPart::Option, move |s| {
             s.w_full()
-                .h(px(Grid::CONTROL_H))
+                .h(px(ctl_h))
                 .px(px(Grid::U * 2.))
                 .rounded(px(Grid::CONTROL_RADIUS))
                 .line_height(relative(Grid::TEXT_LINE_HEIGHT))
@@ -717,7 +744,9 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
     // `.stepper`: − value + in one well; the value is typed into the middle. A button's outer box adds
     // the focus ring's width on each side to its surface, so the surface is the column less the ring:
     // the hit box then fills the column exactly, inside the well's height, clear of the value.
-    let stepper = px(Grid::STEPPER_BUTTON_W);
+    // The stepper column scales with the touch target: a 30px minimum inside a 24px column
+    // overflowed the −/+ buttons into the value and out of the well.
+    let stepper = px(Grid::STEPPER_BUTTON_W * touch_scale);
     let ring = theme.size.focus_ring_width;
     theme.styles.spin_button = StyleSheet::default()
         .part(SpinButtonPart::Root, move |s| {
@@ -725,7 +754,7 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
                 .justify_between()
                 .bg(well)
                 .rounded(px(Grid::CONTROL_RADIUS))
-                .h(px(Grid::CONTROL_H))
+                .h(px(ctl_h))
                 .gap(px(0.))
                 .overflow_hidden()
         })
@@ -735,7 +764,7 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
         .part(SpinButtonPart::Stepper, move |s| {
             s.w(stepper - ring * 2.)
                 .min_w(px(0.))
-                .h(px(Grid::CONTROL_H) - ring * 2.)
+                .h(px(ctl_h) - ring * 2.)
                 .min_h(px(0.))
                 .px(px(0.))
                 .bg(none)
@@ -757,7 +786,7 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
                 .border_color(none)
                 .px(px(2.))
                 .py(px(0.))
-                .min_h(px(Grid::CONTROL_H))
+                .min_h(px(ctl_h))
         })
         // Text colours live here, in the per-appearance theme — never captured into a field at
         // construction, where a stale palette once drew dark ink on dark glass unreadably.
@@ -799,7 +828,7 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
         .part(MenuPart::Surface, menu_surface)
         .part(MenuPart::Item, move |s| {
             s.rounded(px(Grid::CONTROL_RADIUS))
-                .h(px(Grid::CONTROL_H))
+                .h(px(ctl_h))
                 .line_height(relative(Grid::TEXT_LINE_HEIGHT))
         });
     theme.styles.popover = StyleSheet::default().part(PopoverPart::Surface, menu_surface);

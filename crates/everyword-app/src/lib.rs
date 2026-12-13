@@ -301,6 +301,9 @@ pub(crate) struct Anchors {
     pub figure_button: Cell<Bounds<Pixels>>,
     /// The chosen tile's paper in the figure sheet: a placed figure flies from it.
     pub staged_tile: Cell<Bounds<Pixels>>,
+    /// The figure sheet's own scroll, so a short window (landscape phone) scrolls the sheet
+    /// instead of clipping its buttons past the window's bottom edge.
+    pub figure_scroll: ScrollHandle,
 }
 
 /// Everything the stateful inspector widgets display, compared to skip redundant syncs.
@@ -343,6 +346,11 @@ pub struct EditorShell {
     /// The window width at the last render, in px. Overlay geometry reads this — never the stage
     /// anchor, which lags a resize by a frame and would place the first frame off-window.
     viewport_w: f32,
+    /// The window height at the last render, in px (the figure sheet caps itself to it).
+    viewport_h: f32,
+    /// Touch-density scale from the launch behaviour (1.0 pointer, up to 1.25 phone): the
+    /// selection bar's size math follows the same scale the theme's controls use.
+    touch_scale: f32,
     pub inspector_width: f32,
     inspector_width_anim: Implicit<f32>,
     seam_state: InspectorSeamState,
@@ -502,6 +510,7 @@ impl EditorShell {
                         .px(px(Grid::U * 2.))
                         .py(px(0.))
                         .h(px(Grid::CONTROL_BAR_H))
+                        .min_h(px(Grid::CONTROL_BAR_H))
                 })
                 .part(TextFieldPart::Input, |s| {
                     s.text_size(px(Grid::TEXT_LABEL)).font_weight(GpuiFontWeight::MEDIUM)
@@ -937,6 +946,10 @@ impl EditorShell {
             navigator: if panels_open { Dock::Open(NavTab::Pages) } else { Dock::Shut(NavTab::Pages) },
             layout_mode: initial_mode,
             viewport_w: window.viewport_size().width.as_f32(),
+            viewport_h: window.viewport_size().height.as_f32(),
+            touch_scale: cx
+                .try_global::<LaunchBehaviour>()
+                .map_or(1.0, |b| crate::theme::touch_control_scale(&b.0)),
             inspector_width: Grid::INSPECTOR_DEFAULT_W,
             inspector_width_anim: Implicit::new(Grid::INSPECTOR_DEFAULT_W),
             seam_state: InspectorSeamState::Idle,
@@ -1316,6 +1329,26 @@ impl EditorShell {
             self.navigator = Dock::Shut(self.navigator.view());
             self.inspector = Dock::Shut(self.inspector.view());
         }
+    }
+
+    /// The desk the docked panels leave at `viewport_w`, as (left edge, free width) in
+    /// inner-shell coordinates — floating glass clamps itself inside this band, never under
+    /// either panel (0 for a shut panel, the capped width for an open one).
+    pub(crate) fn desk_edges(&self, viewport_w: f32) -> (f32, f32) {
+        let mode = LayoutMode::from_width(viewport_w);
+        let nav = match self.navigator.shown() {
+            Some(_) if mode.bar_overflow() => Grid::NAV_W.min((viewport_w * 0.6).max(Grid::U * 30.)),
+            Some(_) => Grid::NAV_W,
+            None => 0.,
+        };
+        let insp_cap = if mode.bar_overflow() { (viewport_w * 0.85).max(Grid::INSPECTOR_MIN_W) } else { f32::MAX };
+        let insp = if self.inspector.shown().is_some() { self.inspector_width.min(insp_cap) } else { 0. };
+        (nav, viewport_w - nav - insp)
+    }
+
+    /// The free desk width alone (see [`EditorShell::desk_edges`]).
+    pub(crate) fn free_desk_w(&self, viewport_w: f32) -> f32 {
+        self.desk_edges(viewport_w).1
     }
 
     fn band_text(&self, slot: BandSlot) -> &str {
@@ -3181,9 +3214,8 @@ pub(crate) fn format_glyph(cx: &App, flag: FormatFlag, glyph_text: &'static str,
         .child(glyph_text)
 }
 
-/// `.selbar`: six 28px buttons two pixels apart inside a unit of glass.
-const SELBAR_W: f32 = Grid::CONTROL_H * 6. + 2. * 5. + Grid::U * 2.;
-const SELBAR_H: f32 = Grid::CONTROL_H + Grid::U * 2.;
+/// `.selbar`: six buttons two pixels apart inside a unit of glass (sized at render from the
+/// touch scale — see `selbar_at`).
 /// How far the selection bar keeps from the stage's sides (`clamp(110, x, w - 110)`).
 const SELBAR_EDGE: f32 = 110.;
 
@@ -3354,17 +3386,25 @@ impl EditorShell {
             )
             .child(canvas(move |b, _, _| anchors.figure_button.set(b), |_, _, _, _| {}).absolute().inset_0());
         let [text, table, rest @ ..] = INSERTS;
-        let mid = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(2.))
-            .when(!overflow, |d| {
-                d.child(insert(text, cx))
-                    .child(insert(table, cx))
-                    .child(figure)
-                    .children(rest.into_iter().map(|i| insert(i, cx)))
-            });
+        // The insert cluster slides in afresh when the layout mode crosses (labels
+        // appear/disappear) instead of teleporting between shapes. A slide-in replay keyed by
+        // mode, not a Presence swap: panes in flow would sprawl the bar's flex row.
+        let mid: AnyElement = if overflow {
+            div().flex_none().into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.))
+                .child(insert(text, cx))
+                .child(insert(table, cx))
+                .child(figure)
+                .children(rest.into_iter().map(|i| insert(i, cx)))
+                .animate(SharedString::from(format!("bar-mid-{labels}")))
+                .add_effects(motion::overlap_in())
+                .into_any_element()
+        };
 
         let view = cx.entity();
         let export = DropdownMenu::new("bar-export")
@@ -3447,18 +3487,21 @@ impl EditorShell {
             });
         })
         .build(false);
-        let right = div()
-            .flex_1()
-            .flex_basis(px(0.))
-            .min_w_0()
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap(px(Grid::U))
-            .child(drag_area("bar-drag-end"))
-            .when(!overflow, |d| {
-                d.child(
+        // Undo/redo/export and the overflow menu slide in afresh at the Compact crossing,
+        // mirroring the insert cluster on the other side of the bar.
+        let right_actions: AnyElement = if overflow {
+            div()
+                .flex()
+                .child(overflow_menu)
+                .animate(SharedString::from("bar-right-overflow"))
+                .add_effects(motion::overlap_in())
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(Grid::U))
+                .child(
                     Btn::new("bar-undo", Kind::Ghost)
                         .bar()
                         .icon(IconGlyph::Undo)
@@ -3475,8 +3518,21 @@ impl EditorShell {
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.step_history(false, window, cx))),
                 )
                 .child(export)
-            })
-            .when(overflow, |d| d.child(overflow_menu))
+                .animate(SharedString::from("bar-right-full"))
+                .add_effects(motion::overlap_in())
+                .into_any_element()
+        };
+        let right = div()
+            .flex_1()
+            .flex_basis(px(0.))
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(Grid::U))
+            .child(drag_area("bar-drag-end"))
+            .child(right_actions)
             .child(div().ml(px(Grid::U)).child(modes));
 
         // Hairlines flank the insert cluster so the bar reads as three groups (document, insert,
@@ -3790,6 +3846,7 @@ impl Render for EditorShell {
         //    caps their widths so a phone keeps most of its desk for the page.
         let viewport_w = window.viewport_size().width.as_f32() - csd_inset.as_f32() * 2.;
         self.viewport_w = viewport_w;
+        self.viewport_h = window.viewport_size().height.as_f32() - csd_inset.as_f32() * 2.;
         let mode = LayoutMode::from_width(viewport_w);
         self.apply_layout_transition(mode);
         let seam_held = matches!(self.seam_state, InspectorSeamState::Dragging { .. });
@@ -3924,7 +3981,9 @@ impl Render for EditorShell {
             let shown = if title.trim().is_empty() { "Untitled".to_string() } else { title.clone() };
             let font = Font { family: self.fonts.sans.clone(), weight: GpuiFontWeight::MEDIUM, ..Default::default() };
             let run = TextRun { len: shown.len(), font, color: ink, background_color: None, underline: None, strikethrough: None };
-            let shaped = window.text_system().shape_line(SharedString::from(shown), px(Grid::TEXT_LABEL), &[run], None);
+            let shaped = window
+                .text_system()
+                .shape_line(SharedString::from(shown), px(Grid::TEXT_LABEL * cx.text_scale_factor()), &[run], None);
             (shaped.width.as_f32() + Grid::U * 5.).clamp(Grid::U * 10., Grid::U * 70.)
         };
         let bar_state = BarState {
@@ -4081,39 +4140,46 @@ impl Render for EditorShell {
 
         // 7. Floating glass: the page counter, the selection bar, the figure sheet and the find bar.
         let (word_count, _) = self.document_counts;
-        let hud = self.render_hud(scale, current_page, word_count, cx);
         // The insets animate, and the stage anchor lags a resize by a frame: in Compact the HUD
         // ignores the insets entirely and centres on the (current) viewport, so even the first
         // frame after a shrink to phone width is already in place. Wider modes clamp to the
-        // viewport for the same reason.
+        // viewport for the same reason. And when the docked panels (opened by hand on a phone)
+        // leave no room for the pill, it hides rather than sliding under their glass.
         let (hud_left, hud_right) = if mode.bar_overflow() {
             (0., 0.)
         } else {
             let left = left_inset.min(viewport_w / 2.);
             (left, right_inset.min((viewport_w - left).max(0.)))
         };
-        let hud = div()
-            .absolute()
-            .bottom(px(Grid::U * 3.))
-            .left(px(hud_left))
-            .right(px(hud_right))
-            .flex()
-            .justify_center()
-            .child(hud);
+        let hud_room = viewport_w - left_target - right_target >= 240.;
+        let hud = if hud_room {
+            div()
+                .absolute()
+                .bottom(px(Grid::U * 3.))
+                .left(px(hud_left))
+                .right(px(hud_right))
+                .flex()
+                .justify_center()
+                .child(self.render_hud(scale, current_page, word_count, cx))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
 
         // `.selbar` sits a gap above the selection; where that would run under the bar or the find bar,
         // it sits a gap below instead, and grows from the side that faces the selection. Overlay
         // geometry reads the live viewport width and (in Compact) the inset targets, never the
         // lagging animated insets or the stage anchor: both trail a resize by a frame.
         let right_live = if mode.bar_overflow() { right_target } else { right_inset };
-        let find_w_live = find::FIND_W.min((viewport_w - Grid::FLOAT_GAP * 2.).max(Grid::U * 20.));
+        // The find bar fits the free desk between the panels, never under either of them.
+        let find_w_live = find::FIND_W.min((self.free_desk_w(viewport_w) - Grid::FLOAT_GAP * 2.).max(Grid::U * 20.));
         let find_rect = matches!(self.find, FindState::Open { .. }).then(|| {
             Bounds::new(
                 point(
                     px(viewport_w - right_live - Grid::FLOAT_GAP - find_w_live),
                     px(Grid::BAR_HEIGHT + Grid::FLOAT_GAP),
                 ),
-                size(px(find_w_live), px(find::FIND_H)),
+                size(px(find_w_live), px(self.find_h())),
             )
         });
         let selbar_at = (self.edit_target == EditTarget::Body && sel_start < sel_end && stage.size.width > px(0.))
@@ -4124,11 +4190,17 @@ impl Render for EditorShell {
                 } else {
                     self.doc_layout.pages.get(self.caret_page()).map_or(a.left(), |p| p.body_bounds.center().x)
                 };
+                // The bar's real size at this touch scale: buttons are the theme's scaled
+                // Small height, at least the scaled minimum target wide.
+                let sel_h = Grid::CONTROL_H * self.touch_scale + Grid::U * 2.;
+                let sel_w = 6. * Grid::CONTROL_H.max((Grid::MIN_TARGET * self.touch_scale).min(Grid::CONTROL_BAR_H))
+                    + 2. * 5.
+                    + Grid::U * 2.;
                 let x = (x - stage.left()).clamp(px(SELBAR_EDGE), (px(viewport_w) - px(SELBAR_EDGE)).max(px(SELBAR_EDGE)));
-                let left = x - px(SELBAR_W / 2.);
-                let above = a.top() - stage.top() - px(Grid::FLOAT_GAP + SELBAR_H);
+                let left = x - px(sel_w / 2.);
+                let above = a.top() - stage.top() - px(Grid::FLOAT_GAP + sel_h);
                 let clear = |top: Pixels| {
-                    let rect = Bounds::new(point(left, top), size(px(SELBAR_W), px(SELBAR_H)));
+                    let rect = Bounds::new(point(left, top), size(px(sel_w), px(sel_h)));
                     top >= px(Grid::BAR_HEIGHT + Grid::FLOAT_GAP) && find_rect.is_none_or(|f| !f.intersects(&rect))
                 };
                 // Above the selection, else below it, else below the find bar — the first spot
@@ -4164,11 +4236,14 @@ impl Render for EditorShell {
         };
 
         let figure_button = self.anchors.figure_button.get();
-        // Centred under its button, but never past either stage edge (a phone stage is narrower
-        // than the sheet's desktop width, which the sheet itself clamps to fit).
-        let sheet_right_limit = (px(viewport_w) - px(Grid::STAGING_W + Grid::FLOAT_GAP)).max(px(Grid::FLOAT_GAP));
-        let sheet_left = (figure_button.center().x - stage.left() - px(Grid::STAGING_W / 2.))
-            .max(px(Grid::FLOAT_GAP))
+        // Centred under its button, but never past either edge of the free desk between the
+        // docked panels (a phone desk is narrower than the sheet's desktop width, which the
+        // sheet itself also clamps to fit).
+        let (desk_left, free_w) = self.desk_edges(viewport_w);
+        let sheet_w_eff = Grid::STAGING_W.min((free_w - Grid::FLOAT_GAP * 2.).max(Grid::U * 20.));
+        let sheet_right_limit = (px(desk_left + free_w - sheet_w_eff - Grid::FLOAT_GAP)).max(px(desk_left + Grid::FLOAT_GAP));
+        let sheet_left = (figure_button.center().x - stage.left() - px(sheet_w_eff / 2.))
+            .max(px(desk_left + Grid::FLOAT_GAP))
             .min(sheet_right_limit);
         let mut staging = Presence::new(
             "image-staging-presence",
@@ -4187,13 +4262,24 @@ impl Render for EditorShell {
             });
         }
 
-        let find_bar = self.render_find_bar(cx).map(|bar| {
+        // The find bar grows from its top-right corner over the desk (Presence, like the
+        // selection bar and figure sheet) instead of teleporting in.
+        let mut find_presence = Presence::new(
+            "find-presence",
             div()
                 .absolute()
                 .top(px(Grid::BAR_HEIGHT + Grid::FLOAT_GAP))
-                .right(px(right_live + Grid::FLOAT_GAP))
-                .child(bar)
-        });
+                .right(px(right_live + Grid::FLOAT_GAP)),
+        )
+        .entering(pop_in(anchor(1., 0.)))
+        .exiting(pop_out(anchor(1., 0.)));
+        if matches!(self.find, FindState::Open { .. }) {
+            let bar = self.render_find_bar(cx).map(|b| b.into_any_element());
+            let bar = Rc::new(Cell::new(bar));
+            find_presence = find_presence.child("find-bar", move |_, _| {
+                bar.take().unwrap_or_else(|| div().into_any_element())
+            });
+        }
 
         // 8. The figure's flight onto the page and its landing pulse, painted over everything.
         let mint = palette(cx).mint;
@@ -4233,7 +4319,9 @@ impl Render for EditorShell {
             .overflow_hidden()
             .bg(theme_background)
             .font_family(self.fonts.sans.clone())
-            .text_size(px(Grid::TEXT_LABEL))
+            // Raw chrome text honours the OS text scale (widget labels typeset-scale already);
+            // at the default scale of 1.0 this is exactly Grid::TEXT_LABEL.
+            .text_size(px(Grid::TEXT_LABEL * cx.text_scale_factor()))
             .text_color(ink)
             // A held drag (the seam, a text selection) follows the pointer over the chrome too, which
             // keeps the shell from counting as hovered: the window hears its moves and its release.
@@ -4412,7 +4500,7 @@ impl Render for EditorShell {
             .child(bar)
             .child(hud)
             .child(selbar_presence)
-            .children(find_bar)
+            .child(find_presence)
             .child(staging)
             .children(overlay);
 
@@ -4475,6 +4563,7 @@ impl EditorShell {
                 }
             })
         }
+        let compact = self.layout_mode == LayoutMode::Compact;
         let pill = float_glass(div(), cx, Grid::MENU_RADIUS)
             .block_mouse_except_scroll()
             .id("page-counter")
@@ -4515,10 +4604,18 @@ impl EditorShell {
                     .whitespace_nowrap()
                     .child(format!("Page {} of {pages}", page + 1))
                     // Compact keeps the page count and drops the word count to fit. By mode, not
-                    // by the stage anchor, which lags a resize by a frame.
-                    .when(self.layout_mode != LayoutMode::Compact, |d| {
-                        d.child(div().mx(px(Grid::U * 2.)).size(px(3.)).rounded_full().bg(palette(cx).ink2_h()))
-                            .child(format!("{words} words"))
+                    // by the stage anchor, which lags a resize by a frame. The words slide in
+                    // afresh when the mode crosses back instead of teleporting.
+                    .when(!compact, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .child(div().mx(px(Grid::U * 2.)).size(px(3.)).rounded_full().bg(palette(cx).ink2_h()))
+                                .child(format!("{words} words"))
+                                .animate(SharedString::from("hud-words-in"))
+                                .add_effects(motion::overlap_in()),
+                        )
                     }),
             );
         // Right-clicking the pill offers every zoom preset, Fit first.

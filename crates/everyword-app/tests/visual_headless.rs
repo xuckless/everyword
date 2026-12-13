@@ -483,7 +483,8 @@ fn controls_never_overlap_or_leave_the_window(cx: &mut TestAppContext) {
         let holds = |a: &Rect, b: &Rect| a.x0 <= b.x0 + 0.5 && a.y0 <= b.y0 + 0.5 && a.x1 >= b.x1 - 0.5 && a.y1 >= b.y1 - 0.5;
         meet && !holds(a, b) && !holds(b, a)
     };
-    for width in [1360f32, 1100., 900., 390.] {
+    // Desktop widths, a phone portrait, a narrow phone, and a phone in landscape (short height).
+    for (width, height) in [(1360f32, 900f32), (1100., 900.), (900., 900.), (390., 700.), (320., 700.), (800., 400.)] {
         for (scene, setup) in SCENES {
             let mut shell_slot = None;
             let (_, vcx) = cx.add_window_view(|window, cx| {
@@ -492,7 +493,7 @@ fn controls_never_overlap_or_leave_the_window(cx: &mut TestAppContext) {
                 Root::new(shell, window, cx)
             });
             let shell = shell_slot.expect("editor opened");
-            vcx.simulate_resize(size(px(width), px(900.)));
+            vcx.simulate_resize(size(px(width), px(height)));
             vcx.update(|window, cx| {
                 shell.update(cx, |s, cx| {
                     s.set_caret_for_test(DocPos::at(0, 2), window, cx);
@@ -529,24 +530,43 @@ fn controls_never_overlap_or_leave_the_window(cx: &mut TestAppContext) {
                     "{width}px: the find's match raises the selection bar"
                 );
             }
-            if width == 390. {
+            if width < 760. {
                 // Phone width: the bar's overflow menu replaces the insert cluster, and the
                 // docked panels start shut behind their bar toggles (no inspector controls).
                 assert!(
                     controls.iter().any(|(name, _)| name.contains("More actions")),
-                    "390px {scene}: the compact bar shows its overflow menu"
+                    "{width}px {scene}: the compact bar shows its overflow menu"
                 );
                 assert!(
                     !controls.iter().any(|(name, _)| name.contains("Font size in points")),
-                    "390px {scene}: the inspector starts shut on a phone width"
+                    "{width}px {scene}: the inspector starts shut on a phone width"
                 );
             }
+            // Scroll containers' rects: content below a container's own bottom edge is
+            // clipped visually (a11y bounds are unclipped), so it cannot collide with
+            // anything outside — exempt container-relative below-fold rects from pair checks.
+            let scrolls: Vec<&Rect> = controls
+                .iter()
+                .filter(|(name, _)| name.starts_with("ScrollView"))
+                .map(|(_, r)| r)
+                .collect();
+            let below_fold = |r: &Rect| {
+                scrolls.iter().any(|s| {
+                    r.x0 >= s.x0 - 0.5 && r.x1 <= s.x1 + 0.5 && r.y0 >= s.y0 - 0.5 && r.y1 > s.y1 + 0.5
+                })
+            };
             for (i, (a_name, a)) in controls.iter().enumerate() {
                 assert!(
                     a.x0 >= -0.5 && a.x1 <= f64::from(width) + 0.5,
                     "{width}px {scene}: {a_name} {a:?} leaves the window"
                 );
+                // No vertical bound check: controls below the fold inside a scrolling panel
+                // legitimately carry bounds past the viewport (clipped visually, reachable
+                // by scrolling). Horizontal must always fit — our scroll views are vertical.
                 for (b_name, b) in &controls[i + 1..] {
+                    if below_fold(a) || below_fold(b) {
+                        continue;
+                    }
                     assert!(!partly(a, b), "{width}px {scene}: {a_name} {a:?} overlaps {b_name} {b:?}");
                 }
             }

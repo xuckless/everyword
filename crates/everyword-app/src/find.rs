@@ -38,16 +38,20 @@ pub(crate) fn new_field(id: &'static str, placeholder: &'static str, cx: &mut Ap
         TextField::new(id, cx)
             .placeholder(placeholder)
             .part(TextFieldPart::Field, move |s| {
-                s.rounded(px(Grid::CONTROL_RADIUS)).px(px(Grid::U * 2.)).h(px(Grid::CONTROL_H))
+                // Height AND min-height at the design size: the theme's touch-scaled min_h
+                // would grow the rows past the find bar's touch-scaled height budget.
+                s.rounded(px(Grid::CONTROL_RADIUS))
+                    .px(px(Grid::U * 2.))
+                    .h(px(Grid::CONTROL_H))
+                    .min_h(px(Grid::CONTROL_H))
             })
             .part(TextFieldPart::Input, move |s| s.text_size(px(Grid::TEXT_LABEL)))
     })
 }
 
-/// The find bar's width (`100u`) and height (two control rows, a unit around and between them): other
-/// floating glass keeps clear of it.
+/// The find bar's width (`100u`); its height follows the touch scale (see `EditorShell::find_h`):
+/// other floating glass keeps clear of it.
 pub(crate) const FIND_W: f32 = Grid::U * 100.;
-pub(crate) const FIND_H: f32 = Grid::CONTROL_H * 2. + Grid::U * 3.;
 
 impl EditorShell {
     pub(crate) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -158,6 +162,13 @@ impl EditorShell {
         ))
     }
 
+    /// The find bar's height: two control rows at the touch-scaled control height, a unit
+    /// around and between them. Fixed 28px rows would spill past a fixed height on touch
+    /// devices, where the bar's buttons scale up but the fields stay design-sized.
+    pub(crate) fn find_h(&self) -> f32 {
+        Grid::CONTROL_H * self.touch_scale * 2. + Grid::U * 3.
+    }
+
     /// Find and replace, on floating glass under the bar.
     pub(crate) fn render_find_bar(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let FindState::Open { matches, current } = &self.find else {
@@ -186,17 +197,17 @@ impl EditorShell {
                 }))
         }).collect();
         // (fields are built by `field_row` below, which carries each field's context menu)
-        // Never wider than the window: on a phone the full bar would run off the edge. The live
-        // viewport width, not the stage anchor (which lags a resize by a frame).
-        let stage_w = self.viewport_w;
-        let bar_w = if stage_w > 0. { FIND_W.min((stage_w - Grid::FLOAT_GAP * 2.).max(Grid::U * 20.)) } else { FIND_W };
+        // Never wider than the free desk between the panels: on a phone the full bar would run
+        // off the edge, and at medium widths it would slide under the navigator/inspector.
+        let free_w = self.free_desk_w(self.viewport_w);
+        let bar_w = if free_w > 0. { FIND_W.min((free_w - Grid::FLOAT_GAP * 2.).max(Grid::U * 20.)) } else { FIND_W };
         Some(
             float_glass(div(), cx, Grid::MENU_RADIUS)
                 .block_mouse_except_scroll()
                 .id("find-bar")
                 .aria_label("Find and replace")
                 .w(px(bar_w))
-                .h(px(FIND_H))
+                .h(px(self.find_h()))
                 .p(px(Grid::U))
                 .flex()
                 .flex_col()

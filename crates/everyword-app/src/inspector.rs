@@ -13,6 +13,7 @@ use parallax::gpui::{
     AnyElement, App, ClickEvent, Entity, Role, SharedString, Window, canvas, div, prelude::*, px,
 };
 use parallax::motion::{AnimateExt as _, Chain as _};
+use parallax::widgets::{ScrollView, ScrollbarMode, Scrollbars};
 
 use crate::icons::IconGlyph;
 use crate::motion::row_in;
@@ -566,6 +567,10 @@ pub fn render_image_staging_panel(
     let ImageStagingState::Staging { visual, width_pt, height_pt, align, budget, ref fit, .. } = *staging else {
         return div().into_any_element();
     };
+    // Short windows (landscape phones) get the compact sheet: flatter tiles, tighter gaps, no
+    // Width row — sized to fit under the bar without scrolling at ordinary phone heights.
+    let viewport_h = view.read(cx).viewport_h;
+    let short = viewport_h > 0. && viewport_h < 560.;
     let tiles = FIGURE_KINDS.map(|(kind, label)| {
         let on = kind == visual;
         let anchors = anchors.clone();
@@ -578,7 +583,7 @@ pub fn render_image_staging_panel(
             move |b, _, window, _| crate::editor::paint_vector_figure(b, kind, window),
         )
         .w_full()
-        .h(px(TILE_PAPER_H));
+        .h(px(if short { 24. } else { TILE_PAPER_H }));
         Tile::new(
             SharedString::from(format!("stage-kind-{label}")),
             label,
@@ -614,10 +619,11 @@ pub fn render_image_staging_panel(
         ),
     };
     let fits = matches!(fit, FitOutcome::Fits { .. });
-    // The sheet is `STAGING_W` wide on a desktop; on a phone it is the window minus its gaps
-    // (the live viewport width, not the stage anchor, which lags a resize by a frame).
-    let stage_w = view.read(cx).viewport_w;
-    let sheet_w = if stage_w > 0. { Grid::STAGING_W.min((stage_w - Grid::FLOAT_GAP * 2.).max(Grid::U * 20.)) } else { Grid::STAGING_W };
+    // The sheet is `STAGING_W` wide on a desktop; on a phone it is the free desk (between the
+    // docked panels) minus its gaps, so it never slides under the inspector's glass.
+    let shell = view.read(cx);
+    let free_w = shell.free_desk_w(shell.viewport_w);
+    let sheet_w = if free_w > 0. { Grid::STAGING_W.min((free_w - Grid::FLOAT_GAP * 2.).max(Grid::U * 20.)) } else { Grid::STAGING_W };
     let set_align = view.clone();
     let aligns = Seg::new(
         "stage-align",
@@ -634,17 +640,29 @@ pub fn render_image_staging_panel(
     .build(false);
     let resize = view.clone();
     let _ = window;
+    // A short window (landscape phone) caps the sheet below the bar and scrolls it, instead of
+    // clipping Cancel/Place past the window's bottom edge onto the HUD. On short windows the
+    // HUD's strip at the bottom is reserved too, so the sheet never paints over the pill.
+    let hud_reserve = if short { Grid::HUD_HEIGHT + Grid::U * 5. } else { 0. };
+    let sheet_max_h = viewport_h - 40. - Grid::BAR_HEIGHT - Grid::FLOAT_GAP * 2. - hud_reserve;
     float_glass(div(), cx, Grid::FLOAT_RADIUS)
         .block_mouse_except_scroll()
         .id("figure-sheet")
         .aria_label("Figure")
         .w(px(sheet_w))
+        .when(viewport_h > 0., |d| d.max_h(px(sheet_max_h.max(160.))))
         .on_mouse_down(parallax::gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
+            ScrollView::new("figure-sheet-scroll")
+                .size_full()
+                .track_scroll(&anchors.figure_scroll)
+                .scrollbar(Scrollbars::Mode(ScrollbarMode::Scrolling))
+                .accessibility_label("Figure options")
+                .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(Grid::INSPECTOR_ROW_GAP))
+                .gap(px(if short { Grid::U } else { Grid::INSPECTOR_ROW_GAP }))
                 .p(px(Grid::INSPECTOR_PAD))
                 .child(
                     div()
@@ -655,7 +673,7 @@ pub fn render_image_staging_panel(
                         .gap(px(Grid::INSPECTOR_ROW_GAP))
                         .children(tiles),
                 )
-                .child(row(cx, "Width", value(format!("{} × {} pt", width_pt.round(), height_pt.round()))))
+                .when(!short, |d| d.child(row(cx, "Width", value(format!("{} × {} pt", width_pt.round(), height_pt.round())))))
                 .child(Slider::new(
                     "stage-width",
                     "Figure width",
@@ -682,6 +700,7 @@ pub fn render_image_staging_panel(
                                 .disabled(!fits && !fits_a_page)
                                 .on_click(on_shell(&view, |this, window, cx| this.commit_staged_image_with_flight(window, cx))),
                         ),
+                ),
                 ),
         )
         .into_any_element()
