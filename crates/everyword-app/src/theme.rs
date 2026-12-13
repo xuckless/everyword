@@ -6,7 +6,7 @@
 
 use parallax::gpui::{
     App, BoxShadow, CornerShape, CustomMaterial, FontWeight, Global, Hsla, ShaderId, Styled, hsla,
-    point, px, rgb, transparent_black,
+    point, px, relative, rgb, transparent_black,
 };
 use parallax::motion::Timing;
 use parallax::platform::behaviour::Behaviour;
@@ -141,12 +141,59 @@ impl Grid {
     pub const MENU_MAX_H: f32 = 260.0;
     /// `@container (max-width: …)`: below this window width the bar shows icons without labels.
     pub const BAR_LABELS_MIN_W: f32 = 1120.0;
+    /// Below this window width the chrome is compact: both docked panels start shut (their bar
+    /// buttons still open them) and the bar's overflow menu replaces the insert cluster.
+    pub const COMPACT_MAX_W: f32 = 760.0;
+    /// The smallest window: the OS is never allowed to shrink the app to an invisible 0×0.
+    pub const WINDOW_MIN_W: f32 = 320.0;
+    pub const WINDOW_MIN_H: f32 = 420.0;
+    /// Control labels' line height, as a multiple of the font size. The widget ramp's 1.0 clips
+    /// descenders (the tail of a small `g`) inside fixed-height menu and option rows.
+    pub const TEXT_LINE_HEIGHT: f32 = 1.3;
     /// The navigator's page thumbnails keep `20px` of glass each side.
     pub const NAV_THUMB_INSET: f32 = 20.0;
 
     /// The client-side window frame (not part of the design, which lives inside a window).
     pub const CSD_INSET: f32 = 12.0;
     pub const WINDOW_RADIUS: f32 = 12.0;
+}
+
+/// The chrome's shape at a window width, as data: wide shows bar labels, medium shows icons only,
+/// compact collapses the insert cluster into one overflow dropdown and starts both docked panels
+/// shut (their bar buttons still open them by hand).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayoutMode {
+    Compact,
+    Medium,
+    #[default]
+    Wide,
+}
+
+impl LayoutMode {
+    pub fn from_width(width: f32) -> Self {
+        if width < Grid::COMPACT_MAX_W {
+            Self::Compact
+        } else if width < Grid::BAR_LABELS_MIN_W {
+            Self::Medium
+        } else {
+            Self::Wide
+        }
+    }
+
+    /// Bar labels (create actions read as words, not just icons).
+    pub fn labels(self) -> bool {
+        self == Self::Wide
+    }
+
+    /// The bar's insert/undo/export cluster collapses into a single overflow dropdown.
+    pub fn bar_overflow(self) -> bool {
+        self == Self::Compact
+    }
+
+    /// Docked panels open on entry: never on a phone-width window, where they would cover the page.
+    pub fn panels_open_by_default(self) -> bool {
+        self != Self::Compact
+    }
 }
 
 /// `design.veil`: controls on glass are white at these alphas, so they hold their step over desk and
@@ -504,7 +551,9 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
     let s = &mut theme.size;
     s.min_touch_target = px(Grid::MIN_TARGET);
     s.border_width = px(0.);
-    s.focus_ring_width = px(2.);
+    // One hairline, hugging the control (offset 0 below): a 2px ring floating 2px out read as a
+    // thick violet frame leaking onto neighbouring buttons.
+    s.focus_ring_width = px(1.);
     s.overlay_offset = px(Grid::FLOAT_GAP);
     s.overlay_margin = px(Grid::FLOAT_GAP);
     s.overlay_padding = px(Grid::U);
@@ -532,6 +581,13 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
     t.body.size = px(Grid::TEXT_LABEL);
     t.title.size = px(Grid::TEXT_LABEL);
     t.display.size = px(Grid::TEXT_LABEL);
+    // The ramp's control-label line height is exactly the font size, which clips descenders
+    // (a small `g`'s tail) in fixed-height rows; give every control role room to breathe.
+    for role in [&mut t.caption, &mut t.label_small, &mut t.label, &mut t.body_small, &mut t.body] {
+        role.line_height = Grid::TEXT_LINE_HEIGHT;
+    }
+    t.caption_small.line_height = Grid::TEXT_LINE_HEIGHT;
+    t.label_large.line_height = Grid::TEXT_LINE_HEIGHT;
 
     theme.shadow = ShadowTokens::elevations(theme.colors.shadow);
 
@@ -549,8 +605,8 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
     theme.parts.menu_open = MenuOpen::FromAnchor { start_scale: POPOVER_SCALE };
     theme.parts.stepper.enabled = false;
     theme.parts.pill.enabled = false;
-    theme.parts.ring.width = Some(px(2.));
-    theme.parts.ring.offset = px(2.);
+    theme.parts.ring.width = Some(px(1.));
+    theme.parts.ring.offset = px(0.);
 
     // Menus, popovers and sheets are floating glass; the segmented thumb is a veil that stretches as
     // it travels.
@@ -643,7 +699,11 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
         })
         .part_state(SelectPart::Trigger, State::Hovered, move |s| s.bg(well_hover))
         .part(SelectPart::Option, move |s| {
-            s.w_full().h(px(Grid::CONTROL_H)).px(px(Grid::U * 2.)).rounded(px(Grid::CONTROL_RADIUS))
+            s.w_full()
+                .h(px(Grid::CONTROL_H))
+                .px(px(Grid::U * 2.))
+                .rounded(px(Grid::CONTROL_RADIUS))
+                .line_height(relative(Grid::TEXT_LINE_HEIGHT))
         })
         .part_state(SelectPart::Option, State::Selected, move |s| s.bg(well_hover).text_color(ink))
         .part_state(SelectPart::Option, State::Checked, move |s| s.text_color(ink))
@@ -700,9 +760,15 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
                 .py(px(0.))
                 .min_h(px(Grid::CONTROL_H))
         })
-        .part(TextFieldPart::Input, move |s| s.text_size(px(Grid::TEXT_LABEL)))
+        .part(TextFieldPart::Input, move |s| {
+            s.text_size(px(Grid::TEXT_LABEL)).line_height(relative(Grid::TEXT_LINE_HEIGHT))
+        })
+        // A placeholder is a hint, but it must still read: ink-2, never the ramp's faint muted.
+        .part(TextFieldPart::Placeholder, move |s| s.text_color(ink_2))
         .part_state(TextFieldPart::Field, State::Hovered, move |s| s.bg(well_hover))
-        .part_state(TextFieldPart::Field, State::Focused, move |s| s.bg(well).border_color(violet));
+        // Focus is the 1px hairline ring hugging the field (parts.ring) plus this quiet ink-2
+        // border — not a second, thick violet frame floating over the neighbours.
+        .part_state(TextFieldPart::Field, State::Focused, move |s| s.bg(well).border_color(ink_2));
 
     theme.styles.checkbox = StyleSheet::default()
         .part(TogglePart::Indicator, move |s| s.rounded(px(Grid::INNER_RADIUS)).bg(thumb).border_0())
@@ -721,7 +787,11 @@ pub fn everyword_theme(behaviour: &Behaviour, appearance: Appearance) -> Theme {
     };
     theme.styles.menu = StyleSheet::default()
         .part(MenuPart::Surface, menu_surface)
-        .part(MenuPart::Item, move |s| s.rounded(px(Grid::CONTROL_RADIUS)).h(px(Grid::CONTROL_H)));
+        .part(MenuPart::Item, move |s| {
+            s.rounded(px(Grid::CONTROL_RADIUS))
+                .h(px(Grid::CONTROL_H))
+                .line_height(relative(Grid::TEXT_LINE_HEIGHT))
+        });
     theme.styles.popover = StyleSheet::default().part(PopoverPart::Surface, menu_surface);
 
     // `.toggle`: 34 × 20 with a 16px knob that stretches as it travels; off is the thumb veil, on the
@@ -801,5 +871,24 @@ mod tests {
         assert_eq!(Grid::BAR_PAD * 2. + Grid::CONTROL_BAR_H, Grid::BAR_HEIGHT);
         assert_eq!(Grid::CONTROL_RADIUS - 2., Grid::INNER_RADIUS);
         assert_eq!(Grid::SWITCH_H - Grid::SWITCH_KNOB, 4.);
+    }
+
+    #[test]
+    fn layout_modes_follow_the_window_width_table() {
+        // (width, mode, labels, bar overflow, panels open by default)
+        for (width, mode, labels, overflow, panels) in [
+            (320., LayoutMode::Compact, false, true, false),
+            (759., LayoutMode::Compact, false, true, false),
+            (760., LayoutMode::Medium, false, false, true),
+            (1119., LayoutMode::Medium, false, false, true),
+            (1120., LayoutMode::Wide, true, false, true),
+            (1920., LayoutMode::Wide, true, false, true),
+        ] {
+            let got = LayoutMode::from_width(width);
+            assert_eq!(got, mode, "{width}px mode");
+            assert_eq!(got.labels(), labels, "{width}px labels");
+            assert_eq!(got.bar_overflow(), overflow, "{width}px overflow");
+            assert_eq!(got.panels_open_by_default(), panels, "{width}px panels");
+        }
     }
 }

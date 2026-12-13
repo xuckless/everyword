@@ -1,6 +1,6 @@
 //! `design.motion`, 1:1: `CreatorStudio`'s curves and timings (exits shorter than entrances), and the
 //! moves the design's stylesheet and scripts make with them: menus that grow from their trigger,
-//! overlapping swaps, staggered rows, docked panels that slide, the inspector seam's rubber band, the
+//! overlapping swaps that swipe sideways, docked panels that slide, the inspector seam's rubber band, the
 //! save pulse and the staged figure's arc onto the page.
 
 use std::time::Duration;
@@ -28,19 +28,18 @@ pub const CLOSE_MS: u64 = 160;
 pub const MOVE_MS: u64 = 260;
 pub const PANEL_IN_MS: u64 = 280;
 pub const PANEL_OUT_MS: u64 = 224;
-/// Tab swaps: the old one leaves while the new one arrives.
+/// Tab swaps: the old one leaves while the new one sweeps in from the right.
 pub const OVERLAP_IN_MS: u64 = 240;
 pub const OVERLAP_OUT_MS: u64 = 190;
-/// How far a swap's panes drift (`ov-in` / `ov-out`: one unit).
-pub const OVERLAP_DRIFT: f32 = 4.0;
+/// How far a swap's panes travel sideways as they pass each other.
+pub const OVERLAP_DRIFT: f32 = 12.0;
 pub const HOVER_MS: u64 = 150;
 pub const PRESS_MS: u64 = 120;
 pub const PRESS_SCALE: f32 = 0.97;
 pub const POPOVER_SCALE: f32 = 0.95;
-/// List rows.
-pub const STAGGER_MS: u64 = 30;
-/// How far a list row rises as it arrives (`row-in`: one and a half units).
-pub const ROW_RISE: f32 = 6.0;
+/// How far a row swipes in from the left as it arrives. Every row moves together: a per-row
+/// stagger left the panel blank for a beat, then flashed rows in one by one.
+pub const ROW_SWIPE: f32 = 12.0;
 pub const KNOB_STRETCH: f32 = 0.12;
 /// Save dot, landed figure.
 pub const PULSE_MS: u64 = 700;
@@ -93,32 +92,33 @@ pub fn pop_out(anchor: Point<f32>) -> Effects {
         .add_effect(ScaleEffect { begin: 1.0, end: POPOVER_SCALE, alignment: anchor })
 }
 
-/// `.ov-in`: the new pane rises one unit into place as it fades in.
+/// The new pane swipes in from the right as it fades in (a left-to-right pass, not a rise).
 pub fn overlap_in() -> Effects {
     Effects::new()
         .fade_in()
         .duration(Duration::from_millis(OVERLAP_IN_MS))
         .curve(EASE_OUT)
-        .move_y(Some(px(OVERLAP_DRIFT)), Some(px(0.)))
+        .move_x(Some(px(OVERLAP_DRIFT)), Some(px(0.)))
 }
 
-/// `.ov-out`: the old pane drifts one unit up as it fades out.
+/// The old pane swipes out to the left as it fades away.
 pub fn overlap_out() -> Effects {
     Effects::new()
         .fade_out()
         .duration(Duration::from_millis(OVERLAP_OUT_MS))
         .curve(EASE_IN_OUT)
-        .move_y(Some(px(0.)), Some(px(-OVERLAP_DRIFT)))
+        .move_x(Some(px(0.)), Some(px(-OVERLAP_DRIFT)))
 }
 
-/// `row-in`: list row `index` arrives `STAGGER_MS` after the one above it.
-pub fn row_in(index: usize) -> Effects {
+/// A panel's rows swipe in together from the left — one shared motion for the whole panel, never
+/// a stagger: delayed rows left a turning menu blank, then flashed in one by one. The index is
+/// kept for call-site symmetry and deliberately unused.
+pub fn row_in(_index: usize) -> Effects {
     Effects::new()
         .fade_in()
-        .delay(Duration::from_millis(index as u64 * STAGGER_MS))
         .duration(Duration::from_millis(OPEN_MS))
         .curve(EASE_OUT)
-        .move_y(Some(px(ROW_RISE)), Some(px(0.)))
+        .move_x(Some(px(-ROW_SWIPE)), Some(px(0.)))
 }
 
 /// A docked panel sliding in from `from_x` (its own width, signed toward its window edge).

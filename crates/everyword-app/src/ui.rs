@@ -13,8 +13,8 @@ use std::rc::Rc;
 
 use parallax::gpui::{
     AnyElement, App, Bounds, ClickEvent, Div, ElementId, Hsla, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderOnce, Role, SharedString, Stateful, Window,
-    canvas, div, point, prelude::*, px, rgb,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderOnce, Role, SharedString, Stateful,
+    TouchEvent, TouchPhase, Window, canvas, div, point, prelude::*, px, rgb,
 };
 use parallax::motion::Presence;
 use parallax::widgets::{
@@ -191,6 +191,7 @@ pub fn pressable(
 ) -> Transitioned<Stateful<Div>> {
     let held = window.use_keyed_state(SharedString::from(format!("{id}-held")), cx, |_, _| false);
     let pressed = *held.read(cx) && !disabled;
+    let touch = held.clone();
     let set = move |to: bool| {
         let held = held.clone();
         move |_: &MouseUpEvent, _: &mut Window, cx: &mut App| held.update(cx, |h, cx| {
@@ -205,6 +206,17 @@ pub fn pressable(
         .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, w, cx| down(&MouseUpEvent::default(), w, cx))
         .on_mouse_up(MouseButton::Left, set(false))
         .on_mouse_up_out(MouseButton::Left, set(false))
+        // A finger reaches the mouse handlers only once it leaves the glass; answer it at once,
+        // while it is still down (and clear on cancel, so a stolen touch never sticks pressed).
+        .on_touch(move |event: &TouchEvent, _: &mut Window, cx| {
+            let to = matches!(event.phase, TouchPhase::Started);
+            if to || matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                touch.update(cx, |h, cx| {
+                    *h = to && !disabled;
+                    cx.notify();
+                });
+            }
+        })
         .map(layout)
         .scale(if pressed { PRESS_SCALE } else { 1.0 })
         .child(child)
@@ -414,18 +426,25 @@ impl RenderOnce for Slider {
         let knob = Grid::SLIDER_KNOB;
         let pal = palette(cx);
         let (ink, ink_2): (Hsla, Hsla) = (pal.ink_h(), pal.ink2_h());
+        // A full control height of hit area (a finger needs more than the 20px rail box).
+        let hit_h = Grid::CONTROL_H;
         let rail = |w: parallax::gpui::DefiniteLength, color: Hsla| {
             div()
                 .absolute()
                 .left_0()
-                .top(px((Grid::U * 5. - Grid::SLIDER_TRACK) / 2.))
+                .top(px((hit_h - Grid::SLIDER_TRACK) / 2.))
                 .h(px(Grid::SLIDER_TRACK))
                 .w(w)
                 .rounded(px(Grid::SLIDER_TRACK))
                 .bg(color)
         };
-        let (on_down, on_drag, on_key) = (self.on_change.clone(), self.on_change.clone(), self.on_change);
-        let (down_state, paint_state) = (state.clone(), state.clone());
+        let (on_down, on_drag, on_key, on_touch_value) = (
+            self.on_change.clone(),
+            self.on_change.clone(),
+            self.on_change.clone(),
+            self.on_change,
+        );
+        let (down_state, paint_state, touch_state) = (state.clone(), state.clone(), state.clone());
         let value = self.value;
         div()
             .id(self.id.clone())
@@ -433,7 +452,7 @@ impl RenderOnce for Slider {
             .aria_label(self.label)
             .track_focus(&focus)
             .relative()
-            .h(px(Grid::U * 5.))
+            .h(px(hit_h))
             .mx(px(knob / 2.))
             .cursor_pointer()
             .on_key_down(move |e: &KeyDownEvent, w, cx| {
@@ -452,6 +471,25 @@ impl RenderOnce for Slider {
                 });
                 on_down(at(e.position.x, b), w, cx);
             })
+            // Touch drags the same way, phase by phase; a cancelled touch commits nothing more.
+            .on_touch(move |e: &TouchEvent, w, cx| {
+                let Some(b) = touch_state.read(cx).bounds else { return };
+                match e.phase {
+                    TouchPhase::Started | TouchPhase::Moved => {
+                        touch_state.update(cx, |s, cx| {
+                            s.hold = Hold::Held;
+                            cx.notify();
+                        });
+                        on_touch_value(at(e.position.x, b), w, cx);
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        touch_state.update(cx, |s, cx| {
+                            s.hold = Hold::Free;
+                            cx.notify();
+                        });
+                    }
+                }
+            })
             .child(rail(parallax::gpui::relative(1.), pal.veil(Veil::THUMB)))
             .child(rail(parallax::gpui::relative(f), ink_2))
             .child(
@@ -459,7 +497,7 @@ impl RenderOnce for Slider {
                 div()
                     .id(SharedString::from(format!("{}-knob", self.id)))
                     .absolute()
-                    .top(px((Grid::U * 5. - knob) / 2.))
+                    .top(px((hit_h - knob) / 2.))
                     .left(parallax::gpui::relative(f))
                     .ml(px(-knob / 2.))
                     .size(px(knob))
@@ -581,7 +619,10 @@ impl RenderOnce for Swatches {
                         )
                     })
                     .on_click(move |_, w, cx| pick(color, w, cx));
-                pressable(id, false, well, |d| d, window, cx)
+                // The well stays 20px; its hit box is the 24px minimum target, centred.
+                pressable(id, false, well, |d| {
+                    d.min_w(px(Grid::MIN_TARGET)).min_h(px(Grid::MIN_TARGET)).items_center().justify_center()
+                }, window, cx)
             })
             .collect();
         div()

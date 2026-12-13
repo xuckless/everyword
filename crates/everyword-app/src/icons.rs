@@ -36,6 +36,8 @@ pub enum IconGlyph {
     Fit,
     Previous,
     Next,
+    /// The compact bar's single overflow dropdown.
+    More,
 }
 
 impl IconGlyph {
@@ -69,6 +71,7 @@ impl IconGlyph {
             Self::Fit => "scan",
             Self::Previous => "arrow-up",
             Self::Next => "arrow-down",
+            Self::More => "ellipsis",
         }
     }
 }
