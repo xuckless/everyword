@@ -600,7 +600,7 @@ fn checklist_enter_splits_and_ctrl_enter_toggles(cx: &mut TestAppContext) {
         vcx.update(|_, cx| {
             got = shell.read_with(cx, |s, _| match &s.document().blocks[1].kind {
                 BlockKind::Checklist(list) => list.items.iter().map(|i| (i.text.clone(), i.done)).collect(),
-                other => panic!("expected checklist block, found {other:?}"),
+                _ => Vec::new(), // wrong kind: the assert_eq below reports the diff
             });
         });
         got

@@ -2355,7 +2355,7 @@ mod tests {
         assert_eq!(doc.blocks[1].plain_text(), "alpha\nbeta");
 
         // Toggle by item index.
-        assert_eq!(doc.toggle_checklist_item(id, 1)?, true);
+        assert!(doc.toggle_checklist_item(id, 1)?);
 
         // Enter inside "beta" (joined offset 8 = local 2) splits it; the tail is unticked.
         let caret = doc.split_checklist_at(DocPos::at(1, 8))?;
