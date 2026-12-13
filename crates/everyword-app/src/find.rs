@@ -169,12 +169,16 @@ impl EditorShell {
                 }))
         });
         let field = |field: &Entity<TextField>| div().flex_1().min_w_0().child(field.clone());
+        // Never wider than the window: on a phone the full bar would run off the edge. The live
+        // viewport width, not the stage anchor (which lags a resize by a frame).
+        let stage_w = self.viewport_w;
+        let bar_w = if stage_w > 0. { FIND_W.min((stage_w - Grid::FLOAT_GAP * 2.).max(Grid::U * 20.)) } else { FIND_W };
         Some(
             float_glass(div(), cx, Grid::MENU_RADIUS)
                 .block_mouse_except_scroll()
                 .id("find-bar")
                 .aria_label("Find and replace")
-                .w(px(FIND_W))
+                .w(px(bar_w))
                 .h(px(FIND_H))
                 .p(px(Grid::U))
                 .flex()

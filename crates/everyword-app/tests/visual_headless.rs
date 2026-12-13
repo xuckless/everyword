@@ -483,7 +483,7 @@ fn controls_never_overlap_or_leave_the_window(cx: &mut TestAppContext) {
         let holds = |a: &Rect, b: &Rect| a.x0 <= b.x0 + 0.5 && a.y0 <= b.y0 + 0.5 && a.x1 >= b.x1 - 0.5 && a.y1 >= b.y1 - 0.5;
         meet && !holds(a, b) && !holds(b, a)
     };
-    for width in [1360f32, 1100., 900.] {
+    for width in [1360f32, 1100., 900., 390.] {
         for (scene, setup) in SCENES {
             let mut shell_slot = None;
             let (_, vcx) = cx.add_window_view(|window, cx| {
@@ -527,6 +527,18 @@ fn controls_never_overlap_or_leave_the_window(cx: &mut TestAppContext) {
                 assert!(
                     controls.iter().any(|(name, _)| name.contains("Text format")),
                     "{width}px: the find's match raises the selection bar"
+                );
+            }
+            if width == 390. {
+                // Phone width: the bar's overflow menu replaces the insert cluster, and the
+                // docked panels start shut behind their bar toggles (no inspector controls).
+                assert!(
+                    controls.iter().any(|(name, _)| name.contains("More actions")),
+                    "390px {scene}: the compact bar shows its overflow menu"
+                );
+                assert!(
+                    !controls.iter().any(|(name, _)| name.contains("Font size in points")),
+                    "390px {scene}: the inspector starts shut on a phone width"
                 );
             }
             for (i, (a_name, a)) in controls.iter().enumerate() {

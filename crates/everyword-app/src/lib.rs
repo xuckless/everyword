@@ -29,9 +29,9 @@ use parallax::gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Corners, Decorations, Entity,
     EntityInputHandler, FocusHandle, Focusable, Font, FontWeight as GpuiFontWeight, Hsla, KeyBinding,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollHandle, SharedString, Subscription, TextRun, TitlebarOptions, UTF16Selection, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowOptions,
-    canvas, div, point, prelude::*, px, rgb, size,
+    ScrollHandle, SharedString, Subscription, TextRun, TitlebarOptions, TouchEvent, TouchPhase,
+    UTF16Selection, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowDecorations, WindowOptions, canvas, div, point, prelude::*, px, rgb, size,
 };
 use parallax::motion::implicit::Phase;
 use parallax::motion::{AnimateExt as _, Chain as _, Implicit, ImplicitExt as _, Presence};
@@ -50,8 +50,8 @@ use crate::motion::{
     timing,
 };
 use crate::theme::{
-    ChromeAppearance, ChromeColors, GlassEdge, Grid, LaunchBehaviour, Veil, continuous, everyword_theme,
-    float_glass, glass, palette, register_shaders,
+    ChromeAppearance, ChromeColors, GlassEdge, Grid, LaunchBehaviour, LayoutMode, Veil, continuous,
+    everyword_theme, float_glass, glass, palette, register_shaders,
 };
 use crate::ui::{Btn, Kind, Seg, anchor, pressable};
 
@@ -330,6 +330,11 @@ pub struct EditorShell {
     pub inspector: Dock<InspectorMode>,
     pub format_tab: FormatTab,
     pub navigator: Dock<NavTab>,
+    /// The chrome shape at the last seen window width; crossing into Compact shuts both panels.
+    layout_mode: LayoutMode,
+    /// The window width at the last render, in px. Overlay geometry reads this — never the stage
+    /// anchor, which lags a resize by a frame and would place the first frame off-window.
+    viewport_w: f32,
     pub inspector_width: f32,
     inspector_width_anim: Implicit<f32>,
     seam_state: InspectorSeamState,
@@ -492,10 +497,19 @@ impl EditorShell {
                         .h(px(Grid::CONTROL_BAR_H))
                 })
                 .part_state(TextFieldPart::Field, State::Hovered, move |s| s.bg(well))
+                // Focus reads through the field's quiet well and ink-2 border (the theme's 1px
+                // ring hugs it); a violet border here doubled the ring into a thick frame.
                 .part_state(TextFieldPart::Field, State::Focused, move |s| {
-                    s.bg(well).border_color(pal.violet_h())
+                    s.bg(well).border_color(pal.ink2_h())
                 })
                 .part(TextFieldPart::Input, |s| {
+                    s.text_size(px(Grid::TEXT_LABEL))
+                        .font_weight(GpuiFontWeight::MEDIUM)
+                        .text_color(pal.ink_h())
+                })
+                // The name at rest — "Untitled" while empty — is the document's own title,
+                // not a hint: full ink, never the placeholder's dimmed colour.
+                .part(TextFieldPart::Placeholder, |s| {
                     s.text_size(px(Grid::TEXT_LABEL))
                         .font_weight(GpuiFontWeight::MEDIUM)
                         .text_color(pal.ink_h())
@@ -915,14 +929,19 @@ impl EditorShell {
             InspectorContent { owner: owner.downgrade(), scroll: ScrollHandle::new() }
         });
 
+        // A phone-width first frame starts with both panels shut behind their bar buttons.
+        let initial_mode = LayoutMode::from_width(window.viewport_size().width.as_f32());
+        let panels_open = initial_mode.panels_open_by_default();
         let mut shell = Self {
             document_counts: document.word_and_char_count(),
             document,
             history: EditHistory::new(120),
             save_state: SaveState::Saved { revision: 1 },
-            inspector: Dock::Open(InspectorMode::Format),
+            inspector: if panels_open { Dock::Open(InspectorMode::Format) } else { Dock::Shut(InspectorMode::Format) },
             format_tab: FormatTab::Style,
-            navigator: Dock::Open(NavTab::Pages),
+            navigator: if panels_open { Dock::Open(NavTab::Pages) } else { Dock::Shut(NavTab::Pages) },
+            layout_mode: initial_mode,
+            viewport_w: window.viewport_size().width.as_f32(),
             inspector_width: Grid::INSPECTOR_DEFAULT_W,
             inspector_width_anim: Implicit::new(Grid::INSPECTOR_DEFAULT_W),
             seam_state: InspectorSeamState::Idle,
@@ -1290,6 +1309,20 @@ impl EditorShell {
         self.sync_selected_style_and_widgets(window, cx);
     }
 
+    /// One layout transition, applied on width change: entering Compact shuts both docked panels
+    /// (their bar toggles still open them by hand); leaving it changes nothing by itself. Staying
+    /// in the same mode is a no-op, so a panel the user opened on a phone stays open while resizing.
+    fn apply_layout_transition(&mut self, mode: LayoutMode) {
+        if mode == self.layout_mode {
+            return;
+        }
+        self.layout_mode = mode;
+        if !mode.panels_open_by_default() {
+            self.navigator = Dock::Shut(self.navigator.view());
+            self.inspector = Dock::Shut(self.inspector.view());
+        }
+    }
+
     fn band_text(&self, slot: BandSlot) -> &str {
         let hf = &self.document.header_footer;
         match slot {
@@ -1465,15 +1498,32 @@ impl EditorShell {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
+        self.handle_canvas_point_down(event.position, event.click_count, event.modifiers.shift, window, cx);
+    }
+
+    /// A touch tap places the caret exactly where a click does (one click, no shift), but does
+    /// not stop propagation: the finger's drag must still scroll the canvas.
+    fn handle_canvas_touch_down(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.handle_canvas_point_down(position, 1, false, window, cx);
+    }
+
+    fn handle_canvas_point_down(
+        &mut self,
+        position: Point<Pixels>,
+        click_count: usize,
+        extend_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.history.seal();
         window.focus(&self.doc_focus, cx);
 
         // 1. Check if click landed in a 3-column Header or Footer cell on any page
         self.marked_range = None;
-        if let Some((page_idx, slot)) = self.doc_layout.band_slot_for_point(event.position) {
+        if let Some((page_idx, slot)) = self.doc_layout.band_slot_for_point(position) {
             self.edit_target = EditTarget::Band { page_idx, slot };
             // The caret lands where the click fell in the cell, not always at its end.
-            self.band_caret = self.band_offset_for_point(page_idx, slot, event.position, window);
+            self.band_caret = self.band_offset_for_point(page_idx, slot, position, window);
             self.is_dragging = false;
 
             cx.notify();
@@ -1482,12 +1532,12 @@ impl EditorShell {
 
         // 2. Otherwise map seamlessly onto the continuous body layout
         self.edit_target = EditTarget::Body;
-        let pos = self.doc_layout.pos_for_point(event.position);
+        let pos = self.doc_layout.pos_for_point(position);
         self.pending_format = None;
         self.preferred_x = None;
 
 
-        if event.click_count >= 3 {
+        if click_count >= 3 {
             let text = self
                 .document
                 .blocks
@@ -1497,7 +1547,7 @@ impl EditorShell {
             self.sel_anchor = DocPos::cell(pos.block_idx, pos.cell_idx, 0);
             self.sel_head = DocPos::cell(pos.block_idx, pos.cell_idx, text.len());
             self.is_dragging = false;
-        } else if event.click_count == 2 {
+        } else if click_count == 2 {
             let text = self
                 .document
                 .blocks
@@ -1508,7 +1558,7 @@ impl EditorShell {
             self.sel_anchor = DocPos::cell(pos.block_idx, pos.cell_idx, range.start);
             self.sel_head = DocPos::cell(pos.block_idx, pos.cell_idx, range.end);
             self.is_dragging = false;
-        } else if event.modifiers.shift {
+        } else if extend_selection {
             self.sel_head = pos;
             self.is_dragging = true;
         } else {
@@ -2876,6 +2926,8 @@ impl Render for InspectorContent {
 struct BarState {
     /// Wide enough for the bar's labels (`@container (max-width: 1120px)` hides them).
     labels: bool,
+    /// Phone width: the insert cluster, undo/redo and export live in one overflow dropdown.
+    overflow: bool,
     navigator_open: bool,
     inspector: Option<InspectorMode>,
     staging_open: bool,
@@ -2957,6 +3009,7 @@ const SELBAR_EDGE: f32 = 110.;
 impl EditorShell {
     fn render_bar(&self, state: &BarState, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let labels = state.labels;
+        let overflow = state.overflow;
         let (status_hex, status_label) = state.status;
         let view = cx.entity();
         let close: Activate = Rc::new(move |window, cx| {
@@ -3101,10 +3154,12 @@ impl EditorShell {
             .flex_none()
             .items_center()
             .gap(px(2.))
-            .child(insert(text, cx))
-            .child(insert(table, cx))
-            .child(figure)
-            .children(rest.into_iter().map(|i| insert(i, cx)));
+            .when(!overflow, |d| {
+                d.child(insert(text, cx))
+                    .child(insert(table, cx))
+                    .child(figure)
+                    .children(rest.into_iter().map(|i| insert(i, cx)))
+            });
 
         let view = cx.entity();
         let export = DropdownMenu::new("bar-export")
@@ -3117,6 +3172,52 @@ impl EditorShell {
                     view.update(cx, |this, cx| this.export(export(), window, cx));
                 })
             }));
+        // Compact bar: everything that does not fit, behind one ellipsis. The same actions, by
+        // the same data tables (`INSERTS`, `EXPORTS`), read as menu rows instead of buttons.
+        let overflow_menu = {
+            let mut items: Vec<MenuItem> = Vec::new();
+            for (_, _, title, _, run) in INSERTS {
+                let v = view.clone();
+                items.push(MenuItem::new(title).on_select(move |window, cx| {
+                    v.update(cx, |this, cx| run(this, window, cx));
+                }));
+            }
+            let v = view.clone();
+            items.push(MenuItem::new("Stage a figure").on_select(move |window, cx| {
+                v.update(cx, |this, cx| {
+                    if matches!(this.image_staging, ImageStagingState::Staging { .. }) {
+                        this.dispatch_image_staging(ImageStagingEvent::Cancel, window, cx);
+                    } else {
+                        this.stage_figure(ImageVisualKind::CircuitSchematic, window, cx);
+                    }
+                });
+            }));
+            let v = view.clone();
+            items.push(MenuItem::new("Undo").on_select(move |window, cx| {
+                v.update(cx, |this, cx| this.step_history(true, window, cx));
+            }));
+            let v = view.clone();
+            items.push(MenuItem::new("Redo").on_select(move |window, cx| {
+                v.update(cx, |this, cx| this.step_history(false, window, cx));
+            }));
+            for (label, export) in EXPORTS {
+                let v = view.clone();
+                items.push(MenuItem::new(format!("Export: {label}")).on_select(move |window, cx| {
+                    v.update(cx, |this, cx| this.export(export(), window, cx));
+                }));
+            }
+            DropdownMenu::new("bar-overflow")
+                .anchor(parallax::gpui::Anchor::TopRight)
+                .trigger(
+                    Btn::new("bar-overflow-button", Kind::Ghost)
+                        .bar()
+                        .icon(IconGlyph::More)
+                        .title("More actions")
+                        .into_button(),
+                )
+                .accessibility_label("More actions")
+                .items(items)
+        };
         let (v_mode, v_close) = (view.clone(), view.clone());
         let modes = Seg::new(
             "bar-inspector",
@@ -3151,28 +3252,32 @@ impl EditorShell {
             .justify_end()
             .gap(px(Grid::U))
             .child(drag_area("bar-drag-end"))
-            .child(
-                Btn::new("bar-undo", Kind::Ghost)
-                    .bar()
-                    .icon(IconGlyph::Undo)
-                    .title("Undo")
-                    .disabled(!state.can_undo)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.step_history(true, window, cx))),
-            )
-            .child(
-                Btn::new("bar-redo", Kind::Ghost)
-                    .bar()
-                    .icon(IconGlyph::Redo)
-                    .title("Redo")
-                    .disabled(!state.can_redo)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.step_history(false, window, cx))),
-            )
-            .child(export)
+            .when(!overflow, |d| {
+                d.child(
+                    Btn::new("bar-undo", Kind::Ghost)
+                        .bar()
+                        .icon(IconGlyph::Undo)
+                        .title("Undo")
+                        .disabled(!state.can_undo)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.step_history(true, window, cx))),
+                )
+                .child(
+                    Btn::new("bar-redo", Kind::Ghost)
+                        .bar()
+                        .icon(IconGlyph::Redo)
+                        .title("Redo")
+                        .disabled(!state.can_redo)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.step_history(false, window, cx))),
+                )
+                .child(export)
+            })
+            .when(overflow, |d| d.child(overflow_menu))
             .child(div().ml(px(Grid::U)).child(modes));
 
         // Hairlines flank the insert cluster so the bar reads as three groups (document, insert,
-        // window/inspector) instead of one run of buttons.
+        // window/inspector) instead of one run of buttons. No cluster, no hairlines.
         let divider = || div().flex_none().w(px(1.)).h(px(16.)).bg(palette(cx).veil(Veil::THUMB));
+        let (divider_a, divider_b) = (divider(), divider());
         // Chrome over the desk takes the pointer (the canvas under it never shows its I-beam or takes a
         // click here); the wheel still scrolls the canvas that runs under the bar.
         glass(div(), cx, palette(cx).chrome_glass, GlassEdge::Bottom)
@@ -3183,15 +3288,15 @@ impl EditorShell {
             .items_center()
             .gap(px(Grid::U * 3.))
             .child(left)
-            .child(divider())
+            .when(!overflow, |d| d.child(divider_a))
             .child(mid)
-            .child(divider())
+            .when(!overflow, |d| d.child(divider_b))
             .child(right)
             .into_any_element()
     }
 
     /// `Navigator`: page thumbnails or the outline, on docked glass at the left.
-    fn render_navigator(&self, tab: NavTab, current_page: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_navigator(&self, tab: NavTab, current_page: usize, nav_w: f32, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity();
         let v_tab = view.clone();
         let tabs = Seg::new(
@@ -3223,7 +3328,7 @@ impl EditorShell {
             let view = view.clone();
             let rows: Vec<AnyElement> = match tab {
                 NavTab::Pages => (0..layout.page_count())
-                    .map(|page| page_thumb(page, page == current_page, layout.clone(), view.clone(), window, cx))
+                    .map(|page| page_thumb(page, page == current_page, nav_w, layout.clone(), view.clone(), window, cx))
                     .collect(),
                 NavTab::Outline => outline
                     .iter()
@@ -3237,7 +3342,7 @@ impl EditorShell {
             .occlude()
             .id("navigator")
             .aria_label("Navigator")
-            .w(px(Grid::NAV_W))
+            .w(px(nav_w))
             .h_full()
             .flex()
             .flex_col()
@@ -3281,6 +3386,7 @@ impl EditorShell {
 fn page_thumb(
     page: usize,
     on: bool,
+    nav_w: f32,
     layout: Rc<DocumentLayout>,
     view: Entity<EditorShell>,
     window: &mut Window,
@@ -3289,7 +3395,7 @@ fn page_thumb(
     let Some(sheet) = layout.pages.get(page).map(|p| p.sheet_bounds) else {
         return div().into_any_element();
     };
-    let thumb_w = Grid::NAV_W - Grid::NAV_THUMB_INSET * 2.;
+    let thumb_w = (nav_w - Grid::NAV_THUMB_INSET * 2.).max(Grid::U * 10.);
     let k = thumb_w / sheet.size.width.as_f32().max(1.);
     let thumb_h = sheet.size.height.as_f32() * k;
     let ring = 2. + 1.5;
@@ -3453,16 +3559,25 @@ impl Render for EditorShell {
 
         // 2. The desk the docked glass leaves: the inspector's width follows the seam 1:1 while held and
         //    moves (260ms) otherwise; the page re-centres with it, and Fit grows the page to fill it.
+        //    The layout mode follows the window width; crossing into Compact shuts the panels and
+        //    caps their widths so a phone keeps most of its desk for the page.
+        let viewport_w = window.viewport_size().width.as_f32() - csd_inset.as_f32() * 2.;
+        self.viewport_w = viewport_w;
+        let mode = LayoutMode::from_width(viewport_w);
+        self.apply_layout_transition(mode);
         let seam_held = matches!(self.seam_state, InspectorSeamState::Dragging { .. });
+        let inspector_cap = if mode.bar_overflow() { (viewport_w * 0.85).max(Grid::INSPECTOR_MIN_W) } else { f32::MAX };
+        let inspector_target_w = self.inspector_width.min(inspector_cap);
         let shown_inspector_w = if seam_held {
-            self.inspector_width
+            inspector_target_w
         } else {
-            self.inspector_width_anim.animate(self.inspector_width, move_transition(), window, cx)
+            self.inspector_width_anim.animate(inspector_target_w, move_transition(), window, cx)
         };
+        let nav_w = if mode.bar_overflow() { Grid::NAV_W.min((viewport_w * 0.6).max(Grid::U * 30.)) } else { Grid::NAV_W };
         let nav_tab = self.navigator.shown();
         let inspector_mode = self.inspector.shown();
-        let left_target = if nav_tab.is_some() { Grid::NAV_W } else { 0. };
-        let right_target = if inspector_mode.is_some() { self.inspector_width } else { 0. };
+        let left_target = if nav_tab.is_some() { nav_w } else { 0. };
+        let right_target = if inspector_mode.is_some() { inspector_target_w } else { 0. };
         let left_inset = window.animated("canvas-left-inset", left_target, move_transition(), cx);
         let right_inset = if seam_held {
             right_target
@@ -3577,13 +3692,17 @@ impl Render for EditorShell {
         // 5. The bar: a cached view of its own.
         let title = self.document.title.clone();
         let title_w = {
+            // An empty title shows the "Untitled" placeholder: measure what is actually drawn,
+            // or the name squeezes into the 40px minimum and truncates to "Unt…".
+            let shown = if title.trim().is_empty() { "Untitled".to_string() } else { title.clone() };
             let font = Font { family: self.fonts.sans.clone(), weight: GpuiFontWeight::MEDIUM, ..Default::default() };
-            let run = TextRun { len: title.len(), font, color: ink, background_color: None, underline: None, strikethrough: None };
-            let shaped = window.text_system().shape_line(SharedString::from(title.clone()), px(Grid::TEXT_LABEL), &[run], None);
+            let run = TextRun { len: shown.len(), font, color: ink, background_color: None, underline: None, strikethrough: None };
+            let shaped = window.text_system().shape_line(SharedString::from(shown), px(Grid::TEXT_LABEL), &[run], None);
             (shaped.width.as_f32() + Grid::U * 5.).clamp(Grid::U * 10., Grid::U * 70.)
         };
         let bar_state = BarState {
-            labels: stage_w >= Grid::BAR_LABELS_MIN_W,
+            labels: mode.labels(),
+            overflow: mode.bar_overflow(),
             navigator_open: nav_tab.is_some(),
             inspector: inspector_mode,
             staging_open,
@@ -3611,10 +3730,10 @@ impl Render for EditorShell {
             "navigator-presence",
             div().absolute().top(px(Grid::BAR_HEIGHT)).bottom_0().left_0(),
         )
-        .entering(panel_in(-Grid::NAV_W))
-        .exiting(panel_out(-Grid::NAV_W));
+        .entering(panel_in(-nav_w))
+        .exiting(panel_out(-nav_w));
         if let Some(tab) = nav_tab {
-            let nav = self.render_navigator(tab, current_page, cx);
+            let nav = self.render_navigator(tab, current_page, nav_w, cx);
             let nav = Rc::new(Cell::new(Some(nav)));
             navigator = navigator.child("navigator", move |_, _| nav.take().unwrap_or_else(|| div().into_any_element()));
         }
@@ -3642,6 +3761,7 @@ impl Render for EditorShell {
                     .read(cx)
                     .clone();
                 let v_key = view.clone();
+                let v_touch = v_down.clone();
                 let seam = div()
                     .id("inspector-resize-seam")
                     .role(parallax::gpui::Role::Splitter)
@@ -3672,6 +3792,31 @@ impl Render for EditorShell {
                                 start_x: event.position.x.as_f32(),
                                 start_width: s.inspector_width,
                             };
+                            cx.notify();
+                        });
+                    })
+                    // A finger drags the seam too: down starts, moves follow 1:1 (rubber past the
+                    // limits), up or cancel settles. The shell's own touch handler catches moves
+                    // that travel off the 8px grip.
+                    .on_touch(move |event: &TouchEvent, _, cx| {
+                        v_touch.update(cx, |s, cx| {
+                            match event.phase {
+                                TouchPhase::Started => {
+                                    s.seam_state = InspectorSeamState::Dragging {
+                                        start_x: event.position.x.as_f32(),
+                                        start_width: s.inspector_width,
+                                    };
+                                }
+                                TouchPhase::Moved => {
+                                    if let InspectorSeamState::Dragging { start_x, start_width } = s.seam_state {
+                                        let raw_w = start_width + (start_x - event.position.x.as_f32());
+                                        let banded = rubber(raw_w, Grid::INSPECTOR_MIN_W, Grid::INSPECTOR_MAX_W);
+                                        s.inspector_width = banded;
+                                        s.inspector_width_anim = Implicit::new(banded);
+                                    }
+                                }
+                                TouchPhase::Ended | TouchPhase::Cancelled => s.release_drag(cx),
+                            }
                             cx.notify();
                         });
                     })
@@ -3708,21 +3853,38 @@ impl Render for EditorShell {
         // 7. Floating glass: the page counter, the selection bar, the figure sheet and the find bar.
         let (word_count, _) = self.document_counts;
         let hud = self.render_hud(scale, current_page, word_count, cx);
+        // The insets animate, and the stage anchor lags a resize by a frame: in Compact the HUD
+        // ignores the insets entirely and centres on the (current) viewport, so even the first
+        // frame after a shrink to phone width is already in place. Wider modes clamp to the
+        // viewport for the same reason.
+        let (hud_left, hud_right) = if mode.bar_overflow() {
+            (0., 0.)
+        } else {
+            let left = left_inset.min(viewport_w / 2.);
+            (left, right_inset.min((viewport_w - left).max(0.)))
+        };
         let hud = div()
             .absolute()
             .bottom(px(Grid::U * 3.))
-            .left(px(left_inset))
-            .right(px(right_inset))
+            .left(px(hud_left))
+            .right(px(hud_right))
             .flex()
             .justify_center()
             .child(hud);
 
         // `.selbar` sits a gap above the selection; where that would run under the bar or the find bar,
-        // it sits a gap below instead, and grows from the side that faces the selection.
+        // it sits a gap below instead, and grows from the side that faces the selection. Overlay
+        // geometry reads the live viewport width and (in Compact) the inset targets, never the
+        // lagging animated insets or the stage anchor: both trail a resize by a frame.
+        let right_live = if mode.bar_overflow() { right_target } else { right_inset };
+        let find_w_live = find::FIND_W.min((viewport_w - Grid::FLOAT_GAP * 2.).max(Grid::U * 20.));
         let find_rect = matches!(self.find, FindState::Open { .. }).then(|| {
             Bounds::new(
-                point(stage.size.width - px(right_inset + Grid::FLOAT_GAP + find::FIND_W), px(Grid::BAR_HEIGHT + Grid::FLOAT_GAP)),
-                size(px(find::FIND_W), px(find::FIND_H)),
+                point(
+                    px(viewport_w - right_live - Grid::FLOAT_GAP - find_w_live),
+                    px(Grid::BAR_HEIGHT + Grid::FLOAT_GAP),
+                ),
+                size(px(find_w_live), px(find::FIND_H)),
             )
         });
         let selbar_at = (self.edit_target == EditTarget::Body && sel_start < sel_end && stage.size.width > px(0.))
@@ -3733,16 +3895,22 @@ impl Render for EditorShell {
                 } else {
                     self.doc_layout.pages.get(self.caret_page()).map_or(a.left(), |p| p.body_bounds.center().x)
                 };
-                let x = (x - stage.left()).clamp(px(SELBAR_EDGE), (stage.size.width - px(SELBAR_EDGE)).max(px(SELBAR_EDGE)));
+                let x = (x - stage.left()).clamp(px(SELBAR_EDGE), (px(viewport_w) - px(SELBAR_EDGE)).max(px(SELBAR_EDGE)));
                 let left = x - px(SELBAR_W / 2.);
                 let above = a.top() - stage.top() - px(Grid::FLOAT_GAP + SELBAR_H);
                 let clear = |top: Pixels| {
                     let rect = Bounds::new(point(left, top), size(px(SELBAR_W), px(SELBAR_H)));
                     top >= px(Grid::BAR_HEIGHT + Grid::FLOAT_GAP) && find_rect.is_none_or(|f| !f.intersects(&rect))
                 };
-                match clear(above) {
-                    true => (point(left, above), anchor(0.5, 1.)),
-                    false => (point(left, b.bottom() - stage.top() + px(Grid::FLOAT_GAP)), anchor(0.5, 0.)),
+                // Above the selection, else below it, else below the find bar — the first spot
+                // clear of the bar and the find bar. (A selection under the find bar has no
+                // clear above/below: below-the-selection still overlaps the find bar's foot.)
+                let below_sel = b.bottom() - stage.top() + px(Grid::FLOAT_GAP);
+                let below_find = find_rect.map(|f| f.origin.y + f.size.height + px(Grid::FLOAT_GAP));
+                let spots = [(above, anchor(0.5, 1.)), (below_sel, anchor(0.5, 0.))];
+                match spots.iter().find(|(top, _)| clear(*top)) {
+                    Some(&(top, from)) => (point(left, top), from),
+                    None => (point(left, below_find.unwrap_or(below_sel)), anchor(0.5, 0.)),
                 }
             });
         let grow_from = selbar_at.map_or(anchor(0.5, 1.), |(_, from)| from);
@@ -3767,7 +3935,12 @@ impl Render for EditorShell {
         };
 
         let figure_button = self.anchors.figure_button.get();
-        let sheet_left = (figure_button.center().x - stage.left() - px(Grid::STAGING_W / 2.)).max(px(Grid::FLOAT_GAP));
+        // Centred under its button, but never past either stage edge (a phone stage is narrower
+        // than the sheet's desktop width, which the sheet itself clamps to fit).
+        let sheet_right_limit = (px(viewport_w) - px(Grid::STAGING_W + Grid::FLOAT_GAP)).max(px(Grid::FLOAT_GAP));
+        let sheet_left = (figure_button.center().x - stage.left() - px(Grid::STAGING_W / 2.))
+            .max(px(Grid::FLOAT_GAP))
+            .min(sheet_right_limit);
         let mut staging = Presence::new(
             "image-staging-presence",
             div().absolute().top(px(Grid::BAR_HEIGHT + Grid::FLOAT_GAP)).left(sheet_left),
@@ -3789,7 +3962,7 @@ impl Render for EditorShell {
             div()
                 .absolute()
                 .top(px(Grid::BAR_HEIGHT + Grid::FLOAT_GAP))
-                .right(px(right_inset + Grid::FLOAT_GAP))
+                .right(px(right_live + Grid::FLOAT_GAP))
                 .child(bar)
         });
 
@@ -3825,6 +3998,7 @@ impl Render for EditorShell {
         let drag_view = cx.entity();
         let shell_radius = if framed_csd { Grid::WINDOW_RADIUS } else { 0.0 };
         let inner_shell = div()
+            .id("editor-shell")
             .relative()
             .size_full()
             .overflow_hidden()
@@ -3840,6 +4014,23 @@ impl Render for EditorShell {
                 }))
             })
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.release_drag(cx)))
+            // Touch drags that started on the seam but travelled off its grip land here: follow
+            // the finger while held, settle on release or cancel. Other touches pass through.
+            .on_touch(cx.listener(|this, event: &TouchEvent, _, cx| {
+                if let InspectorSeamState::Dragging { start_x, start_width } = this.seam_state {
+                    match event.phase {
+                        TouchPhase::Moved => {
+                            let raw_w = start_width + (start_x - event.position.x.as_f32());
+                            let banded = rubber(raw_w, Grid::INSPECTOR_MIN_W, Grid::INSPECTOR_MAX_W);
+                            this.inspector_width = banded;
+                            this.inspector_width_anim = Implicit::new(banded);
+                            cx.notify();
+                        }
+                        TouchPhase::Ended | TouchPhase::Cancelled => this.release_drag(cx),
+                        TouchPhase::Started => {}
+                    }
+                }
+            }))
             .child(
                 canvas(
                     |_, _, _| {},
@@ -3946,6 +4137,14 @@ impl Render for EditorShell {
                                         this.handle_canvas_mouse_down(event, window, cx);
                                     }),
                                 )
+                                // A tap puts the caret down where the finger lands, at once —
+                                // a click would only arrive once the finger leaves. Drags still
+                                // scroll: this handler never stops propagation.
+                                .on_touch(cx.listener(|this, event: &TouchEvent, window, cx| {
+                                    if event.phase == TouchPhase::Started {
+                                        this.handle_canvas_touch_down(event.position, window, cx);
+                                    }
+                                }))
                                 .child(paper),
                         ),
                 ),
@@ -4057,8 +4256,12 @@ impl EditorShell {
                     .items_center()
                     .whitespace_nowrap()
                     .child(format!("Page {} of {pages}", page + 1))
-                    .child(div().mx(px(Grid::U * 2.)).size(px(3.)).rounded_full().bg(palette(cx).ink2_h()))
-                    .child(format!("{words} words")),
+                    // Compact keeps the page count and drops the word count to fit. By mode, not
+                    // by the stage anchor, which lags a resize by a frame.
+                    .when(self.layout_mode != LayoutMode::Compact, |d| {
+                        d.child(div().mx(px(Grid::U * 2.)).size(px(3.)).rounded_full().bg(palette(cx).ink2_h()))
+                            .child(format!("{words} words"))
+                    }),
             )
             .into_any_element()
     }
@@ -4138,22 +4341,31 @@ fn traffic_dot(
         .read(cx)
         .clone();
     let activate_key = on_activate.clone();
+    // The dot stays 12px; its hit box is the 24px minimum target, so a finger can land it.
     let dot = div()
         .id(id)
         .role(parallax::gpui::Role::Button)
         .aria_label(label)
         .track_focus(&focus)
-        .size(px(Grid::TRAFFIC_DOT))
-        .rounded_full()
+        .size(px(Grid::MIN_TARGET))
+        .flex()
+        .items_center()
+        .justify_center()
         .cursor_pointer()
-        .map(|d| if hot { d.bg(rgb(hover_hex)) } else { d.bg(palette(cx).veil(Veil::THUMB)) })
         .on_key_down(move |e: &KeyDownEvent, w, cx| {
             if matches!(e.keystroke.key.as_str(), "enter" | " ") {
                 activate_key(w, cx);
             }
         })
         .on_click(move |_, w, cx| on_activate(w, cx))
-        .transition(Props::COLORS, motion::hover());
+        .child(
+            div()
+                .id(SharedString::from(format!("{id}-dot")))
+                .size(px(Grid::TRAFFIC_DOT))
+                .rounded_full()
+                .map(|d| if hot { d.bg(rgb(hover_hex)) } else { d.bg(palette(cx).veil(Veil::THUMB)) })
+                .transition(Props::COLORS, motion::hover()),
+        );
     pressable(id.into(), false, dot, |d| d, window, cx).into_any_element()
 }
 
@@ -4444,6 +4656,8 @@ fn open_document_window(
     let bounds = Bounds::centered(None, size(px(1280.), px(900.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // The OS refuses a smaller drag: the window can no longer be resized out of existence.
+        window_min_size: Some(size(px(Grid::WINDOW_MIN_W), px(Grid::WINDOW_MIN_H))),
         is_resizable: true,
         titlebar: Some(TitlebarOptions {
             title: Some("everyword".into()),

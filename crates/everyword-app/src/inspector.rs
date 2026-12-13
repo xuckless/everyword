@@ -113,7 +113,7 @@ pub fn render_inspector(mode: InspectorMode, view: Entity<EditorShell>) -> AnyEl
     .into_any_element()
 }
 
-/// Sections one `INSPECTOR_SECTION_GAP` apart, arriving a stagger apart.
+/// Sections one `INSPECTOR_SECTION_GAP` apart, swiping in together as one panel motion.
 fn sections(id: &'static str, children: Vec<AnyElement>) -> AnyElement {
     div()
         .flex()
@@ -614,6 +614,10 @@ pub fn render_image_staging_panel(
         ),
     };
     let fits = matches!(fit, FitOutcome::Fits { .. });
+    // The sheet is `STAGING_W` wide on a desktop; on a phone it is the window minus its gaps
+    // (the live viewport width, not the stage anchor, which lags a resize by a frame).
+    let stage_w = view.read(cx).viewport_w;
+    let sheet_w = if stage_w > 0. { Grid::STAGING_W.min((stage_w - Grid::FLOAT_GAP * 2.).max(Grid::U * 20.)) } else { Grid::STAGING_W };
     let set_align = view.clone();
     let aligns = Seg::new(
         "stage-align",
@@ -634,7 +638,7 @@ pub fn render_image_staging_panel(
         .block_mouse_except_scroll()
         .id("figure-sheet")
         .aria_label("Figure")
-        .w(px(Grid::STAGING_W))
+        .w(px(sheet_w))
         .on_mouse_down(parallax::gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
