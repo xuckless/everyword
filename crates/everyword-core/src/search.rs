@@ -70,17 +70,52 @@ pub fn replace_match(doc: &mut Document, m: FindMatch, replacement: &str) -> Doc
     DocPos::cell(m.start.block_idx, m.start.cell_idx, caret.unwrap_or(m.start.offset))
 }
 
+/// Full case folding (Unicode CaseFolding.txt `F`/`C` mappings that `char::to_lowercase`
+/// misses): `ß` folds to `ss`, ligatures to their letters, long s to `s`. Add a row here to
+/// extend the fold; everything else goes through lowercase below.
+const FULL_FOLDS: &[(char, &str)] = &[
+    ('ß', "ss"),
+    ('ſ', "s"),
+    ('ﬀ', "ff"),
+    ('ﬁ', "fi"),
+    ('ﬂ', "fl"),
+    ('ﬃ', "ffi"),
+    ('ﬄ', "ffl"),
+    ('ﬅ', "st"),
+    ('ﬆ', "st"),
+    ('ŉ', "\u{2bc}n"),
+    ('ǰ', "j\u{30c}"),
+];
+
+fn fold_char(c: char, out: &mut Vec<char>, match_case: bool) {
+    if match_case {
+        out.push(c);
+        return;
+    }
+    if let Some(&(_, folded)) = FULL_FOLDS.iter().find(|&&(ch, _)| ch == c) {
+        out.extend(folded.chars());
+        return;
+    }
+    for lc in c.to_lowercase() {
+        // `ẞ` lowercases to `ß`, which itself folds to `ss`; `ς` folds to `σ`.
+        let lc = if lc == 'ς' { 'σ' } else { lc };
+        if let Some(&(_, folded)) = FULL_FOLDS.iter().find(|&&(ch, _)| ch == lc) {
+            out.extend(folded.chars());
+        } else {
+            out.push(lc);
+        }
+    }
+}
+
 /// Full case folding of one char: every char of its lowercase mapping (`İ` folds to `i` plus a
 /// combining dot, final sigma `ς` to `σ`), so a folded needle and haystack compare char for char
 /// at full length instead of truncating each fold to its first char.
 fn folded(chars: impl Iterator<Item = char>, match_case: bool) -> Vec<char> {
-    if match_case {
-        return chars.collect();
+    let mut out = Vec::new();
+    for c in chars {
+        fold_char(c, &mut out, match_case);
     }
-    chars
-        .flat_map(|c| c.to_lowercase().collect::<Vec<_>>())
-        .map(|c| if c == 'ς' { 'σ' } else { c })
-        .collect()
+    out
 }
 
 fn find_in_text(text: &str, query: &str, options: FindOptions) -> Vec<std::ops::Range<usize>> {
@@ -88,13 +123,19 @@ fn find_in_text(text: &str, query: &str, options: FindOptions) -> Vec<std::ops::
     if needle.is_empty() {
         return Vec::new();
     }
-    // Folded haystack chars with the byte offset of the original char each came from.
+    // Folded haystack chars with the byte span of the original char each came from. A char
+    // that folds to several chars (`İ` -> `i` + combining dot) repeats its span, so a match
+    // ending mid-fold still covers the whole source char — never an empty range inside it.
     let mut hay: Vec<char> = Vec::new();
     let mut starts: Vec<usize> = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
     for (byte, ch) in text.char_indices() {
-        for f in folded(std::iter::once(ch), options.match_case) {
-            hay.push(f);
+        let mut f = Vec::new();
+        fold_char(ch, &mut f, options.match_case);
+        for fc in f {
+            hay.push(fc);
             starts.push(byte);
+            ends.push(byte + ch.len_utf8());
         }
     }
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
@@ -111,9 +152,14 @@ fn find_in_text(text: &str, query: &str, options: FindOptions) -> Vec<std::ops::
             || ((!left_needs || i.checked_sub(1).is_none_or(|p| !is_word(hay[p])))
                 && (!right_needs || hay.get(end_i).is_none_or(|c| !is_word(*c))));
         if hit && bounded {
-            let end = starts.get(end_i).copied().unwrap_or(text.len());
+            let end = ends[end_i - 1];
             out.push(starts[i]..end);
+            // Skip every folded char of the source chars this match consumed, so the second
+            // `s` of `ß` cannot match again as a separate hit.
             i = end_i;
+            while i < hay.len() && starts[i] < end {
+                i += 1;
+            }
         } else {
             i += 1;
         }
@@ -223,6 +269,30 @@ mod tests {
         let ww = FindOptions { match_case: false, whole_words: true };
         assert_eq!(hits("cat.", ww), vec![(20, 24)], "punctuation edge");
         assert_eq!(hits("cat", ww), vec![(20, 23)], "the dot is a word boundary for a word query");
+    }
+
+    #[test]
+    fn partial_fold_matches_cover_the_whole_source_char() {
+        let mut d = Document::new("s", "S", StyleSet::default_presets());
+        let _ = d.push_paragraph("body", "İ straße ﬀ STRASSE");
+        let ci = FindOptions::default();
+        let hits = |q: &str| {
+            find_all(&d, q, ci)
+                .iter()
+                .map(|m| (m.start.offset, m.end.offset))
+                .collect::<Vec<_>>()
+        };
+        // `i` matches only the first folded char of `İ`; the range still covers all of `İ`,
+        // never the empty (0, 0) that made replace-all insert beside it instead.
+        assert_eq!(hits("i"), vec![(0, 2)], "partial fold of İ");
+        // Full folding: `ß` is `ss`, the ligature `ﬀ` is `ff` — both directions.
+        assert_eq!(hits("strasse"), vec![(3, 10), (15, 22)], "ß/ss fold");
+        assert_eq!(hits("straße"), vec![(3, 10), (15, 22)], "ss/ß fold");
+        assert_eq!(hits("ff"), vec![(11, 14)], "ligature fold");
+        assert_eq!(hits("s"), vec![(3, 4), (7, 9), (15, 16), (19, 20), (20, 21)], "one hit per s, ß counts once");
+        // And replace-all actually replaces the folded char instead of inserting beside it.
+        assert_eq!(replace_all(&mut d, "i", "X", ci), 1);
+        assert!(d.blocks[0].plain_text().starts_with("X straße"), "got {:?}", d.blocks[0].plain_text());
     }
 
     #[test]
