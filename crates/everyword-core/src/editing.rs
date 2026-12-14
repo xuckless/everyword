@@ -133,7 +133,14 @@ impl Document {
                         .iter()
                         .position(|b| b.id == res_id)
                         .map_or(start, |idx| DocPos::at(idx, offset)),
-                    _ => start,
+                    // The previous block cannot join (table, image, sealed code): step
+                    // the caret to its end instead of swallowing the keypress — the next
+                    // Backspace then acts there (e.g. removes the figure).
+                    _ => start
+                        .block_idx
+                        .checked_sub(1)
+                        .filter(|prev| self.blocks.get(*prev).is_some())
+                        .map_or(start, |prev| self.end_pos(prev)),
                 }
             }
         }
@@ -153,8 +160,16 @@ impl Document {
             let to = unit.after(&text, start.offset);
             return self.replace_in_unit(start, start.offset..to, "", None);
         }
-        if matches!(block.kind, BlockKind::Table(_)) {
-            return start;
+        if let BlockKind::Table(table) = &block.kind {
+            // At a cell's end, forward-Delete steps into the next cell (mirroring
+            // Backspace at a cell start stepping back); the last cell's end stays.
+            let count = table.cell_count();
+            let cell = start.cell_idx.min(count.saturating_sub(1));
+            return if cell + 1 < count {
+                DocPos::cell(start.block_idx, cell + 1, 0)
+            } else {
+                start
+            };
         }
         let next = start.block_idx + 1;
         match self.blocks.get(next).map(|b| &b.kind) {
@@ -162,9 +177,11 @@ impl Document {
                 self.blocks.remove(next);
                 start
             }
+            Some(BlockKind::Table(_)) => DocPos::cell(next, 0, 0),
             Some(_) => match self.join_with_previous(next) {
                 Some((_, offset)) => DocPos::at(start.block_idx, offset),
-                None => start,
+                // Sealed neighbour (non-empty code): step into it instead of dying.
+                None => DocPos::at(next, 0),
             },
             None => start,
         }
@@ -407,6 +424,38 @@ mod tests {
             "empty table is removed"
         );
         assert_eq!(d.blocks.len(), 3);
+
+        // Boundary moves mirror each other: forward-Delete at a cell end steps into the
+        // next cell (Backspace at a cell start steps back), and Backspace at the start of
+        // the paragraph after a table steps into the table's last cell instead of dying.
+        let mut d = doc();
+        let t = d.insert_table_after(0, 1, 2, false);
+        let _ = d.replace_table_cell_range(t, 0, 0..0, "ab");
+        let _ = d.replace_table_cell_range(t, 1, 0..0, "cd");
+        assert_eq!(
+            d.delete_forward(DocPos::cell(1, 0, 2), DocPos::cell(1, 0, 2), DeleteUnit::Char),
+            DocPos::cell(1, 1, 0),
+            "forward delete at cell end moves to the next cell"
+        );
+        assert_eq!(
+            d.delete_backward(DocPos::at(2, 0), DocPos::at(2, 0), DeleteUnit::Char),
+            DocPos::cell(1, 1, 2),
+            "backspace after a table steps into its last cell"
+        );
+        // Code blocks are sealed for joins, but the delete keys still move the caret
+        // across the boundary instead of doing nothing.
+        let mut d = doc();
+        let _ = d.push_code_block("rust", "let x", false);
+        assert_eq!(
+            d.delete_backward(DocPos::at(2, 0), DocPos::at(2, 0), DeleteUnit::Char),
+            DocPos::at(1, 11),
+            "backspace at code start steps to the previous block's end"
+        );
+        assert_eq!(
+            d.delete_forward(DocPos::at(1, 11), DocPos::at(1, 11), DeleteUnit::Char),
+            DocPos::at(2, 0),
+            "delete at paragraph end steps into the code block"
+        );
     }
 
     #[test]
