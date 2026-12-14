@@ -104,10 +104,7 @@ impl EditHistory {
         if self.undo_stack.back().is_some_and(|(doc, _)| doc == &before) {
             return;
         }
-        // A history loaded from before size accounting existed has no totals: measure once.
-        if self.undo_bytes == 0 && !self.undo_stack.is_empty() {
-            self.undo_bytes = self.undo_stack.iter().map(|(doc, _)| document_estimate(doc)).sum();
-        }
+        self.remeasure_legacy_totals();
         let continues_run = group != EditGroup::Discrete && group == self.open_run;
         self.open_run = group;
         self.redo_stack.clear();
@@ -127,6 +124,18 @@ impl EditHistory {
             if let Some((dropped, _)) = self.undo_stack.pop_front() {
                 self.undo_bytes = self.undo_bytes.saturating_sub(document_estimate(&dropped));
             }
+        }
+    }
+
+    /// A history loaded from before size accounting existed has zero totals over non-empty
+    /// stacks: measure them once, whichever entry point (record/undo/redo) comes first —
+    /// a redo first would otherwise leave undo_bytes permanently undercounted.
+    fn remeasure_legacy_totals(&mut self) {
+        if self.undo_bytes == 0 && !self.undo_stack.is_empty() {
+            self.undo_bytes = self.undo_stack.iter().map(|(doc, _)| document_estimate(doc)).sum();
+        }
+        if self.redo_bytes == 0 && !self.redo_stack.is_empty() {
+            self.redo_bytes = self.redo_stack.iter().map(|(doc, _)| document_estimate(doc)).sum();
         }
     }
 
@@ -150,6 +159,7 @@ impl EditHistory {
         current: Document,
         caret: Option<DocPos>,
     ) -> Option<(Document, Option<DocPos>)> {
+        self.remeasure_legacy_totals();
         self.seal();
         let prev = self.undo_stack.pop_back()?;
         self.undo_bytes = self.undo_bytes.saturating_sub(document_estimate(&prev.0));
@@ -165,6 +175,7 @@ impl EditHistory {
         current: Document,
         caret: Option<DocPos>,
     ) -> Option<(Document, Option<DocPos>)> {
+        self.remeasure_legacy_totals();
         self.seal();
         let next = self.redo_stack.pop()?;
         self.redo_bytes = self.redo_bytes.saturating_sub(document_estimate(&next.0));
@@ -312,6 +323,28 @@ mod tests {
         }
         assert!(images.undo_depth() >= 1, "the newest step is always kept");
         assert!(images.undo_depth() <= 2, "image snapshots stay within the size budget: {}", images.undo_depth());
+    }
+
+    #[test]
+    fn legacy_stack_remeasures_on_the_redo_path() {
+        // A history file saved before size accounting existed loads with zero totals but
+        // non-empty stacks. The lazy re-measure lived only in record(), so a redo first
+        // permanently undercounted undo_bytes and the size budget stopped binding.
+        let mut history = EditHistory::new(10);
+        let d0 = doc_with("s0");
+        let d1 = doc_with("s1");
+        let d2 = doc_with("s2");
+        history.record(d0.clone(), EditGroup::Discrete);
+        history.record(d1.clone(), EditGroup::Discrete);
+        assert_eq!(history.undo(d2.clone()), Some(d1.clone()));
+        history.undo_bytes = 0;
+        history.redo_bytes = 0;
+        assert_eq!(history.redo(d0.clone()), Some(d2.clone()));
+        assert_eq!(
+            history.undo_bytes,
+            document_estimate(&d0) + document_estimate(&d1),
+            "redo re-measures the pre-existing undo stack, not just the redone current"
+        );
     }
 
     #[test]
