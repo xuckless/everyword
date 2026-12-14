@@ -542,9 +542,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp vault");
         let vault = Vault::open(dir.path()).expect("vault opens");
         assert!(pack_states(Some(&vault)).iter().all(|s| *s == ModelPackState::NotInstalled));
-        let file = vault.model_pack_file(ModelPackId::Grammar);
-        std::fs::create_dir_all(file.parent().expect("pack dir")).expect("pack dir creates");
-        std::fs::write(&file, b"weights").expect("pack writes");
+        for file in everyword_core::model_pack_spec(ModelPackId::Grammar).files {
+            let path = vault.model_pack_path(ModelPackId::Grammar, file.path);
+            std::fs::create_dir_all(path.parent().expect("pack dir")).expect("pack dir creates");
+            std::fs::File::create(&path).expect("pack file creates").set_len(file.size).expect("pack file sizes");
+        }
         let states = pack_states(Some(&vault));
         assert_eq!(states[0], ModelPackState::Ready);
         assert!(matches!(pack_states(None)[0], ModelPackState::Unavailable { .. }), "web holds no packs");

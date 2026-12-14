@@ -173,10 +173,18 @@ impl Vault {
         self.model_pack_dir(pack).join(model_pack_spec(pack).file_name())
     }
 
-    /// A pack is ready when its weights file is present and non-empty on disk.
+    /// One installed pack file by its catalogue path (`models/<pack>/<path>`).
+    pub fn model_pack_path(&self, pack: ModelPackId, relative: &str) -> PathBuf {
+        self.model_pack_dir(pack).join(relative)
+    }
+
+    /// A pack is ready when every catalogue file is present at its exact size on
+    /// disk — a half-downloaded or truncated pack never reads as installed.
     pub fn model_pack_ready(&self, pack: ModelPackId) -> bool {
-        let path = self.model_pack_file(pack);
-        fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0)
+        model_pack_spec(pack).files.iter().all(|file| {
+            let path = self.model_pack_path(pack, file.path);
+            fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == file.size)
+        })
     }
 
     /// Creates the pack's directory (where a downloaded pack is unpacked).
@@ -982,15 +990,19 @@ mod tests {
         let vault = Vault::open(dir.path())?;
         for pack in ModelPackId::ALL {
             assert!(!vault.model_pack_ready(pack), "{pack:?} starts uninstalled");
-            assert_eq!(vault.model_pack_file(pack).parent(), Some(vault.model_pack_dir(pack).as_path()));
+            assert!(vault.model_pack_file(pack).starts_with(vault.model_pack_dir(pack)), "{pack:?} installs under its pack dir");
         }
-        // An empty weights file is not a pack; real bytes are.
-        let grammar = vault.model_pack_file(ModelPackId::Grammar);
-        std::fs::create_dir_all(grammar.parent().expect("pack dir"))?;
-        std::fs::write(&grammar, b"")?;
-        assert!(!vault.model_pack_ready(ModelPackId::Grammar));
-        std::fs::write(&grammar, b"onnx-bytes")?;
+        // Every catalogue file at its exact size is a pack; anything less is not.
+        let spec = model_pack_spec(ModelPackId::Grammar);
+        for file in spec.files {
+            let path = vault.model_pack_path(ModelPackId::Grammar, file.path);
+            std::fs::create_dir_all(path.parent().expect("pack subdir"))?;
+            std::fs::File::create(&path)?.set_len(file.size)?;
+        }
         assert!(vault.model_pack_ready(ModelPackId::Grammar));
+        let one = vault.model_pack_path(ModelPackId::Grammar, spec.files[0].path);
+        std::fs::File::create(&one)?.set_len(spec.files[0].size - 1)?;
+        assert!(!vault.model_pack_ready(ModelPackId::Grammar), "a truncated file un-readies the pack");
         assert_eq!(vault.ensure_model_pack_dir(ModelPackId::Voice)?, vault.model_pack_dir(ModelPackId::Voice));
 
         assert_eq!(vault.load_user_words()?, Vec::<String>::new());
