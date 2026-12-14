@@ -2143,7 +2143,8 @@ mod tests {
             BlockKind::Image(image) => Some(image),
             _ => None,
         });
-        let image = image.expect("the embedded image imports as a figure");
+        assert!(image.is_some(), "the embedded image imports as a figure");
+        let Some(image) = image else { return Ok(()) };
         let setup = doc.page_setup;
         assert!(image.display_width_pt > 0.0 && image.display_width_pt <= setup.content_width_pt());
         assert!(
