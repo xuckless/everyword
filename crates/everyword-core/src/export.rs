@@ -83,13 +83,27 @@ const MD_MARKS: [(FormatFlag, &str); 3] = [
 ];
 
 fn md_escape(text: &str) -> String {
-    text.chars().fold(String::with_capacity(text.len()), |mut out, c| {
-        if "\\`*_[]<>#|~".contains(c) {
-            out.push('\\');
+    // Inline escapes everywhere, plus line-start escapes: a block must not be reinterpreted
+    // as a list/heading just because a soft-broken line starts with `-`, `+`, or `1.`.
+    let mut out = String::with_capacity(text.len());
+    for (line_idx, line) in text.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
         }
-        out.push(c);
-        out
-    })
+        let bytes: Vec<char> = line.chars().collect();
+        // Ordered-list marker `1.` / `1)` at line start: escape the punctuation.
+        let digits: usize = bytes.iter().take_while(|c| c.is_ascii_digit()).count();
+        let ordered_punct = (digits > 0 && digits < bytes.len() && matches!(bytes[digits], '.' | ')'))
+            .then_some(digits);
+        for (i, &c) in bytes.iter().enumerate() {
+            let line_start_escape = (i == 0 && matches!(c, '-' | '+')) || Some(i) == ordered_punct;
+            if line_start_escape || "\\`*_[]<>#|~".contains(c) {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A Markdown link destination that cannot break out of its `(...)`: angle-bracket wrapped, with
@@ -156,13 +170,16 @@ fn markdown(doc: &Document) -> String {
                 if let Some(level) = heading_level(block.style.as_str()) {
                     format!("{} {}{body}", "#".repeat(level), prefix.unwrap_or_default())
                 } else if block.style.as_str() == "quote" {
-                    format!("> {body}")
+                    // Every line carries the quote marker, or continuation lines fall out of it.
+                    format!("> {}", body.replace('\n', "\n> "))
                 } else if list.has_marker() {
                     let marker = match list {
                         ListKind::Bullet | ListKind::Dash => "-".to_string(),
                         _ => prefix.unwrap_or_default().trim().replace(')', "."),
                     };
-                    format!("{pad}{marker} {body}")
+                    // Continuation lines indent under the item text, staying inside it.
+                    let cont = format!("\n{}{}", pad, " ".repeat(marker.chars().count() + 1));
+                    format!("{pad}{marker} {}", body.replace('\n', &cont))
                 } else {
                     format!("{}{body}", prefix.map(|p| md_escape(&p)).unwrap_or_default())
                 }
@@ -227,7 +244,15 @@ fn markdown(doc: &Document) -> String {
             BlockKind::Checklist(list) => list
                 .items
                 .iter()
-                .map(|item| format!("- [{}] {}", if item.done { "x" } else { " " }, md_escape(&item.text)))
+                // Continuation lines indent under the item text; a newline can never inject
+                // a sibling item.
+                .map(|item| {
+                    format!(
+                        "- [{}] {}",
+                        if item.done { "x" } else { " " },
+                        md_escape(&item.text).replace('\n', "\n    ")
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("\n"),
             BlockKind::Math(math) => {
@@ -613,6 +638,23 @@ mod tests {
         }
         let md = ExportFormat::Markdown.render(&broken);
         assert!(md.contains("|  |  |\n| --- | --- |"), "empty table padded:\n{md}");
+        Ok(())
+    }
+
+    #[test]
+    fn markdown_lines_cannot_be_reinterpreted_as_structure() -> Result<(), crate::CoreError> {
+        let mut d = Document::new("x", "T", StyleSet::default_presets());
+        let _ = d.push_paragraph("quote", "first\nsecond")?;
+        let _ = d.push_paragraph("body", "- dash\n1. numbered\nplain 1.5 here")?;
+        d.insert_checklist_after(1, vec![crate::ChecklistItem::new("item\n- injected", false)]);
+
+        let md = ExportFormat::Markdown.render(&d);
+        assert!(md.contains("> first"), "quote first line:\n{md}");
+        assert!(md.contains("\n> second"), "quote continuation stays quoted:\n{md}");
+        assert!(md.contains("\\- dash"), "line-leading dash escaped:\n{md}");
+        assert!(md.contains("1\\. numbered"), "ordered marker escaped:\n{md}");
+        assert!(md.contains("plain 1.5 here"), "mid-line digits untouched:\n{md}");
+        assert!(md.contains("\n    \\- injected"), "checklist newline cannot inject an item:\n{md}");
         Ok(())
     }
 }
