@@ -45,14 +45,14 @@ pub fn transition_save_state(state: SaveState, event: SaveEvent) -> SaveState {
     match (state, event) {
         (SaveState::Saved { revision } | SaveState::Dirty { revision }, SaveEvent::Edited) => {
             SaveState::Dirty {
-                revision: revision + 1,
+                revision: revision.saturating_add(1),
             }
         }
         (SaveState::Saving { revision }, SaveEvent::Edited) => SaveState::Dirty {
-            revision: revision + 1,
+            revision: revision.saturating_add(1),
         },
         (SaveState::Failed { revision, .. }, SaveEvent::Edited) => SaveState::Dirty {
-            revision: revision + 1,
+            revision: revision.saturating_add(1),
         },
 
         (
@@ -233,15 +233,29 @@ impl Vault {
                     .to_string(),
             ));
         }
-        doc.saved_revision = based_on + 1;
-        let bytes = Self::document_bytes(doc)?;
-        let mut pending = Self::stage(path, &bytes)?;
-        pending.based_on = Some(based_on);
-        Ok(pending)
+        let next = based_on.checked_add(1).ok_or_else(|| {
+            VaultError::InvalidDocument("saved revision overflowed; reopen the document from disk".to_string())
+        })?;
+        // Bump only for the staged bytes: if serialising or staging fails, the caller's
+        // document keeps its on-disk revision, so a later save is not refused as stale.
+        doc.saved_revision = next;
+        let staged = Self::document_bytes(doc).and_then(|bytes| Self::stage(path.clone(), &bytes));
+        match staged {
+            Ok(mut pending) => {
+                pending.based_on = Some(based_on);
+                Ok(pending)
+            }
+            Err(e) => {
+                doc.saved_revision = based_on;
+                Err(e)
+            }
+        }
     }
 
-    /// The `saved_revision` embedded in the document file at `path` (`None` when absent);
-    /// a present-but-unreadable file reads as a revision no copy can be based on.
+    /// The `saved_revision` embedded in the document file at `path` (`None` when the file
+    /// itself is absent). A file saved before the field existed reads as revision 0, but a
+    /// present-but-invalid value (a string, a float) is an error: it must never silently
+    /// read as the revision-0 a fresh copy is based on.
     fn file_revision(path: &Path) -> Result<Option<u64>, VaultError> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
@@ -249,7 +263,15 @@ impl Vault {
             Err(source) => return Err(VaultError::Io { path: path.to_path_buf(), source }),
         };
         let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(VaultError::Json)?;
-        Ok(Some(value.get("saved_revision").and_then(serde_json::Value::as_u64).unwrap_or(0)))
+        match value.get("saved_revision") {
+            None => Ok(Some(0)),
+            Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+                VaultError::InvalidDocument(format!(
+                    "saved_revision in {} is not a revision number; refusing to guess",
+                    path.display()
+                ))
+            }),
+        }
     }
 
     /// Writes `bytes` fully to a synced temp file beside `path`; committing renames it over `path`,
@@ -462,12 +484,22 @@ impl Vault {
             return Ok(None);
         }
         let saved_path = self.entry_path(DOCUMENTS, id)?;
-        let journal_mtime = fs::metadata(&journal_path).and_then(|m| m.modified()).ok();
-        let saved_mtime = fs::metadata(&saved_path).and_then(|m| m.modified()).ok();
-        let newer = match (journal_mtime, saved_mtime) {
-            (Some(j), Some(s)) => j >= s,
-            (Some(_), None) => true,
-            _ => false,
+        // Revisions settle it before clocks do: a save that committed after this journal
+        // was written carries a higher revision, and mtimes can tie (or a journal-clear
+        // can fail) — the stale journal must not resurrect over the newer save.
+        let newer = match Self::file_revision(&saved_path)? {
+            None => true,
+            Some(s) if journal.saved_revision < s => false,
+            Some(s) if journal.saved_revision > s => true,
+            Some(_) => {
+                let journal_mtime = fs::metadata(&journal_path).and_then(|m| m.modified()).ok();
+                let saved_mtime = fs::metadata(&saved_path).and_then(|m| m.modified()).ok();
+                match (journal_mtime, saved_mtime) {
+                    (Some(j), Some(s)) => j >= s,
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+            }
         };
         Ok(newer.then_some(journal))
     }
@@ -714,6 +746,18 @@ mod tests {
                 SaveEvent::FlushStarted,
                 SaveState::Saving { revision: 2 },
             ),
+            (
+                "revision saturates at u64::MAX instead of wrapping or panicking",
+                SaveState::Saved { revision: u64::MAX },
+                SaveEvent::Edited,
+                SaveState::Dirty { revision: u64::MAX },
+            ),
+            (
+                "edit while saving at u64::MAX saturates too",
+                SaveState::Saving { revision: u64::MAX },
+                SaveEvent::Edited,
+                SaveState::Dirty { revision: u64::MAX },
+            ),
         ];
 
         for (name, start, event, expected) in cases {
@@ -948,6 +992,72 @@ mod tests {
         vault.save_document(&mut edited)?;
         vault.clear_journal(&edited.id)?;
         assert_eq!(vault.recoverable_document(&doc.id)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_journal_does_not_resurrect_over_a_newer_save() -> Result<(), Box<dyn std::error::Error>> {
+        // A save that commits after the journal was written wins over the journal even when
+        // both files share an mtime (coarse fs timestamps) and the journal-clear never ran:
+        // the saved file's higher revision settles it, not the clock.
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        let mut doc = Document::sample_assignment();
+        vault.save_document(&mut doc)?;
+        let mut edited = doc.clone();
+        edited.title = "Journalled edits".into();
+        vault.write_journal(&edited)?;
+        // The same edits then save successfully (revision bumps), but the journal file is
+        // left behind — the crash/failed-clear window recoverable_document must survive.
+        vault.save_document(&mut edited)?;
+        let pin = |path: &std::path::Path| -> Result<(), Box<dyn std::error::Error>> {
+            let f = std::fs::OpenOptions::new().write(true).open(path)?;
+            f.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)))?;
+            Ok(())
+        };
+        pin(&dir.path().join("journal").join(format!("{}.ewd.json", doc.id)))?;
+        pin(&dir.path().join("documents").join(format!("{}.ewd.json", doc.id)))?;
+        assert_eq!(vault.recoverable_document(&doc.id)?, None, "the newer save beats the stale journal");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_saved_revision_on_disk_refuses_the_save() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        let mut doc = Document::sample_assignment();
+        // A present-but-invalid revision (string, not a number) is not revision 0: a fresh
+        // copy based on 0 must not silently overwrite whatever is on disk.
+        let path = dir.path().join("documents").join(format!("{}.ewd.json", doc.id));
+        std::fs::write(&path, br#"{"saved_revision": "five"}"#)?;
+        assert!(matches!(vault.save_document(&mut doc), Err(VaultError::InvalidDocument(_))));
+        assert_eq!(std::fs::read(&path)?, br#"{"saved_revision": "five"}"#);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_prepare_leaves_the_callers_revision_alone() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        let mut doc = Document::sample_assignment();
+        vault.save_document(&mut doc)?;
+        let saved = doc.saved_revision;
+        let documents = dir.path().join("documents");
+        let original = fs::metadata(&documents)?.permissions();
+        let mut closed = original.clone();
+        closed.set_mode(0o500);
+        fs::set_permissions(&documents, closed)?;
+        let binds = fs::write(documents.join(".probe"), b"x").is_err();
+        let _ = fs::remove_file(documents.join(".probe"));
+        doc.title = "Prepare must fail".into();
+        let result = vault.prepare_document(&mut doc);
+        fs::set_permissions(&documents, original)?;
+        if binds {
+            assert!(result.is_err(), "staging into a read-only vault fails");
+            assert_eq!(doc.saved_revision, saved, "a failed prepare must not bump the caller's revision");
+        }
         Ok(())
     }
 
