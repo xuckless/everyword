@@ -800,8 +800,15 @@ const DOCX_NS: &str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessin
 
 fn docx_run(text: &str, format: &TextFormat, mono: bool) -> String {
     let mut props = String::new();
+    let family = format.font_family.as_deref().filter(|f| !f.is_empty());
     if mono || format.has(FormatFlag::InlineCode) {
         props.push_str("<w:rFonts w:ascii=\"Courier New\" w:hAnsi=\"Courier New\"/>");
+    } else if let Some(family) = family {
+        props.push_str(&format!(
+            "<w:rFonts w:ascii=\"{}\" w:hAnsi=\"{}\"/>",
+            xml_escape(family),
+            xml_escape(family)
+        ));
     }
     if format.has(FormatFlag::Bold) {
         props.push_str("<w:b/>");
@@ -815,6 +822,18 @@ fn docx_run(text: &str, format: &TextFormat, mono: bool) -> String {
     if format.has(FormatFlag::Strikethrough) {
         props.push_str("<w:strike/>");
     }
+    if let Some(size) = format.font_size_pt.filter(|s| s.is_finite() && *s > 0.0) {
+        // Word's half-points, the unit `w:sz` counts.
+        let half = (size * 2.0).round().max(1.0) as u32;
+        props.push_str(&format!("<w:sz w:val=\"{half}\"/><w:szCs w:val=\"{half}\"/>"));
+    }
+    if let Some(rgb) = format.text_rgb {
+        props.push_str(&format!("<w:color w:val=\"{rgb:06X}\"/>"));
+    }
+    if let Some(rgb) = format.highlight_rgb {
+        // Arbitrary marker colours are not Word highlights; shading reproduces the exact fill.
+        props.push_str(&format!("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{rgb:06X}\"/>"));
+    }
     let preserved = if text.starts_with(' ') || text.ends_with(' ') { " xml:space=\"preserve\"" } else { "" };
     format!(
         "<w:r>{}<w:t{preserved}>{}</w:t></w:r>",
@@ -823,10 +842,13 @@ fn docx_run(text: &str, format: &TextFormat, mono: bool) -> String {
     )
 }
 
-fn docx_paragraph(style_id: Option<&str>, jc: Option<&str>, body: String) -> String {
+fn docx_paragraph(style_id: Option<&str>, jc: Option<&str>, break_before: bool, body: String) -> String {
     let mut ppr = String::new();
     if let Some(style) = style_id {
         ppr.push_str(&format!("<w:pStyle w:val=\"{style}\"/>"));
+    }
+    if break_before {
+        ppr.push_str("<w:pageBreakBefore/>");
     }
     if let Some(jc) = jc {
         ppr.push_str(&format!("<w:jc w:val=\"{jc}\"/>"));
@@ -873,7 +895,7 @@ fn docx_band_cells_xml(cells: &[String; 3]) -> String {
             ));
             rest = &rest[at + token.len()..];
         }
-        docx_paragraph(None, None, runs)
+        docx_paragraph(None, None, false, runs)
     };
     let tcs: Vec<String> = cells.iter().map(|c| format!("<w:tc>{}</w:tc>", cell(c))).collect();
     format!(
@@ -887,6 +909,7 @@ fn docx_band_cells_xml(cells: &[String; 3]) -> String {
 pub fn export_docx(doc: &Document) -> Vec<u8> {
     let mut media: Vec<(String, String, Vec<u8>)> = Vec::new(); // (rel id, part name, bytes)
     let mut body = String::new();
+    let prefixes = doc.resolved_prefixes();
     for (idx, block) in doc.blocks.iter().enumerate() {
         match &block.kind {
             BlockKind::Paragraph { runs, .. } => {
@@ -896,27 +919,46 @@ pub fn export_docx(doc: &Document) -> Vec<u8> {
                     TextAlign::Justify => Some("both"),
                     TextAlign::Left => None,
                 };
+                // Auto-numbering and list markers are computed text in everyword, not Word list
+                // definitions: bake the marker into the paragraph so `Q1.`/`1.` survive export.
+                let number_is_bold = doc.styles.get(&block.style).is_some_and(|s| s.numbering.is_some());
+                let marker = prefixes[idx].as_ref().map_or_else(String::new, |prefix| {
+                    docx_run(prefix, &TextFormat { bold: number_is_bold, ..Default::default() }, false)
+                });
                 let runs_xml: String = runs.iter().map(|r| docx_run(&r.text, &r.format, false)).collect();
-                body.push_str(&docx_paragraph(docx_style_for(block.style.as_str()), align, runs_xml));
+                let break_before = matches!(block.kind, BlockKind::Paragraph { page_break_before: true, .. });
+                body.push_str(&docx_paragraph(
+                    docx_style_for(block.style.as_str()),
+                    align,
+                    break_before,
+                    format!("{marker}{runs_xml}"),
+                ));
             }
             BlockKind::Code(code) => {
                 for line in code.source.split('\n') {
-                    body.push_str(&docx_paragraph(Some("Code"), None, docx_run(line, &TextFormat::default(), true)));
+                    body.push_str(&docx_paragraph(Some("Code"), None, false, docx_run(line, &TextFormat::default(), true)));
                 }
                 if code.source.is_empty() {
-                    body.push_str(&docx_paragraph(Some("Code"), None, String::new()));
+                    body.push_str(&docx_paragraph(Some("Code"), None, false, String::new()));
                 }
             }
             BlockKind::Table(table) => {
                 let mut rows = String::new();
                 for r in 0..table.rows {
+                    let is_header = r == 0 && table.header_row;
                     let mut cells = String::new();
                     for c in 0..table.cols {
                         let text = table.cell_text(r * table.cols + c);
-                        let paras: String = text.split('\n').map(|l| docx_paragraph(None, None, docx_run(l, &TextFormat::default(), false))).collect();
+                        let format = TextFormat { bold: is_header, ..Default::default() };
+                        let paras: String = text
+                            .split('\n')
+                            .map(|l| docx_paragraph(None, None, false, docx_run(l, &format, false)))
+                            .collect();
                         cells.push_str(&format!("<w:tc>{paras}</w:tc>"));
                     }
-                    rows.push_str(&format!("<w:tr>{cells}</w:tr>"));
+                    // A real Word header row repeats on every page of a long table.
+                    let tr_pr = if is_header { "<w:trPr><w:tblHeader/></w:trPr>" } else { "" };
+                    rows.push_str(&format!("<w:tr>{tr_pr}{cells}</w:tr>"));
                 }
                 body.push_str(&format!(
                     "<w:tbl><w:tblPr><w:tblBorders>{}</w:tblBorders></w:tblPr>{rows}</w:tbl>",
@@ -935,9 +977,9 @@ pub fn export_docx(doc: &Document) -> Vec<u8> {
                         "<w:r><w:drawing><wp:inline><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"1\" name=\"Image\" descr=\"{}\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:blipFill><a:blip r:embed=\"{rid}\"/></pic:blipFill><pic:spPr><a:xfrm><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>",
                         xml_escape(&img.alt_text)
                     );
-                    body.push_str(&docx_paragraph(None, None, drawing));
+                    body.push_str(&docx_paragraph(None, None, img.page_break_before, drawing));
                 } else {
-                    body.push_str(&docx_paragraph(None, None, docx_run(&img.alt_text, &TextFormat { italic: true, ..Default::default() }, false)));
+                    body.push_str(&docx_paragraph(None, None, img.page_break_before, docx_run(&img.alt_text, &TextFormat { italic: true, ..Default::default() }, false)));
                 }
             }
             BlockKind::Divider => {
@@ -946,11 +988,12 @@ pub fn export_docx(doc: &Document) -> Vec<u8> {
             BlockKind::Checklist(list) => {
                 for item in &list.items {
                     let text = format!("{} {}", if item.done { "☑" } else { "☐" }, item.text);
-                    body.push_str(&docx_paragraph(None, None, docx_run(&text, &TextFormat::default(), false)));
+                    let format = TextFormat { strikethrough: item.done, ..Default::default() };
+                    body.push_str(&docx_paragraph(None, None, false, docx_run(&text, &format, false)));
                 }
             }
             BlockKind::Math(math) => {
-                body.push_str(&docx_paragraph(None, Some("center"), docx_run(&math.source, &TextFormat { italic: math.display, ..Default::default() }, false)));
+                body.push_str(&docx_paragraph(None, Some("center"), false, docx_run(&math.source, &TextFormat { italic: math.display, ..Default::default() }, false)));
             }
         }
     }
@@ -1040,6 +1083,22 @@ struct DocxPara {
     runs: Vec<InlineRun>,
     mono: bool,
     embeds: Vec<String>,
+    page_break_before: bool,
+}
+
+/// Word writes colours as `RRGGBB` (sometimes `auto`); anything unparseable is left unset.
+fn docx_rgb(value: &str) -> Option<u32> {
+    let hex = value.trim().trim_start_matches('#');
+    (hex.len() == 6)
+        .then(|| u32::from_str_radix(hex, 16).ok())
+        .flatten()
+}
+
+/// A Word boolean property is on unless it says `0`/`false`/`off`/`none`.
+fn docx_on(tag: &str) -> bool {
+    attr_value(tag, "w:val")
+        .or_else(|| attr_value(tag, "val"))
+        .is_none_or(|value| !matches!(value.as_str(), "0" | "false" | "off" | "none"))
 }
 
 fn docx_style_map(id: &str) -> &'static str {
@@ -1074,7 +1133,13 @@ fn docx_parse_blocks(xml: &str) -> Vec<DocxBlock> {
             Piece::Open(inside, name) => {
                 match name {
                     "p" => {
-                        para = Some(DocxPara { style: None, runs: Vec::new(), mono: false, embeds: Vec::new() });
+                        para = Some(DocxPara {
+                            style: None,
+                            runs: Vec::new(),
+                            mono: false,
+                            embeds: Vec::new(),
+                            page_break_before: false,
+                        });
                         run_fmt = TextFormat::default();
                     }
                     "pStyle" => {
@@ -1082,12 +1147,36 @@ fn docx_parse_blocks(xml: &str) -> Vec<DocxBlock> {
                             p.style = attr_value(inside, "w:val").or_else(|| attr_value(inside, "val"));
                         }
                     }
+                    "pageBreakBefore" => {
+                        if let Some(p) = &mut para {
+                            p.page_break_before = true;
+                        }
+                    }
                     "r" => run_fmt = TextFormat::default(),
                     "rPr" => in_rpr = true,
-                    "b" if in_rpr => run_fmt.bold = true,
-                    "i" if in_rpr => run_fmt.italic = true,
-                    "u" if in_rpr => run_fmt.underline = true,
-                    "strike" if in_rpr => run_fmt.strikethrough = true,
+                    "b" if in_rpr => run_fmt.bold = docx_on(inside),
+                    "i" if in_rpr => run_fmt.italic = docx_on(inside),
+                    "u" if in_rpr => run_fmt.underline = docx_on(inside),
+                    "strike" if in_rpr => run_fmt.strikethrough = docx_on(inside),
+                    "color" if in_rpr => {
+                        run_fmt.text_rgb = attr_value(inside, "w:val")
+                            .or_else(|| attr_value(inside, "val"))
+                            .as_deref()
+                            .and_then(docx_rgb);
+                    }
+                    "shd" if in_rpr => {
+                        run_fmt.highlight_rgb = attr_value(inside, "w:fill")
+                            .or_else(|| attr_value(inside, "fill"))
+                            .as_deref()
+                            .and_then(docx_rgb);
+                    }
+                    "sz" if in_rpr => {
+                        run_fmt.font_size_pt = attr_value(inside, "w:val")
+                            .or_else(|| attr_value(inside, "val"))
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .map(|half_points| half_points / 2.0)
+                            .filter(|size| *size > 0.0);
+                    }
                     "rFonts" if in_rpr => {
                         let fonts = [
                             attr_value(inside, "w:ascii"),
@@ -1102,6 +1191,8 @@ fn docx_parse_blocks(xml: &str) -> Vec<DocxBlock> {
                             if let Some(p) = &mut para {
                                 p.mono = true;
                             }
+                        } else if let Some(family) = fonts.first() {
+                            run_fmt.font_family = Some(family.clone());
                         }
                     }
                     "br" | "tab" => {
@@ -1293,9 +1384,10 @@ pub fn import_docx(bytes: &[u8], id: impl Into<String>) -> InteropResult<Documen
                 flush(&mut doc, &mut pending_code, &mut pending_checklist);
                 let _ = doc.push_paragraph(style, "");
                 if let Some(last) = doc.blocks.last_mut()
-                    && let BlockKind::Paragraph { runs, .. } = &mut last.kind
+                    && let BlockKind::Paragraph { runs, page_break_before, .. } = &mut last.kind
                 {
                     *runs = if para.runs.is_empty() { vec![InlineRun::plain("")] } else { para.runs.clone() };
+                    *page_break_before = para.page_break_before;
                 }
                 for rid in &para.embeds {
                     if let Some(target) = rels.get(rid) {
@@ -1749,18 +1841,26 @@ mod tests {
     use crate::{FormatFlag, StyleSet};
 
     fn rich_doc() -> Result<Document, crate::CoreError> {
-        let mut d = Document::new("x", "Spec Report", StyleSet::default_presets());
+        let mut d = Document::new("x", "Spec Report", StyleSet::assignment_qa_preset());
         d.header_footer.header.center = "{title}".to_string();
         d.header_footer.footer.right = "Page {page} of {total}".to_string();
         d.push_paragraph("title", "Spec Report")?;
         d.push_paragraph("heading-1", "Overview")?;
         let p = d.push_paragraph("body", "plain bold text")?;
         d.toggle_inline_format(p, 6..10, FormatFlag::Bold)?;
+        d.mutate_format_doc_range(crate::DocPos::at(2, 0), crate::DocPos::at(2, 5), |f| {
+            f.text_rgb = Some(0x7c3aed);
+            f.font_size_pt = Some(12.5);
+        });
+        if let BlockKind::Paragraph { page_break_before, .. } = &mut d.blocks[1].kind {
+            *page_break_before = true;
+        }
         d.push_code_block("rust", "fn a() {}", true)?;
         let t = d.insert_table_after(3, 2, 2, true);
         let _ = d.replace_table_cell_range(t, 2, 0..0, "cell");
         d.insert_checklist_after(4, vec![ChecklistItem::new("ship it", true), ChecklistItem::new("test it", false)]);
         d.insert_math_after(5, "e = mc^2", true);
+        d.push_paragraph("question", "Why?")?;
         Ok(d)
     }
 
@@ -1783,6 +1883,16 @@ mod tests {
         let doc = rich_doc()?;
         let bytes = export_docx(&doc);
         assert!(bytes.starts_with(b"PK\x03\x04"));
+        // Entries are stored (uncompressed), so the XML is readable in the archive bytes.
+        let xml = String::from_utf8_lossy(&bytes);
+        for needle in [
+            "<w:pageBreakBefore/>",
+            "<w:color w:val=\"7C3AED\"/>",
+            "<w:sz w:val=\"25\"/>",
+            "<w:trPr><w:tblHeader/></w:trPr>",
+        ] {
+            assert!(xml.contains(needle), "exported DOCX is missing {needle}");
+        }
         let back = import_docx(&bytes, "imp")?;
         let kinds: Vec<&str> = back.blocks.iter().map(|b| match &b.kind {
             BlockKind::Code(_) => "code",
@@ -1795,7 +1905,7 @@ mod tests {
         assert!(kinds.contains(&"table"), "{kinds:?}");
         assert!(kinds.contains(&"checklist"), "{kinds:?}");
         let text = back.blocks.iter().map(|b| b.plain_text()).collect::<Vec<_>>().join("\n");
-        for needle in ["plain bold text", "fn a() {}", "cell", "ship it"] {
+        for needle in ["plain bold text", "fn a() {}", "cell", "ship it", "Q1. Why?"] {
             assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
         }
         assert_eq!(back.header_footer.footer.right, "Page {page} of {total}");
@@ -1804,6 +1914,19 @@ mod tests {
             _ => false,
         });
         assert!(bold_found, "bold run lost");
+        let styled = back.blocks.iter().find_map(|b| match &b.kind {
+            BlockKind::Paragraph { runs, .. } => runs
+                .iter()
+                .find(|r| r.text.contains("plain"))
+                .map(|r| (r.format.text_rgb, r.format.font_size_pt)),
+            _ => None,
+        });
+        assert_eq!(styled, Some((Some(0x7c3aed), Some(12.5))), "run colour and size round-trip");
+        let imported_page_break = back.blocks.iter().any(|b| {
+            b.style.as_str() == "heading-1"
+                && matches!(b.kind, BlockKind::Paragraph { page_break_before: true, .. })
+        });
+        assert!(imported_page_break, "page break before a heading round-trips");
         Ok(())
     }
 

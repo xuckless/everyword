@@ -281,6 +281,9 @@ pub enum VisualRowKind {
     Image {
         image_bounds: Bounds<Pixels>,
         visual: ImageVisualKind,
+        /// Decoded-on-demand source for an imported image (`ImageVisualKind::External`); `None`
+        /// for the built-in vector figures.
+        source: Option<Arc<parallax::gpui::Image>>,
         caption: Option<(Point<Pixels>, Arc<ShapedLine>)>,
     },
     Divider {
@@ -353,9 +356,10 @@ impl DocumentLayout {
                     }).collect(),
                     is_header: *is_header,
                 },
-                VisualRowKind::Image { image_bounds, visual, caption } => VisualRowKind::Image {
+                VisualRowKind::Image { image_bounds, visual, source, caption } => VisualRowKind::Image {
                     image_bounds: rect(*image_bounds),
                     visual: *visual,
+                    source: source.clone(),
                     caption: line(caption),
                 },
                 VisualRowKind::Divider { y_mid, x_start, width } => VisualRowKind::Divider {
@@ -1171,12 +1175,43 @@ impl Element for DocumentCanvas {
                 VisualRowKind::Image {
                     image_bounds,
                     visual,
+                    source,
                     caption,
                 } => {
                     // Law #20: while a staged figure is mid-arc flight onto this block, hide the landing
                     // placeholder so the single shared-ID figure shuttle lands without double-painting.
                     if self.hidden_flight_block != Some(row.block_idx) {
-                        paint_vector_figure(*image_bounds, *visual, window);
+                        let crop = self
+                            .document
+                            .blocks
+                            .get(row.block_idx)
+                            .and_then(|b| match &b.kind {
+                                BlockKind::Image(img) => Some(img.crop.clamped()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        // An imported image paints its real pixels clipped to the crop window:
+                        // `bounds` is the visible rect, `image_bounds` the whole frame under it.
+                        let painted = source
+                            .clone()
+                            .and_then(|source| source.use_render_image(window, cx))
+                            .is_some_and(|data| {
+                                let full_w = image_bounds.size.width / crop.width.max(f32::EPSILON);
+                                let full_h = image_bounds.size.height / crop.height.max(f32::EPSILON);
+                                let full = Bounds::new(
+                                    point(
+                                        image_bounds.origin.x - full_w * crop.left,
+                                        image_bounds.origin.y - full_h * crop.top,
+                                    ),
+                                    size(full_w, full_h),
+                                );
+                                window
+                                    .paint_image(*image_bounds, full, Corners::all(px(4.)), data, 0, false)
+                                    .is_ok()
+                            });
+                        if !painted {
+                            paint_vector_figure(*image_bounds, *visual, window);
+                        }
                     }
                     if let Some((c_pt, c_line)) = caption {
                         let _ = c_line.paint(
@@ -1740,6 +1775,19 @@ pub fn build_document_layout(
                     ));
                     (point(ix, image_bounds.origin.y + img_h + px(3.0 * scale)), shaped)
                 });
+                // Imported bytes become an image source once per layout (its hash is the cache
+                // key); paint decodes it through GPUI's asset cache, never per frame.
+                let source = (!img.asset_bytes.is_empty()).then(|| {
+                    use parallax::gpui::ImageFormat;
+                    let format = match img.asset_format.as_str() {
+                        "jpeg" | "jpg" => ImageFormat::Jpeg,
+                        "gif" => ImageFormat::Gif,
+                        "bmp" => ImageFormat::Bmp,
+                        "webp" => ImageFormat::Webp,
+                        _ => ImageFormat::Png,
+                    };
+                    Arc::new(parallax::gpui::Image::from_bytes(format, img.asset_bytes.clone()))
+                });
                 rows.push(VisualRow {
                     block_idx,
                     page_idx: cur_page,
@@ -1751,6 +1799,7 @@ pub fn build_document_layout(
                     kind: VisualRowKind::Image {
                         image_bounds,
                         visual: img.visual,
+                        source,
                         caption,
                     },
                 });

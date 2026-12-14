@@ -240,6 +240,63 @@ fn html_escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Standard padded base64 (RFC 4648) for a self-contained `data:` URL; no encoder dependency for
+/// the one place the export needs it.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b1 = u32::from(chunk[0]);
+        let b2 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b3 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b1 << 16) | (b2 << 8) | b3;
+        for (shift, pad) in [(18, false), (12, false), (6, chunk.len() < 2), (0, chunk.len() < 3)] {
+            if pad {
+                out.push('=');
+            } else {
+                out.push(char::from(ALPHABET[((n >> shift) & 63) as usize]));
+            }
+        }
+    }
+    out
+}
+
+fn image_mime(format: &str) -> &'static str {
+    match format {
+        "jpeg" | "jpg" => "image/jpeg",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "webp" => "image/webp",
+        _ => "image/png",
+    }
+}
+
+/// The figure as HTML: imported bytes become a `data:` image clipped to its crop window; built-in
+/// drawings keep the paper well's figure placeholder.
+fn html_figure(img: &crate::ImageBlock) -> String {
+    let caption = format!("<figcaption>{}</figcaption>", html_escape(&img.alt_text));
+    if img.asset_bytes.is_empty() {
+        return format!(
+            "<figure style=\"width:{}pt\"><div class=\"ew-figure\" style=\"height:{}pt\"></div>{caption}</figure>",
+            img.display_width_pt, img.display_height_pt
+        );
+    }
+    let crop = img.crop.clamped();
+    let (width, height) = (img.display_width_pt, img.display_height_pt);
+    let visible_w = width * crop.width;
+    let visible_h = height * crop.height;
+    let left = 0.0 - width * crop.left;
+    let top = 0.0 - height * crop.top;
+    let mime = image_mime(&img.asset_format);
+    let data = base64(&img.asset_bytes);
+    format!(
+        "<figure style=\"width:{visible_w}pt\"><div class=\"ew-crop\" style=\"width:{visible_w}pt;height:{visible_h}pt\">\
+         <img src=\"data:{mime};base64,{data}\" alt=\"{}\" style=\"left:{left}pt;top:{top}pt;width:{width}pt;height:{height}pt\">\
+         </div>{caption}</figure>",
+        html_escape(&img.alt_text)
+    )
+}
+
 /// Inline HTML wrappers per flag, outermost first.
 const HTML_TAGS: [(FormatFlag, &str); 5] = [
     (FormatFlag::Bold, "strong"),
@@ -349,12 +406,7 @@ fn html(doc: &Document) -> String {
                     .collect();
                 format!("<table>{rows}</table>")
             }
-            BlockKind::Image(img) => format!(
-                "<figure style=\"width:{}pt\"><div class=\"ew-figure\" style=\"height:{}pt\"></div><figcaption>{}</figcaption></figure>",
-                img.display_width_pt,
-                img.display_height_pt,
-                html_escape(&img.alt_text)
-            ),
+            BlockKind::Image(img) => html_figure(img),
             BlockKind::Divider => "<hr>".to_string(),
             BlockKind::Checklist(list) => {
                 let items: String = list
@@ -381,6 +433,7 @@ fn html(doc: &Document) -> String {
          body {{ font-family: Georgia, 'Times New Roman', serif; max-width: {}pt; margin: 2em auto; }}\n\
          table {{ border-collapse: collapse; width: 100%; }} th, td {{ border: 1px solid #ccc; padding: 4pt 6pt; }}\n\
          pre {{ background: #f3f3ef; padding: 8pt; }} .ew-figure {{ background: #141619; border-radius: 4pt; }}\n\
+         .ew-crop {{ position: relative; overflow: hidden; border-radius: 4pt; }} .ew-crop img {{ position: absolute; }}\n\
          </style>\n</head>\n<body>\n{body}</body>\n</html>\n",
         html_escape(&doc.title),
         page.width_pt,
@@ -459,6 +512,44 @@ mod tests {
                 assert!(out.contains(needle), "{format:?} missing {needle:?} in:\n{out}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn html_embeds_imported_image_bytes_and_its_crop() -> Result<(), crate::CoreError> {
+        let mut d = Document::new("fig", "Figure", StyleSet::default_presets());
+        let _ = d.push_paragraph("body", "before")?;
+        d.insert_image_after(
+            0,
+            crate::ImageBlock {
+                asset_id: "photo.png".into(),
+                alt_text: "A <photo>".into(),
+                intrinsic: crate::ImageDimensions { width_px: 200, height_px: 100 },
+                display_width_pt: 100.0,
+                display_height_pt: 50.0,
+                visual: crate::ImageVisualKind::External,
+                align: Default::default(),
+                crop: crate::ImageCrop { left: 0.25, top: 0.0, width: 0.5, height: 0.5 },
+                page_break_before: false,
+                asset_bytes: vec![1, 2, 3],
+                asset_format: "png".into(),
+            },
+        );
+        let html = ExportFormat::Html.render(&d);
+        for needle in [
+            "src=\"data:image/png;base64,AQID\"",
+            "alt=\"A &lt;photo&gt;\"",
+            "class=\"ew-crop\" style=\"width:50pt;height:25pt\"",
+            "left:-25pt;top:0pt;width:100pt;height:50pt",
+        ] {
+            assert!(html.contains(needle), "missing {needle:?} in:\n{html}");
+        }
+        // A built-in drawing has no bytes, so it keeps the paper well's placeholder.
+        let mut figure = d.clone();
+        if let BlockKind::Image(img) = &mut figure.blocks[1].kind {
+            img.asset_bytes.clear();
+        }
+        assert!(ExportFormat::Html.render(&figure).contains("class=\"ew-figure\""));
         Ok(())
     }
 

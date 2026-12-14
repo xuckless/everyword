@@ -16,6 +16,7 @@ use everyword_app::{
     EditorShell, PasteClipboard, Redo, SelectAll, ToggleBold, ToggleItalic, Undo, launch,
     showcase_document,
 };
+use everyword_app::editor::VisualRowKind;
 use everyword_core::{
     BlockKind, ChecklistItem, DocPos, Document, ExportFormat, FitOutcome, ImageStagingEvent, ImageStagingState,
     ImageVisualKind, ListKind, StyleSet, TemplateKind,
@@ -511,6 +512,56 @@ fn template_load_keeps_vault_identity_and_keeps_saving(cx: &mut TestAppContext) 
     let saved = vault.load_document(&doc.id).expect("template content saved");
     assert_eq!(saved.title, "Untitled Document");
     assert_eq!(saved.tags, vec!["work".to_string()]);
+}
+
+/// An imported image carries its bytes onto the page: the layout builds a decodable image source
+/// for the row (the canvas paints real pixels instead of the built-in figure well).
+#[parallax::gpui::test]
+fn imported_image_bytes_become_a_paintable_source(cx: &mut TestAppContext) {
+    // A valid 1×1 opaque-red PNG.
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0,
+        0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+        0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let mut doc = Document::new("img", "Image", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "before");
+    doc.insert_image_after(
+        0,
+        everyword_core::ImageBlock {
+            asset_id: "photo.png".into(),
+            alt_text: "A red pixel".into(),
+            intrinsic: everyword_core::ImageDimensions { width_px: 1, height_px: 1 },
+            display_width_pt: 120.0,
+            display_height_pt: 120.0,
+            visual: ImageVisualKind::External,
+            align: everyword_core::TextAlign::Center,
+            crop: Default::default(),
+            page_break_before: false,
+            asset_bytes: PNG_1X1.to_vec(),
+            asset_format: "png".into(),
+        },
+    );
+    let (shell, vcx) = setup_editor(cx, doc);
+    vcx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    shell.read_with(vcx, |s, _| {
+        let row = s
+            .doc_layout()
+            .rows
+            .iter()
+            .find(|row| matches!(row.kind, VisualRowKind::Image { .. }))
+            .expect("the imported image lays out as an image row");
+        let VisualRowKind::Image { image_bounds, source, .. } = &row.kind else { return };
+        assert!(source.is_some(), "imported bytes become an image source");
+        let expected = px(120. * s.doc_layout().scale);
+        assert_eq!(image_bounds.size.width, expected, "the display width is honoured");
+    });
 }
 
 /// Clipboard actions while editing a header/footer cell must target the band (paste) or be inert
