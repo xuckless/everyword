@@ -687,6 +687,12 @@ impl StyleSet {
                     num.counter = candidate.0.clone();
                     num
                 }),
+                // A self-flow (`action-item` -> `action-item`) clones to a self-flow on the
+                // new style; flows to other styles are inherited unchanged.
+                next_style: match &template.next_style {
+                    Some(next) if next == base => Some(candidate.clone()),
+                    other => other.clone(),
+                },
                 ..template
             },
         );
@@ -886,5 +892,17 @@ mod tests {
         };
         assert_eq!(counter("follow-up"), Some("follow-up".to_string()));
         assert_eq!(counter("question"), Some("question".to_string()));
+        // A self-flowing base (`action-item` -> itself) clones to a self-flow on the clone,
+        // not a flow back into the original style.
+        let mut notes = StyleSet::meeting_notes_preset();
+        let mine = notes.create_custom("My Action", &StyleId::new("action-item"));
+        assert_eq!(mine, Ok(StyleId::new("my-action")));
+        assert_eq!(
+            notes.next_style_for(&StyleId::new("my-action")),
+            Ok(StyleId::new("my-action")),
+            "clone of a self-flowing style flows to itself"
+        );
+        // A flow to a *different* style is inherited unchanged (question -> answer).
+        assert_eq!(set.next_style_for(&id), Ok(StyleId::new("answer")));
     }
 }
