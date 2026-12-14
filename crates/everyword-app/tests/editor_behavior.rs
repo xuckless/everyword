@@ -536,6 +536,41 @@ fn template_load_keeps_vault_identity_and_keeps_saving(cx: &mut TestAppContext) 
     assert_eq!(saved.tags, vec!["work".to_string()]);
 }
 
+/// Undo after an autosave must not restore the history snapshot's stale vault revision: the save
+/// bumped the live copy's revision outside `edit()`, and a stale restore makes every later save
+/// fail the stale-copy check — bricking autosave and blocking window close for the session.
+#[parallax::gpui::test]
+fn undo_after_autosave_keeps_saving(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("temporary vault");
+    let vault = everyword_store::Vault::open(dir.path()).expect("vault opens");
+    let mut doc = Document::new("u2", "UndoSave", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "start");
+    vault.save_document(&mut doc).expect("first save");
+    let (shell, vcx) = setup_editor_with_vault(cx, doc.clone(), Some(vault.clone()));
+    let text = |vcx: &mut VisualTestContext| shell.read_with(vcx, |s, _| s.document().blocks[0].plain_text());
+    vcx.update(|window, cx| shell.update(cx, |s, cx| s.set_caret_for_test(DocPos::at(0, 5), window, cx)));
+
+    vcx.simulate_input("a");
+    assert_eq!(text(vcx), "starta");
+    // Autosave commits and bumps the live revision past the history snapshot's.
+    vcx.dispatch_action(everyword_app::SaveDocument);
+    vcx.run_until_parked();
+    let live_revision = shell.read_with(vcx, |s, _| s.document().saved_revision);
+    assert!(live_revision > doc.saved_revision, "save bumped the live revision");
+
+    vcx.dispatch_action(Undo);
+    assert_eq!(text(vcx), "start");
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.document().saved_revision, live_revision, "undo keeps the live vault revision");
+    });
+
+    // The next save passes the stale-copy check and persists the undone text.
+    vcx.dispatch_action(everyword_app::SaveDocument);
+    vcx.run_until_parked();
+    let saved = vault.load_document(&doc.id).expect("save after undo");
+    assert_eq!(saved.blocks[0].plain_text(), "start");
+}
+
 /// An imported image carries its bytes onto the page: the layout builds a decodable image source
 /// for the row (the canvas paints real pixels instead of the built-in figure well).
 #[parallax::gpui::test]

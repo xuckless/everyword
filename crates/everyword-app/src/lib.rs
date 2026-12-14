@@ -2997,9 +2997,14 @@ impl EditorShell {
         } else {
             self.history.redo_with_caret(current, caret_now)
         };
-        let Some((document, caret)) = restored else {
+        let Some((mut document, caret)) = restored else {
             return;
         };
+        // History snapshots carry the revision of when they were recorded; a save since then
+        // bumped the live copy's revision, and restoring the stale one would make every later
+        // save fail the stale-copy check (the window could then never close). Keep the live
+        // revision, as `restore_snapshot` does.
+        document.saved_revision = self.document.saved_revision;
         self.document = document;
         // IME composition and Band editing refer to the pre-undo text/layout: both go stale
         // (a marked range in a shortened header would panic on next replace; a Band target on a
@@ -3019,7 +3024,11 @@ impl EditorShell {
         self.sync_identity_fields(window, cx);
         self.clamp_selection(window, cx);
         self.refresh_find();
-        self.select_current_match(window, cx);
+        // A restored caret names where the undone edit began; re-selecting the current find
+        // match would silently move it.
+        if caret.is_none() {
+            self.select_current_match(window, cx);
+        }
         self.caret_reveal = CaretReveal::Pending;
         self.mark_dirty(cx);
     }
