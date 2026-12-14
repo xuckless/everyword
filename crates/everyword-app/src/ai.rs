@@ -561,6 +561,609 @@ fn word_align_edits(original: &str, corrected: &str) -> Vec<everyword_core::GecE
     edits
 }
 
+// ---------------------------------------------------------------------------
+// The voice pack's Unigram tokenizer (tokenizer.json): pocket-tts text
+// normalization as an ordered rule table read from the file, then a Viterbi
+// search over piece scores. The structural regexes in the pack's normalizer
+// become named rules; unknown regexes are skipped, never misapplied.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum NormRule {
+    /// Replace every char in the set with the content (runs collapsed when set).
+    Fold { chars: std::collections::HashSet<char>, content: String, collapse_runs: bool, classes: CharClasses },
+    Str(String, String),
+    ColonOrPunctToCommaSpace,
+    StripPunctBeforeTerminator,
+    CollapseSpaces,
+    TrimTrailingQuotes,
+    DropTrailingApostropheAfterPunct,
+    CapitalizeFirst,
+    AppendPeriodIfAlphanumeric,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CharClasses {
+    control: bool,
+    space: bool,
+}
+
+fn parse_char_class(pattern: &str) -> Option<(std::collections::HashSet<char>, CharClasses, bool)> {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Tok {
+        Ch(char),
+        Cc,
+        Space,
+        Escaped(char),
+    }
+    let inner = pattern.strip_prefix('[')?;
+    let (inner, collapse_runs) = if let Some(stripped) = inner.strip_suffix("]+") {
+        (stripped, true)
+    } else {
+        (inner.strip_suffix(']')?, false)
+    };
+    let chars: Vec<char> = inner.chars().collect();
+    let mut tokens: Vec<Tok> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() {
+            match chars[i + 1] {
+                'p' => {
+                    let mut j = i + 2;
+                    let mut name = String::new();
+                    while j < chars.len() && chars[j] != '}' {
+                        name.push(chars[j]);
+                        j += 1;
+                    }
+                    if name == "Cc" {
+                        tokens.push(Tok::Cc);
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                's' => tokens.push(Tok::Space),
+                escaped => tokens.push(Tok::Escaped(escaped)),
+            }
+            i += 2;
+            continue;
+        }
+        tokens.push(Tok::Ch(ch));
+        i += 1;
+    }
+    let mut set = std::collections::HashSet::new();
+    let mut classes = CharClasses::default();
+    for token in &tokens {
+        match token {
+            Tok::Ch(c) | Tok::Escaped(c) => {
+                set.insert(*c);
+            }
+            Tok::Cc => classes.control = true,
+            Tok::Space => classes.space = true,
+        }
+    }
+    // Ranges: an unescaped '-' between two plain chars expands a-b.
+    for triple in tokens.windows(3) {
+        if let [Tok::Ch(lo), Tok::Ch('-'), Tok::Ch(hi)] = triple
+            && (*lo as u32) < (*hi as u32)
+            && (*hi as u32) - (*lo as u32) < 0x300
+        {
+            for code in *lo as u32..=*hi as u32 {
+                if let Some(ch) = char::from_u32(code) {
+                    set.insert(ch);
+                }
+            }
+        }
+    }
+    Some((set, classes, collapse_runs))
+}
+
+fn norm_rule(pattern: &serde_json::Value, content: &str) -> Option<NormRule> {
+    if let Some(text) = pattern.get("String").and_then(|v| v.as_str()) {
+        return Some(NormRule::Str(text.to_string(), content.to_string()));
+    }
+    let regex = pattern.get("Regex")?.as_str()?;
+    if regex.starts_with('[') && let Some((chars, classes, collapse_runs)) = parse_char_class(regex) {
+        return Some(NormRule::Fold { chars, content: content.to_string(), collapse_runs, classes });
+    }
+    let rule = if regex.contains("(?<!\\S):") {
+        NormRule::ColonOrPunctToCommaSpace
+    } else if regex.starts_with("(?:") {
+        NormRule::StripPunctBeforeTerminator
+    } else if regex == "\\s+" {
+        NormRule::CollapseSpaces
+    } else if regex == "\"+$" {
+        NormRule::TrimTrailingQuotes
+    } else if regex.contains("(?<=[.!?,;])") {
+        NormRule::DropTrailingApostropheAfterPunct
+    } else if regex.starts_with('^') && regex.chars().count() == 2 {
+        NormRule::CapitalizeFirst
+    } else if regex.contains("Alphabetic") {
+        NormRule::AppendPeriodIfAlphanumeric
+    } else {
+        return None;
+    };
+    Some(rule)
+}
+
+fn apply_norm_rule(text: &str, rule: &NormRule) -> String {
+    match rule {
+        NormRule::Fold { chars, content, collapse_runs, classes } => {
+            let mut out = String::new();
+            let mut in_run = false;
+            for ch in text.chars() {
+                let hit = chars.contains(&ch) || (classes.control && ch.is_control()) || (classes.space && ch.is_whitespace());
+                if hit {
+                    if !(*collapse_runs && in_run) {
+                        out.push_str(content);
+                    }
+                    in_run = true;
+                } else {
+                    out.push(ch);
+                    in_run = false;
+                }
+            }
+            out
+        }
+        NormRule::Str(from, to) => text.replace(from.as_str(), to.as_str()),
+        NormRule::ColonOrPunctToCommaSpace => {
+            let chars: Vec<char> = text.chars().collect();
+            let mut out = String::new();
+            for (ix, ch) in chars.iter().enumerate() {
+                let punct = ";()".contains(*ch);
+                let colon_edge = *ch == ':' && (ix == 0 || chars[ix - 1].is_whitespace() || ix + 1 >= chars.len() || chars[ix + 1].is_whitespace());
+                if punct || colon_edge {
+                    out.push_str(", ");
+                } else {
+                    out.push(*ch);
+                }
+            }
+            out
+        }
+        NormRule::StripPunctBeforeTerminator => {
+            const PUNCT: &str = "!()*,-./:;<=>?[\\]^_`{|}~";
+            let chars: Vec<char> = text.chars().collect();
+            let mut remove = vec![false; chars.len()];
+            for ix in 0..chars.len() {
+                if chars[ix] != '.' && chars[ix] != ',' {
+                    continue;
+                }
+                let mut j = ix;
+                while j > 0 {
+                    let prev = chars[j - 1];
+                    let is_dollar_after_digit = prev == '$' && j >= 2 && chars[j - 2].is_ascii_digit();
+                    if is_dollar_after_digit || !(prev.is_whitespace() || PUNCT.contains(prev)) {
+                        break;
+                    }
+                    j -= 1;
+                    remove[j] = true;
+                }
+            }
+            chars.iter().zip(remove).filter(|(_, drop)| !*drop).map(|(ch, _)| *ch).collect()
+        }
+        NormRule::CollapseSpaces => text.split_whitespace().collect::<Vec<_>>().join(" "),
+        NormRule::TrimTrailingQuotes => text.trim_end_matches('"').to_string(),
+        NormRule::DropTrailingApostropheAfterPunct => {
+            let mut out = text.to_string();
+            if out.ends_with('\'') && out.len() >= 2 && ".!?,;".contains(out[..out.len() - 1].chars().last().unwrap_or_default()) {
+                out.pop();
+            }
+            out
+        }
+        NormRule::CapitalizeFirst => {
+            let mut chars = text.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => text.to_string(),
+            }
+        }
+        NormRule::AppendPeriodIfAlphanumeric => {
+            if text.chars().last().is_some_and(|c| c.is_alphanumeric()) {
+                format!("{text}.")
+            } else {
+                text.to_string()
+            }
+        }
+    }
+}
+
+/// Pocket-tts sentence preparation before tokenizing: collapse whitespace,
+/// capitalize the first letter, ensure terminal punctuation, and pad very
+/// short prompts so the model gets enough tokens to work with.
+pub fn prepare_tts_text(text: &str) -> String {
+    let mut out = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if out.is_empty() {
+        return out;
+    }
+    let mut chars = out.chars();
+    if let Some(first) = chars.next() {
+        out = first.to_uppercase().chain(chars).collect();
+    }
+    if !out.ends_with(['.', '!', '?', '…']) {
+        out.push('.');
+    }
+    if out.split_whitespace().count() <= 4 {
+        out = format!("        {out}");
+    }
+    out
+}
+
+/// The voice pack's tokenizer: normalization rules + Unigram pieces.
+#[derive(Debug)]
+pub struct UnigramTokenizer {
+    rules: Vec<NormRule>,
+    pieces: std::collections::HashMap<String, (u32, f32)>,
+    byte_ids: [Option<u32>; 256],
+    unk_id: u32,
+    max_piece_chars: usize,
+}
+
+impl UnigramTokenizer {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let root: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut rules = Vec::new();
+        if let Some(normalizers) = root["normalizer"]["normalizers"].as_array() {
+            for entry in normalizers {
+                let content = entry["content"].as_str().unwrap_or("");
+                if let Some(rule) = norm_rule(&entry["pattern"], content) {
+                    // The capitalize rules arrive as one row per letter; keep one.
+                    if matches!(rule, NormRule::CapitalizeFirst) && rules.iter().any(|r| matches!(r, NormRule::CapitalizeFirst)) {
+                        continue;
+                    }
+                    rules.push(rule);
+                }
+            }
+        }
+        let mut pieces = std::collections::HashMap::new();
+        let mut byte_ids = [None; 256];
+        let mut max_piece_chars = 1usize;
+        if let Some(vocab) = root["model"]["vocab"].as_array() {
+            for (id, item) in vocab.iter().enumerate() {
+                let piece = item[0].as_str().unwrap_or("");
+                let score = item[1].as_f64().unwrap_or(0.0) as f32;
+                max_piece_chars = max_piece_chars.max(piece.chars().count());
+                if let Some(hex) = piece.strip_prefix("<0x").and_then(|s| s.strip_suffix('>'))
+                    && let Ok(byte) = u8::from_str_radix(hex, 16)
+                {
+                    byte_ids[byte as usize] = Some(id as u32);
+                }
+                pieces.insert(piece.to_string(), (id as u32, score));
+            }
+        }
+        if pieces.is_empty() {
+            return Err(format!("{}: empty unigram vocabulary", path.display()));
+        }
+        Ok(Self { rules, pieces, byte_ids, unk_id: 0, max_piece_chars })
+    }
+
+    /// Normalizes (the pack's own rules, in file order), applies metaspace
+    /// (▁ for spaces, prepended), then Viterbi-segments into piece ids.
+    pub fn encode(&self, text: &str) -> Vec<i64> {
+        let mut normalized = text.to_string();
+        for rule in &self.rules {
+            normalized = apply_norm_rule(&normalized, rule);
+        }
+        let metaspace: String = std::iter::once('▁').chain(normalized.chars().map(|c| if c == ' ' { '▁' } else { c })).collect();
+        self.encode_pieces(&metaspace)
+    }
+
+    fn encode_pieces(&self, text: &str) -> Vec<i64> {
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        // best[ix] = (score, prev_ix, emitted ids for the last piece)
+        let mut best: Vec<Option<(f32, usize, Vec<i64>)>> = vec![None; n + 1];
+        best[0] = Some((0.0, 0, Vec::new()));
+        for start in 0..n {
+            let Some((score, _, _)) = best[start].clone() else { continue };
+            let mut piece = String::new();
+            let mut matched = false;
+            for end in start + 1..=(start + self.max_piece_chars).min(n) {
+                piece.push(chars[end - 1]);
+                if let Some((id, piece_score)) = self.pieces.get(&piece) {
+                    matched = true;
+                    let candidate = score + piece_score;
+                    if best[end].as_ref().is_none_or(|(current, _, _)| candidate > *current) {
+                        best[end] = Some((candidate, start, vec![i64::from(*id)]));
+                    }
+                }
+            }
+            if !matched {
+                // Byte fallback: one penalty piece per UTF-8 byte, else <unk>.
+                let mut buf = [0u8; 4];
+                let encoded = chars[start].encode_utf8(&mut buf);
+                let bytes = encoded.as_bytes();
+                let mut ids = Vec::new();
+                for byte in bytes {
+                    match self.byte_ids[usize::from(*byte)] {
+                        Some(id) => ids.push(i64::from(id)),
+                        None => ids.push(i64::from(self.unk_id)),
+                    }
+                }
+                let candidate = score - 20.0 * bytes.len() as f32;
+                let end = start + 1;
+                if best[end].as_ref().is_none_or(|(current, _, _)| candidate > *current) {
+                    best[end] = Some((candidate, start, ids));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut at = n;
+        while at > 0 {
+            match &best[at] {
+                Some((_, prev, ids)) => {
+                    let mut segment = ids.clone();
+                    segment.reverse();
+                    out.extend(segment);
+                    at = *prev;
+                }
+                None => {
+                    out.push(i64::from(self.unk_id));
+                    at -= 1;
+                }
+            }
+        }
+        out.reverse();
+        out
+    }
+}
+
+/// A tiny deterministic gaussian source for the flow head's noise (the pack
+/// samples with temperature 0.3; the seed only needs to vary between calls).
+struct NoiseRng(u64);
+
+impl NoiseRng {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn gaussian(&mut self) -> f32 {
+        // Box–Muller, one sample per pair of uniforms (the sine half is dropped).
+        let u1 = ((self.next_u64() >> 40) as f32 + 1.0) / ((1 << 24) as f32 + 2.0);
+        let u2 = (self.next_u64() >> 40) as f32 / (1 << 24) as f32;
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f32::consts::PI * u2).cos()
+    }
+}
+
+/// The voice pack: Phonon flow model + Mimi decoder + its Unigram tokenizer and
+/// default voice latents, loaded lazily from the vault pack directory.
+pub struct PhononTts {
+    tokenizer: UnigramTokenizer,
+    voice: Vec<f32>,
+    #[cfg(not(any(target_os = "android", target_family = "wasm")))]
+    flow: std::sync::Mutex<ort::session::Session>,
+    #[cfg(not(any(target_os = "android", target_family = "wasm")))]
+    decoder: std::sync::Mutex<ort::session::Session>,
+    #[cfg(not(any(target_os = "android", target_family = "wasm")))]
+    environment: ort::environment::Environment,
+}
+
+impl PhononTts {
+    pub fn load(dir: &Path) -> Result<Self, String> {
+        let tokenizer = UnigramTokenizer::load(&dir.join("tokenizer.json"))?;
+        let voice_bytes = std::fs::read(dir.join("voices/default.bin")).map_err(|e| format!("voices/default.bin: {e}"))?;
+        if voice_bytes.len() % 4 != 0 || voice_bytes.is_empty() {
+            return Err("voices/default.bin: not float32 latents".to_string());
+        }
+        let flat: Vec<f32> = voice_bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // The file is [1, 512, frames]; the graph wants [1, frames, 512].
+        let frames = flat.len() / 512;
+        let mut voice = vec![0.0f32; flat.len()];
+        for frame in 0..frames {
+            for dim in 0..512 {
+                voice[frame * 512 + dim] = flat[dim * frames + frame];
+            }
+        }
+        #[cfg(any(target_os = "android", target_family = "wasm"))]
+        {
+            let _ = dir;
+            Err("The neural voice pack is not available in this build".to_string())
+        }
+        #[cfg(not(any(target_os = "android", target_family = "wasm")))]
+        {
+            let environment = ort_environment()?;
+            let flow_model = dir.join("onnx/model_int8.onnx");
+            let flow = ort::session::Session::builder(&environment)
+                .map_err(|e| e.to_string())?
+                .commit_from_file(&flow_model)
+                .map_err(|e| format!("{}: {e}", flow_model.display()))?;
+            let decoder_model = dir.join("onnx/mimi_decoder_int8.onnx");
+            let decoder = ort::session::Session::builder(&environment)
+                .map_err(|e| e.to_string())?
+                .commit_from_file(&decoder_model)
+                .map_err(|e| format!("{}: {e}", decoder_model.display()))?;
+            Ok(Self { tokenizer, voice, flow: std::sync::Mutex::new(flow), decoder: std::sync::Mutex::new(decoder), environment })
+        }
+    }
+
+    /// Synthesizes `text` (sentence by sentence) to a complete 24 kHz WAV.
+    #[cfg(not(any(target_os = "android", target_family = "wasm")))]
+    pub fn synthesize_wav(&self, text: &str) -> Result<Vec<u8>, String> {
+        let mut pcm: Vec<f32> = Vec::new();
+        for range in everyword_core::split_sentences(text).into_iter().take(200) {
+            let sentence = prepare_tts_text(&text[range]);
+            if sentence.trim().is_empty() {
+                continue;
+            }
+            let frames = self.synthesize_sentence(&sentence)?;
+            let decoded = self.decode_frames(&frames)?;
+            pcm.extend(decoded);
+        }
+        if pcm.is_empty() {
+            return Err("Nothing to synthesize".to_string());
+        }
+        Ok(encode_wav(&pcm, 24_000))
+    }
+
+    #[cfg(any(target_os = "android", target_family = "wasm"))]
+    pub fn synthesize_wav(&self, _text: &str) -> Result<Vec<u8>, String> {
+        Err("The neural voice pack is not available in this build".to_string())
+    }
+
+    /// One sentence of flow-model latents (32-dim frames at 12.5 fps), following
+    /// the exported graph's contract: prompt once with text + voice, then step
+    /// 8 frames at a time carrying KV presents and the last latent only.
+    #[cfg(not(any(target_os = "android", target_family = "wasm")))]
+    fn synthesize_sentence(&self, sentence: &str) -> Result<Vec<f32>, String> {
+        use ort::value::Tensor;
+        let ids = self.tokenizer.encode(sentence);
+        let voice_frames = self.voice.len() / 512;
+        let layer_count = 6usize;
+        let mut rng = NoiseRng(seed_from_clock());
+        let noise = |rng: &mut NoiseRng| -> Vec<f32> { (0..8 * 32).map(|_| rng.gaussian() * 0.3f32.sqrt()).collect() };
+        let empty_kv = |len: usize| -> Vec<(Vec<i64>, Vec<f32>)> {
+            (0..layer_count).flat_map(|_| vec![(vec![1i64, 8, len as i64, 64], Vec::new()), (vec![1i64, 8, len as i64, 64], Vec::new())]).collect()
+        };
+        let run = |flow: &mut ort::session::Session,
+                   input_ids: Vec<i64>,
+                   prompt: Vec<f32>,
+                   prompt_frames: usize,
+                   past_audio: Vec<f32>,
+                   kv: &[(Vec<i64>, Vec<f32>)],
+                   positions: Vec<i64>,
+                   mask_len: usize,
+                   rng: &mut NoiseRng|
+         -> Result<(Vec<f32>, Vec<f32>, Vec<(Vec<i64>, Vec<f32>)>), String> {
+            let mut inputs: Vec<(std::borrow::Cow<'_, str>, ort::session::SessionInputValue<'_>)> = Vec::new();
+            let ids_tensor = Tensor::<i64>::from_array((vec![1, input_ids.len() as i64], input_ids)).map_err(|e| e.to_string())?;
+            inputs.push(("input_ids".into(), ids_tensor.into()));
+            let prompt_tensor = Tensor::<f32>::from_array((vec![1, prompt_frames as i64, 512], prompt)).map_err(|e| e.to_string())?;
+            inputs.push(("audio_prompt_latents".into(), prompt_tensor.into()));
+            let mask_tensor = Tensor::<i64>::from_array((vec![1, mask_len as i64], vec![1i64; mask_len])).map_err(|e| e.to_string())?;
+            inputs.push(("attention_mask".into(), mask_tensor.into()));
+            let pos_tensor = Tensor::<i64>::from_array((vec![1, positions.len() as i64], positions)).map_err(|e| e.to_string())?;
+            inputs.push(("position_ids".into(), pos_tensor.into()));
+            let past_frames = past_audio.len() / 32;
+            let past_tensor = Tensor::<f32>::from_array((vec![1, past_frames as i64, 32], past_audio)).map_err(|e| e.to_string())?;
+            inputs.push(("past_key_values.audio_latents".into(), past_tensor.into()));
+            let noise_tensor = Tensor::<f32>::from_array((vec![1, 8, 32], noise(rng))).map_err(|e| e.to_string())?;
+            inputs.push(("noise".into(), noise_tensor.into()));
+            for (layer, pair) in kv.chunks(2).enumerate() {
+                for (suffix, (shape, data)) in ["key", "value"].into_iter().zip(pair.iter()) {
+                    let tensor = Tensor::<f32>::from_array((shape.clone(), data.clone())).map_err(|e| e.to_string())?;
+                    inputs.push((format!("past_key_values.{layer}.{suffix}").into(), tensor.into()));
+                }
+            }
+            let outputs = flow.run(inputs).map_err(|e| e.to_string())?;
+            let (_, latents) = outputs["audio_latents"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+            let (_, eos) = outputs["eos_logits"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+            let mut presents = Vec::new();
+            for layer in 0..layer_count {
+                for suffix in ["key", "value"] {
+                    let name = format!("present.{layer}.{suffix}");
+                    let (_shape, data) = outputs[name.as_str()].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+                    // Present K/V are [1, 8, sequence, 64]; derive sequence from the data.
+                    presents.push((vec![1, 8, (data.len() / 512) as i64, 64], data.to_vec()));
+                }
+            }
+            Ok((latents.to_vec(), eos.to_vec(), presents))
+        };
+        let mut flow = self.flow.lock().map_err(|_| "voice session lock poisoned".to_string())?;
+        let text_len = ids.len();
+        let prompt_len = voice_frames + 8;
+        let (latents, eos, mut kv) = run(
+            &mut flow,
+            ids,
+            self.voice.clone(),
+            voice_frames,
+            Vec::new(),
+            &empty_kv(0),
+            (0..(text_len + prompt_len) as i64).collect(),
+            text_len + prompt_len,
+            &mut rng,
+        )?;
+        let mut frames: Vec<f32> = latents;
+        let mut total = text_len + prompt_len;
+        let frames_after_eos = if sentence.split_whitespace().count() <= 4 { 3 } else { 1 };
+        let mut keep_frames = frames.len() / 32;
+        if let Some(at) = eos.iter().position(|logit| *logit > 4.0) {
+            keep_frames = keep_frames.min(at + frames_after_eos);
+        }
+        while keep_frames >= frames.len() / 32 {
+            let last_latent = frames[frames.len().saturating_sub(32)..].to_vec();
+            let (latents, eos, presents) = run(
+                &mut flow,
+                Vec::new(),
+                Vec::new(),
+                0,
+                last_latent,
+                &kv,
+                (total as i64..(total + 8) as i64).collect(),
+                total + 8,
+                &mut rng,
+            )?;
+            kv = presents;
+            total += 8;
+            let new_frames = &latents[latents.len().saturating_sub(8 * 32)..];
+            if let Some(at) = eos.iter().position(|logit| *logit > 4.0) {
+                let base = frames.len() / 32;
+                keep_frames = keep_frames.min(base + at + frames_after_eos);
+                frames.extend_from_slice(new_frames);
+                break;
+            }
+            frames.extend_from_slice(new_frames);
+            if frames.len() / 32 > 1500 {
+                break;
+            }
+        }
+        frames.truncate(keep_frames * 32);
+        Ok(frames)
+    }
+
+    #[cfg(not(any(target_os = "android", target_family = "wasm")))]
+    fn decode_frames(&self, frames: &[f32]) -> Result<Vec<f32>, String> {
+        use ort::value::Tensor;
+        if frames.is_empty() {
+            return Ok(Vec::new());
+        }
+        let frame_count = frames.len() / 32;
+        let latents = Tensor::<f32>::from_array((vec![1, frame_count as i64, 32], frames.to_vec())).map_err(|e| e.to_string())?;
+        let count = Tensor::<i64>::from_array((vec![1], vec![frame_count as i64])).map_err(|e| e.to_string())?;
+        let mut decoder = self.decoder.lock().map_err(|_| "voice decoder lock poisoned".to_string())?;
+        let outputs = decoder
+            .run(ort::inputs!["audio_latents" => latents, "num_frames" => count])
+            .map_err(|e| e.to_string())?;
+        let (_, audio) = outputs["audio_values"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+        let (_, lengths) = outputs["audio_lengths"].try_extract_tensor::<i64>().map_err(|e| e.to_string())?;
+        let take = lengths.first().copied().unwrap_or(audio.len() as i64).clamp(0, audio.len() as i64) as usize;
+        Ok(audio[..take].to_vec())
+    }
+}
+
+fn seed_from_clock() -> u64 {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9E37_79B9);
+    nanos ^ (std::process::id() as u64).wrapping_mul(0x2545_F491_4F6C_DD1D) | 1
+}
+
+/// Encodes mono float PCM as a 16-bit WAV (the shape every OS player accepts).
+pub fn encode_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+    let data_len = (samples.len() * 2) as u32;
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for sample in samples {
+        let clamped = sample.clamp(-1.0, 1.0);
+        out.extend_from_slice(&((clamped * i16::MAX as f32) as i16).to_le_bytes());
+    }
+    out
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,6 +1228,80 @@ mod tests {
         for expected in [("has", "have"), ("a", "an"), ("go", "went")] {
             assert!(pairs.iter().any(|(f, s)| f == expected.0 && s == expected.1), "expected {expected:?} in {pairs:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tts_text_preparation_table() {
+        let cases = [
+            ("Hello world.", "        Hello world."),
+            ("hello world this is a longer sentence", "Hello world this is a longer sentence."),
+            ("two\nlines   here", "        Two lines here."),
+            ("already punctuated!", "        Already punctuated!"),
+            ("", ""),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(prepare_tts_text(text), expected, "case: {text:?}");
+        }
+    }
+
+    #[test]
+    fn unigram_encoding_viterbi_and_byte_fallback() -> Result<(), Box<dyn std::error::Error>> {
+        // A tiny unigram pack: "▁hello" beats its pieces; an uncovered char
+        // falls back to byte pieces; normalization folds curly quotes.
+        let dir = tempfile::tempdir()?;
+        let vocab: Vec<(String, f64)> = [
+            ("\u{0}<unk>", 0.0), ("▁h", -5.0), ("ello", -5.0), ("▁hello", -2.0), ("▁", -9.0),
+            ("<0xE2>", -1.0), ("<0x82>", -1.0), ("<0xAC>", -1.0), ("\"", -3.0),
+        ].iter().map(|(p, s)| (p.to_string(), *s)).collect();
+        let mut byte_pieces: Vec<(String, f64)> = (0..256).map(|b| (format!("<0x{b:02X}>"), -50.0)).collect();
+        byte_pieces.extend(vocab);
+        let json = serde_json::json!({
+            "normalizer": {"type": "Sequence", "normalizers": [
+                {"type": "Replace", "pattern": {"Regex": "[“”]"}, "content": "\""},
+                {"type": "Replace", "pattern": {"Regex": "\\s+"}, "content": " "},
+            ]},
+            "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true},
+            "model": {"type": "Unigram", "unk_id": 0, "byte_fallback": true, "vocab": byte_pieces},
+        });
+        let path = dir.path().join("tokenizer.json");
+        std::fs::write(&path, json.to_string())?;
+        let tokenizer = UnigramTokenizer::load(&path)?;
+        let hello_id = tokenizer.pieces["▁hello"].0;
+        assert_eq!(tokenizer.encode("hello"), vec![i64::from(hello_id)], "one best piece wins");
+        assert_eq!(tokenizer.encode("“"), vec![i64::from(tokenizer.pieces["▁"].0), i64::from(tokenizer.pieces["\""].0)], "curly quote folds to straight, after the metaspace mark");
+        let euro = tokenizer.encode("€");
+        assert_eq!(euro.len(), 4, "metaspace plus three byte pieces, got {euro:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn wav_encoding_is_pcm16_mono() {
+        let wav = encode_wav(&[0.0, 1.0, -1.0, 0.5], 24_000);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().expect("rate")), 24_000);
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().expect("len")), 8);
+        assert_eq!(i16::from_le_bytes(wav[44..46].try_into().expect("s0")), 0);
+        assert_eq!(i16::from_le_bytes(wav[46..48].try_into().expect("s1")), i16::MAX);
+        assert_eq!(i16::from_le_bytes(wav[48..50].try_into().expect("s2")), -i16::MAX);
+    }
+
+    #[test]
+    #[ignore = "needs the downloaded voice pack under models/tts"]
+    fn phonon_synthesizes_non_silent_speech() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/tts");
+        if !dir.join("onnx/model_int8.onnx").exists() {
+            return Ok(());
+        }
+        let engine = PhononTts::load(&dir)?;
+        // The Unigram port must reproduce the reference ids for this sentence.
+        assert_eq!(engine.tokenizer.encode("Hello from Phonon."), vec![3248, 744, 949, 1286, 697, 860, 663]);
+        let wav = engine.synthesize_wav("Hello from Phonon. This is a test.")?;
+        assert!(wav.len() > 44 + 24_000 * 2 / 2, "at least half a second of audio: {} bytes", wav.len());
+        let samples: Vec<i16> = wav[44..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+        let rms = (samples.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>() / samples.len() as f64).sqrt();
+        assert!(rms > 300.0, "synthesized speech is not silence (rms {rms})");
         Ok(())
     }
 

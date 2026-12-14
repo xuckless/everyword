@@ -430,6 +430,8 @@ pub struct EditorShell {
     gec: Option<std::sync::Arc<crate::ai::GecOnnx>>,
     /// Why the grammar pack failed to load, shown once when the backend is picked.
     gec_error: Option<String>,
+    /// In-flight speech synthesis/transcription poll, while one runs.
+    speech_task: Option<parallax::gpui::Task<()>>,
     /// What the inspector widgets last showed; see [`EditorShell::sync_inspector_widgets`].
     inspector_synced: Option<InspectorInputs>,
     pub(crate) find_options: FindOptions,
@@ -1146,6 +1148,7 @@ impl EditorShell {
             pack_task: None,
             gec: None,
             gec_error: None,
+            speech_task: None,
             inspector_synced: None,
             find_options: FindOptions::default(),
             find_query: String::new(),

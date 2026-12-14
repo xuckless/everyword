@@ -129,23 +129,98 @@ const LINUX_TTS: &[(&str, &[&str])] = &[
     ("flite", &["-t"]),
 ];
 
-/// The OS text-to-speech adapter. Linux speaks through speech-dispatcher/espeak when
-/// the user has them installed (0 MB bundled); macOS would be `AVSpeechSynthesizer`,
-/// Windows `Windows.Media.SpeechSynthesis`/SAPI, and web the Web Speech API — those
-/// FFI adapters are not linked yet and report `Unavailable` instead of silence.
+/// Programs that play a WAV file, tried in order, as data: the neural voice
+/// pack renders audio itself and the OS only has to play the result.
+#[cfg(target_os = "linux")]
+const WAV_PLAYERS: &[(&str, &[&str])] = &[("pw-play", &[]), ("paplay", &[]), ("aplay", &[]), ("ffplay", &["-nodisp", "-autoexit"])];
+#[cfg(target_os = "macos")]
+const WAV_PLAYERS: &[(&str, &[&str])] = &[("afplay", &[])];
+#[cfg(target_os = "windows")]
+const WAV_PLAYERS: &[(&str, &[&str])] = &[("cmd", &["/C", "start", ""])];
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+const WAV_PLAYERS: &[(&str, &[&str])] = &[];
+
+/// The text-to-speech adapter. With the neural voice pack installed it speaks
+/// with Phonon (rendered to WAV, played by the OS player); otherwise Linux
+/// speaks through speech-dispatcher/espeak when installed (0 MB bundled), and
+/// other platforms report `Unavailable` until their native voice is linked.
 pub struct OsTts {
     child: Mutex<Option<Child>>,
+    phonon: Option<std::sync::Arc<crate::ai::PhononTts>>,
+    phonon_error: Option<String>,
 }
 
 impl Default for OsTts {
     fn default() -> Self {
-        Self { child: Mutex::new(None) }
+        Self { child: Mutex::new(None), phonon: None, phonon_error: None }
     }
 }
 
 impl OsTts {
     fn take_child(&self) -> Option<Child> {
         self.child.lock().ok().and_then(|mut guard| guard.take())
+    }
+
+    /// Loads the neural voice pack from its vault directory on first use.
+    /// Returns true when a voice engine is live afterwards.
+    pub fn ensure_phonon(&mut self, dir: &std::path::Path) -> bool {
+        if self.phonon.is_some() {
+            return true;
+        }
+        if self.phonon_error.is_some() {
+            return false;
+        }
+        match crate::ai::PhononTts::load(dir) {
+            Ok(engine) => {
+                self.phonon = Some(std::sync::Arc::new(engine));
+                true
+            }
+            Err(reason) => {
+                self.phonon_error = Some(reason);
+                false
+            }
+        }
+    }
+
+    pub fn has_phonon(&self) -> bool {
+        self.phonon.is_some()
+    }
+
+    pub fn phonon_arc(&self) -> Option<std::sync::Arc<crate::ai::PhononTts>> {
+        self.phonon.clone()
+    }
+
+    pub fn phonon_error(&self) -> Option<&str> {
+        self.phonon_error.as_deref()
+    }
+
+    /// Writes synthesized WAV bytes to the temp file every read-aloud uses and
+    /// starts the OS player on it.
+    pub fn write_and_play(&mut self, wav: &[u8]) -> Result<std::path::PathBuf, LanguageError> {
+        let path = std::env::temp_dir().join("everyword-read-aloud.wav");
+        std::fs::write(&path, wav).map_err(|e| LanguageError::Failed(format!("{}: {e}", path.display())))?;
+        self.play_wav(&path)?;
+        Ok(path)
+    }
+
+    fn play_wav(&mut self, path: &std::path::Path) -> Result<(), LanguageError> {
+        self.stop();
+        let mut last_error = None;
+        for &(program, prefix) in WAV_PLAYERS {
+            match Command::new(program).args(prefix).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                Ok(child) => {
+                    if let Ok(mut slot) = self.child.lock() {
+                        *slot = Some(child);
+                    }
+                    return Ok(());
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(LanguageError::Unavailable(format!(
+            "No audio player found to play the synthesized voice (install pw-play or paplay): {}",
+            last_error.map_or_else(|| "no player configured for this platform".to_string(), |e| e.to_string())
+        )))
     }
 }
 
@@ -157,6 +232,14 @@ impl TtsEngine for OsTts {
     fn speak(&mut self, text: &str) -> Result<(), LanguageError> {
         let text = text.trim();
         if text.is_empty() {
+            return Ok(());
+        }
+        // The editor's read-aloud synthesizes on a background thread when a
+        // pack is live; this synchronous arm keeps the trait honest for any
+        // other caller.
+        if let Some(engine) = self.phonon.clone() {
+            let wav = engine.synthesize_wav(text).map_err(LanguageError::Failed)?;
+            self.write_and_play(&wav)?;
             return Ok(());
         }
         self.stop();
@@ -442,6 +525,8 @@ impl crate::EditorShell {
                         Some(Ok(())) => {
                             this.gec = None;
                             this.gec_error = None;
+                            this.tts.phonon = None;
+                            this.tts.phonon_error = None;
                             this.refresh_diagnostics();
                             this.note(format!("{} installed", everyword_core::model_pack_spec(id).label), cx);
                         }
@@ -463,6 +548,7 @@ impl crate::EditorShell {
     /// speech state with the reason shown, never a silent no-op.
     pub(crate) fn toggle_read_aloud(&mut self, cx: &mut parallax::gpui::Context<Self>) {
         use everyword_core::{SpeechEvent, SpeechState, TtsEngine as _};
+        use parallax::gpui::AppContext as _;
         if matches!(self.speech_state, SpeechState::Speaking { .. }) {
             self.tts.stop();
             self.speech_state = everyword_core::transition_speech(
@@ -491,6 +577,48 @@ impl crate::EditorShell {
             (text, range)
         };
         let (range_start, range_end) = range;
+        // Neural voice: load the pack once, then synthesize off the UI thread;
+        // playback starts when the WAV lands (stopping meanwhile drops it).
+        if !self.tts.has_phonon()
+            && let Some(vault) = &self.vault
+            && vault.model_pack_ready(ModelPackId::Voice)
+        {
+            let dir = vault.model_pack_dir(ModelPackId::Voice);
+            if !self.tts.ensure_phonon(&dir)
+                && let Some(reason) = self.tts.phonon_error()
+            {
+                self.note(format!("The neural voice could not start ({reason}); using the system voice"), cx);
+            }
+        }
+        if let Some(engine) = self.tts.phonon_arc() && !text.trim().is_empty() {
+            self.speech_state = everyword_core::transition_speech(
+                std::mem::take(&mut self.speech_state),
+                SpeechEvent::SpeakStarted { start: range_start, end: range_end },
+            );
+            self.note("Generating speech…", cx);
+            let text = text.clone();
+            self.speech_task = Some(cx.spawn(async move |this, cx| {
+                let wav: Result<Vec<u8>, String> = cx.background_spawn(async move { engine.synthesize_wav(&text) }).await;
+                let _ = this.update(cx, |this, cx| {
+                    if !matches!(this.speech_state, SpeechState::Speaking { .. }) {
+                        return;
+                    }
+                    match wav.and_then(|bytes| this.tts.write_and_play(&bytes).map_err(|e| e.to_string())) {
+                        Ok(_) => this.note("Reading aloud…", cx),
+                        Err(reason) => {
+                            this.speech_state = everyword_core::transition_speech(
+                                std::mem::take(&mut this.speech_state),
+                                SpeechEvent::Failed { reason: reason.clone() },
+                            );
+                            this.note(reason, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }));
+            cx.notify();
+            return;
+        }
         match self.tts.speak(&text) {
             Ok(()) => {
                 self.speech_state = everyword_core::transition_speech(
