@@ -196,11 +196,25 @@ fn zip_read<'a>(entries: &'a [(String, Vec<u8>)], name: &str) -> Option<&'a [u8]
 
 // ── XML helpers ──────────────────────────────────────────────────────────────
 
+/// XML 1.0 forbids most C0 controls and U+FFFE/U+FFFF outright: Word rejects or repairs a
+/// file containing them raw, so they are stripped on the way out (and never produced by
+/// numeric character references on the way in).
+fn xml_char_ok(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | ' '..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}
+
 fn xml_escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars().filter(|&c| xml_char_ok(c)) {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn xml_unescape(text: &str) -> String {
@@ -224,7 +238,8 @@ fn xml_unescape(text: &str) -> String {
                 let code = entity.strip_prefix("#x").and_then(|h| u32::from_str_radix(h, 16).ok())
                     .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()));
                 match code.and_then(char::from_u32) {
-                    Some(c) => out.push(c),
+                    Some(c) if xml_char_ok(c) => out.push(c),
+                    Some(_) => {} // forbidden numeric reference: drop it, keep the text clean
                     None => {
                         out.push('&');
                         out.push_str(entity);
@@ -1036,14 +1051,21 @@ pub fn export_docx(doc: &Document) -> Vec<u8> {
             }
             BlockKind::Image(img) => {
                 if !img.asset_bytes.is_empty() {
-                    let ext = if img.asset_format.is_empty() { "png" } else { img.asset_format.as_str() };
+                    // The format reaches a part name and a Content_Types Override: whitelist it
+                    // (as `image_mime` does) so a crafted value cannot break out of the XML.
+                    let ext = match img.asset_format.as_str() {
+                        "jpeg" | "jpg" | "gif" | "bmp" | "webp" => img.asset_format.as_str(),
+                        _ => "png",
+                    };
                     let part = format!("word/media/image{}.{ext}", media.len() + 1);
                     let rid = format!("rId{}", media.len() + 10);
                     media.push((rid.clone(), part, img.asset_bytes.clone()));
                     let cx = (img.display_width_pt * 12700.0) as i64;
                     let cy = (img.display_height_pt * 12700.0) as i64;
+                    // docPr ids must be unique per drawing; Word may reject duplicates.
+                    let doc_pr_id = media.len();
                     let drawing = format!(
-                        "<w:r><w:drawing><wp:inline><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"1\" name=\"Image\" descr=\"{}\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:blipFill><a:blip r:embed=\"{rid}\"/></pic:blipFill><pic:spPr><a:xfrm><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>",
+                        "<w:r><w:drawing><wp:inline><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"{doc_pr_id}\" name=\"Image\" descr=\"{}\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:blipFill><a:blip r:embed=\"{rid}\"/></pic:blipFill><pic:spPr><a:xfrm><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>",
                         xml_escape(&img.alt_text)
                     );
                     body.push_str(&docx_paragraph(None, None, img.page_break_before, drawing));
@@ -1150,8 +1172,9 @@ pub fn export_docx(doc: &Document) -> Vec<u8> {
 struct DocxPara {
     style: Option<String>,
     runs: Vec<InlineRun>,
-    mono: bool,
     embeds: Vec<String>,
+    /// Drawing alternate text (`wp:docPr descr`), the caption travels with the figure.
+    alt: Option<String>,
     page_break_before: bool,
     /// A Word list item's marker kind and indent level, from `w:numPr` + `numbering.xml`.
     list: Option<ListKind>,
@@ -1189,7 +1212,8 @@ fn docx_style_map(id: &str) -> &'static str {
 /// `w:t`, breaks in `w:br`, bold/italic/underline/strike/mono from `w:rPr`).
 enum DocxBlock {
     Para(DocxPara),
-    Table(Vec<Vec<String>>),
+    /// Rows of cell texts, plus whether the first row carried `w:tblHeader`.
+    Table(Vec<Vec<String>>, bool),
 }
 
 /// `word/numbering.xml` → each `numId`'s level-0 marker kind. Word stores the marker format in
@@ -1260,9 +1284,15 @@ fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>) -> Vec<DocxB
     let mut para: Option<DocxPara> = None;
     let mut run_fmt = TextFormat::default();
     let mut in_rpr = false;
-    let mut table: Option<Vec<Vec<String>>> = None;
-    let mut row: Option<Vec<String>> = None;
-    let mut cell: Option<Vec<String>> = None;
+    // Table/row/cell are stacks: Word nests tables inside cells legitimately, and a single
+    // slot per level would overwrite (lose) the outer table.
+    let mut tables: Vec<Vec<Vec<String>>> = Vec::new();
+    let mut header_rows: Vec<bool> = Vec::new();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut cells: Vec<Vec<String>> = Vec::new();
+    // Depth inside w:instrText / w:delText: field instructions and tracked deletions are not
+    // document text and must never import as literal runs.
+    let mut suppress = 0usize;
     for piece in pieces(xml) {
         match piece {
             Piece::Open(inside, name) => {
@@ -1271,8 +1301,8 @@ fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>) -> Vec<DocxB
                         para = Some(DocxPara {
                             style: None,
                             runs: Vec::new(),
-                            mono: false,
                             embeds: Vec::new(),
+                            alt: None,
                             page_break_before: false,
                             list: None,
                             indent: 0,
@@ -1343,19 +1373,25 @@ fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>) -> Vec<DocxB
                         .into_iter()
                         .flatten()
                         .collect::<Vec<_>>();
+                        // A mono font makes this *run* inline code only. The old code also
+                        // flagged the whole paragraph, so any paragraph containing an inline
+                        // code span imported as a CodeBlock — including this app's own export.
                         if fonts.iter().any(|f| f.to_ascii_lowercase().contains("courier") || f.to_ascii_lowercase().contains("consolas") || f.to_ascii_lowercase().contains("mono")) {
                             run_fmt.inline_code = true;
-                            if let Some(p) = &mut para {
-                                p.mono = true;
-                            }
                         } else if let Some(family) = fonts.first() {
                             run_fmt.font_family = Some(family.clone());
                         }
                     }
                     "br" | "tab" => {
                         if let Some(p) = &mut para {
-                            let text = if name == "br" { "\n" } else { "\t" };
-                            push_run(p, text.to_string(), run_fmt.clone());
+                            if name == "br"
+                                && attr_value(inside, "w:type").or_else(|| attr_value(inside, "type")).as_deref() == Some("page")
+                            {
+                                p.page_break_before = true;
+                            } else {
+                                let text = if name == "br" { "\n" } else { "\t" };
+                                push_run(p, text.to_string(), run_fmt.clone());
+                            }
                         }
                     }
                     "blip" => {
@@ -1363,9 +1399,29 @@ fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>) -> Vec<DocxB
                             p.embeds.push(rid);
                         }
                     }
-                    "tbl" => table = Some(Vec::new()),
-                    "tr" => row = Some(Vec::new()),
-                    "tc" => cell = Some(Vec::new()),
+                    "docPr" => {
+                        if let Some(p) = &mut para
+                            && let Some(descr) = attr_value(inside, "descr")
+                        {
+                            p.alt = Some(xml_unescape(&descr));
+                        }
+                    }
+                    "instrText" | "delText" => suppress += 1,
+                    "tblHeader" => {
+                        // Marks the innermost table's first row as a repeating header.
+                        if tables.last().is_some_and(|t| t.is_empty())
+                            && rows.len() == tables.len()
+                            && let Some(h) = header_rows.last_mut()
+                        {
+                            *h = true;
+                        }
+                    }
+                    "tbl" => {
+                        tables.push(Vec::new());
+                        header_rows.push(false);
+                    }
+                    "tr" => rows.push(Vec::new()),
+                    "tc" => cells.push(Vec::new()),
                     _ => {}
                 }
             }
@@ -1373,34 +1429,48 @@ fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>) -> Vec<DocxB
                 match name {
                     "p" => {
                         if let Some(p) = para.take() {
-                            if let Some(c) = &mut cell {
+                            if let Some(c) = cells.last_mut() {
                                 c.push(runs_text(&p.runs));
                             } else {
                                 blocks.push(DocxBlock::Para(p));
                             }
                         }
                     }
+                    "instrText" | "delText" => suppress = suppress.saturating_sub(1),
                     "rPr" => in_rpr = false,
                     "tc" => {
-                        if let (Some(r), Some(c)) = (&mut row, cell.take()) {
+                        if let (Some(r), Some(c)) = (rows.last_mut(), cells.pop()) {
                             r.push(c.join("\n"));
                         }
                     }
                     "tr" => {
-                        if let (Some(t), Some(r)) = (&mut table, row.take()) {
+                        if let (Some(t), Some(r)) = (tables.last_mut(), rows.pop()) {
                             t.push(r);
                         }
                     }
                     "tbl" => {
-                        if let Some(t) = table.take() {
-                            blocks.push(DocxBlock::Table(t));
+                        if let Some(t) = tables.pop() {
+                            let header = header_rows.pop().unwrap_or(false);
+                            if tables.is_empty() {
+                                blocks.push(DocxBlock::Table(t, header));
+                            } else if let Some(c) = cells.last_mut() {
+                                // Nested table: flatten into the enclosing cell's text.
+                                let flat = t
+                                    .iter()
+                                    .map(|row| row.join("\t"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                c.push(flat);
+                            }
                         }
                     }
                     _ => {}
                 }
             }
             Piece::Text(text) => {
-                if let Some(p) = &mut para {
+                if suppress == 0
+                    && let Some(p) = &mut para
+                {
                     let text = xml_unescape(text);
                     if !text.is_empty() {
                         push_run(p, text, run_fmt.clone());
@@ -1497,31 +1567,40 @@ pub fn import_docx(bytes: &[u8], id: impl Into<String>) -> InteropResult<Documen
     let parsed = docx_parse_blocks(&document_xml, &lists);
     let mut doc = Document::new(id.into(), "Imported Document".to_string(), StyleSet::default_presets());
     doc.header_footer = header_footer;
-    let mut pending_code: Vec<String> = Vec::new();
-    let mut pending_checklist: Vec<ChecklistItem> = Vec::new();
-    let flush = |doc: &mut Document, code: &mut Vec<String>, checklist: &mut Vec<ChecklistItem>| {
-        if !code.is_empty() {
-            let source = std::mem::take(code).join("\n");
-            let at = doc.blocks.len().saturating_sub(1);
-            doc.insert_block_after(at, StyleId::new("code"), BlockKind::Code(CodeBlock { language: "text".to_string(), source, show_line_numbers: false }));
-        }
-        if !checklist.is_empty() {
-            let items = std::mem::take(checklist);
-            let at = doc.blocks.len().saturating_sub(1);
-            doc.insert_checklist_after(at, items);
+    // One pending buffer, flushed in encounter order: code and checklist paragraphs keep
+    // their source order and never merge across each other.
+    enum Pending {
+        Code(Vec<String>),
+        Checklist(Vec<ChecklistItem>),
+    }
+    let mut pending: Option<Pending> = None;
+    let mut flush = |doc: &mut Document, pending: &mut Option<Pending>| {
+        match pending.take() {
+            Some(Pending::Code(lines)) => {
+                let source = lines.join("\n");
+                let at = doc.blocks.len().saturating_sub(1);
+                doc.insert_block_after(at, StyleId::new("code"), BlockKind::Code(CodeBlock { language: "text".to_string(), source, show_line_numbers: false }));
+            }
+            Some(Pending::Checklist(items)) => {
+                let at = doc.blocks.len().saturating_sub(1);
+                doc.insert_checklist_after(at, items);
+            }
+            None => {}
         }
     };
     for block in parsed {
         match block {
-            DocxBlock::Table(rows) => {
-                flush(&mut doc, &mut pending_code, &mut pending_checklist);
+            DocxBlock::Table(rows, header) => {
+                flush(&mut doc, &mut pending);
                 let row_count = rows.len().max(1);
                 let col_count = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
                 let at = doc.blocks.len().saturating_sub(1);
-                let header = row_count > 1;
                 let tid = doc.insert_table_after(at, row_count, col_count, header);
-                for (r, cells) in rows.iter().enumerate() {
-                    for (c, text) in cells.iter().enumerate() {
+                // Write every cell, blanking the ones the source did not provide: the table
+                // constructor's `Column N` placeholders must never leak into an import.
+                for r in 0..row_count {
+                    for c in 0..col_count {
+                        let text = rows.get(r).and_then(|row| row.get(c)).map(String::as_str).unwrap_or("");
                         let _ = doc.replace_table_cell_range(tid, r * col_count + c, 0..usize::MAX, text);
                     }
                 }
@@ -1529,35 +1608,60 @@ pub fn import_docx(bytes: &[u8], id: impl Into<String>) -> InteropResult<Documen
             DocxBlock::Para(para) => {
                 let text = runs_text(&para.runs);
                 let style = para.style.as_deref().map(docx_style_map).unwrap_or("body");
-                if style == "code" || (para.mono && !text.trim().is_empty()) {
-                    pending_code.push(text);
+                // Only a Code *paragraph style* makes a code block; a mono run inside a
+                // paragraph stays an inline-code run.
+                if style == "code" {
+                    if matches!(pending, Some(Pending::Checklist(_))) {
+                        flush(&mut doc, &mut pending);
+                    }
+                    match &mut pending {
+                        Some(Pending::Code(lines)) => lines.push(text),
+                        other => *other = Some(Pending::Code(vec![text])),
+                    }
                     continue;
                 }
-                if let Some(rest) = text.strip_prefix("☐ ").or_else(|| text.strip_prefix("[ ] ")) {
-                    pending_checklist.push(ChecklistItem::new(rest.to_string(), false));
+                let checklist_item = text
+                    .strip_prefix("☐ ")
+                    .or_else(|| text.strip_prefix("[ ] "))
+                    .map(|rest| ChecklistItem::new(rest.to_string(), false))
+                    .or_else(|| {
+                        text.strip_prefix("☑ ")
+                            .or_else(|| text.strip_prefix("[x] "))
+                            .or_else(|| text.strip_prefix("[X] "))
+                            .map(|rest| ChecklistItem::new(rest.to_string(), true))
+                    });
+                if let Some(item) = checklist_item {
+                    if matches!(pending, Some(Pending::Code(_))) {
+                        flush(&mut doc, &mut pending);
+                    }
+                    match &mut pending {
+                        Some(Pending::Checklist(items)) => items.push(item),
+                        other => *other = Some(Pending::Checklist(vec![item])),
+                    }
                     continue;
                 }
-                if let Some(rest) = text.strip_prefix("☑ ").or_else(|| text.strip_prefix("[x] ").or_else(|| text.strip_prefix("[X] "))) {
-                    pending_checklist.push(ChecklistItem::new(rest.to_string(), true));
-                    continue;
-                }
-                flush(&mut doc, &mut pending_code, &mut pending_checklist);
+                flush(&mut doc, &mut pending);
                 let list = para.list;
                 let indent = para.indent;
-                let _ = doc.push_paragraph(style, "");
-                if let Some(last) = doc.blocks.last_mut()
-                    && let BlockKind::Paragraph {
-                        runs,
-                        page_break_before,
-                        list_override,
-                        indent_level,
-                        ..
-                    } = &mut last.kind
-                {
-                    *runs = if para.runs.is_empty() { vec![InlineRun::plain("")] } else { para.runs.clone() };
-                    *page_break_before = para.page_break_before;
-                    *list_override = list;
-                    *indent_level = indent;
+                // A paragraph holding only a drawing is the figure itself, not an empty
+                // paragraph plus a figure.
+                let image_only = !para.embeds.is_empty() && text.trim().is_empty();
+                if !image_only {
+                    let _ = doc.push_paragraph(style, "");
+                    if let Some(last) = doc.blocks.last_mut()
+                        && let BlockKind::Paragraph {
+                            runs,
+                            page_break_before,
+                            list_override,
+                            indent_level,
+                            ..
+                        } = &mut last.kind
+                    {
+                        *runs = if para.runs.is_empty() { vec![InlineRun::plain("")] } else { para.runs.clone() };
+                        *page_break_before = para.page_break_before;
+                        *list_override = list;
+                        *indent_level = indent;
+                    }
                 }
                 for rid in &para.embeds {
                     if let Some(target) = rels.get(rid) {
@@ -1577,7 +1681,11 @@ pub fn import_docx(bytes: &[u8], id: impl Into<String>) -> InteropResult<Documen
                                 at,
                                 ImageBlock {
                                     asset_id: target.clone(),
-                                    alt_text: text.clone(),
+                                    alt_text: para
+                                        .alt
+                                        .clone()
+                                        .filter(|a| !a.is_empty())
+                                        .unwrap_or_else(|| text.clone()),
                                     intrinsic,
                                     display_width_pt: width.max(1.0),
                                     display_height_pt: height.max(1.0),
@@ -1595,7 +1703,7 @@ pub fn import_docx(bytes: &[u8], id: impl Into<String>) -> InteropResult<Documen
             }
         }
     }
-    flush(&mut doc, &mut pending_code, &mut pending_checklist);
+    flush(&mut doc, &mut pending);
     if doc.blocks.is_empty() {
         let _ = doc.push_paragraph("body", "");
     }
@@ -2154,6 +2262,97 @@ mod tests {
                 && matches!(b.kind, BlockKind::Paragraph { page_break_before: true, .. })
         });
         assert!(imported_page_break, "page break before a heading round-trips");
+        Ok(())
+    }
+
+    #[test]
+    fn docx_import_keeps_runs_order_and_real_text() -> Result<(), crate::CoreError> {
+        // Crafted WordprocessingML covering the verified import corruptions: a mono run mid-
+        // paragraph, code/checklist interleaving, field instructions, tracked deletions, a
+        // ragged headerless table, and a nested table.
+        let para = |inner: &str| format!("<w:p>{inner}</w:p>");
+        let run = |text: &str| format!("<w:r><w:t>{text}</w:t></w:r>");
+        let mono_run = |text: &str| {
+            format!("<w:r><w:rPr><w:rFonts w:ascii=\"Courier New\"/></w:rPr><w:t>{text}</w:t></w:r>")
+        };
+        let body = format!(
+            "{}{code}{check2}{field}{deleted}{table}{nested}",
+            para(&format!("{}{}{}", run("run "), mono_run("code()"), run(" together"))),
+            code = para(&format!(
+                "<w:pPr><w:pStyle w:val=\"Code\"/></w:pPr>{}",
+                run("let x = 1;")
+            )),
+            check2 = para(&run("☐ second task")),
+            field = para(&format!(
+                "{}{}{}",
+                run("Page "),
+                "<w:r><w:instrText> PAGE </w:instrText></w:r>",
+                run(" end")
+            )),
+            deleted = para(&format!(
+                "{}{}",
+                run("kept "),
+                "<w:r><w:delText>deleted words</w:delText></w:r>"
+            )),
+            table = "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>only</w:t></w:r></w:p></w:tc></w:tr>\
+                     <w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
+            nested = "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>outer</w:t></w:r></w:p>\
+                      <w:tbl><w:tr><w:tc><w:p><w:r><w:t>inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl>\
+                      </w:tc></w:tr></w:tbl>",
+        );
+        // The first paragraph also precedes a checklist item in the source-order check below.
+        let body = format!("{}{body}", para(&run("☐ first task")));
+        let xml = format!("<w:document xmlns:w=\"x\"><w:body>{body}</w:body></w:document>");
+        let bytes = zip_store(&[("word/document.xml", xml.as_bytes())]);
+        let doc = import_docx(&bytes, "imp")?;
+        let kinds: Vec<&str> = doc
+            .blocks
+            .iter()
+            .map(|b| match &b.kind {
+                BlockKind::Code(_) => "code",
+                BlockKind::Table(_) => "table",
+                BlockKind::Checklist(_) => "checklist",
+                BlockKind::Paragraph { .. } => "para",
+                _ => "other",
+            })
+            .collect();
+        // Source order: checklist, (mono para is inside body after first task? see below)
+        let texts: Vec<String> = doc.blocks.iter().map(|b| b.plain_text()).collect();
+        // Interleaved code/checklist keep encounter order (checklist, code, checklist groupings
+        // flushed as encountered): a checklist appears before the code block.
+        let first_checklist = kinds.iter().position(|k| *k == "checklist").expect("a checklist");
+        let code_at = kinds.iter().position(|k| *k == "code").expect("a code block");
+        assert!(first_checklist < code_at, "checklist before code, kinds={kinds:?}");
+        // The mono paragraph stayed a paragraph with its runs intact.
+        let mono_para = doc.blocks.iter().find(|b| b.plain_text().starts_with("run code()")).expect("mono para");
+        assert!(matches!(mono_para.kind, BlockKind::Paragraph { .. }), "mono run does not make a code block");
+        let all = texts.join("\n");
+        assert!(all.contains("first task") && all.contains("second task"), "both tasks: {all}");
+        assert!(all.contains("let x = 1;"), "code text: {all}");
+        assert!(!all.contains("PAGE"), "field instruction is not text: {all}");
+        assert!(all.contains("Page  end"), "field surroundings kept without the instruction: {all}");
+        assert!(!all.contains("deleted words"), "tracked deletion dropped: {all}");
+        // Ragged headerless table: no phantom header cells, missing cell blank.
+        let ragged = doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::Table(_)) && b.plain_text().contains("only")).expect("ragged table");
+        assert!(!all.contains("Column "), "no placeholder leaks: {all}");
+        if let BlockKind::Table(t) = &ragged.kind {
+            assert!(!t.header_row, "no tblHeader in source, none imported");
+            assert_eq!(t.cell_text(1), "", "unprovided header cell is blank");
+        }
+        // Nested table: the outer cell kept its text.
+        assert!(all.contains("outer"), "outer table survives nesting: {all}");
+        Ok(())
+    }
+
+    #[test]
+    fn docx_export_strips_xml_forbidden_controls() -> Result<(), crate::CoreError> {
+        let mut doc = rich_doc()?;
+        doc.push_paragraph("body", "before\u{1}after\u{7f}")?;
+        let bytes = export_docx(&doc);
+        let entries = zip_entries(&bytes);
+        let xml = String::from_utf8_lossy(zip_read(&entries, "word/document.xml").expect("document.xml")).into_owned();
+        assert!(xml.contains("beforeafter"), "control stripped, text kept:\n{xml}");
+        assert!(!xml.contains('\u{1}'), "raw control never reaches document.xml");
         Ok(())
     }
 
