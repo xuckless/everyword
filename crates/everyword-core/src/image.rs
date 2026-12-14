@@ -46,7 +46,11 @@ impl ImageDimensions {
         let budget_w = if max_width_pt.is_finite() { max_width_pt.max(0.0) } else { 0.0 };
         let budget_h = if max_height_pt.is_finite() { max_height_pt.max(0.0) } else { 0.0 };
         let scale = (budget_w / w).min(budget_h / h).clamp(0.0, 1.0);
-        ((w * scale).floor(), (h * scale).floor())
+        // Floored independently, an extreme aspect (10000x1 in a 10pt box) would suggest a
+        // zero side no fit check can ever accept; keep each side at 1pt when its budget
+        // has room for a whole point.
+        let side = |v: f32, budget: f32| if budget >= 1.0 { v.floor().max(1.0) } else { v.floor() };
+        (side(w * scale, budget_w), side(h * scale, budget_h))
     }
 }
 
@@ -137,12 +141,22 @@ pub fn sniff_image(bytes: &[u8]) -> Option<(ImageDimensions, &'static str)> {
                 i += 1;
                 continue;
             }
+            // 0xFF fill bytes may pad before a marker; skip them (and a stuffed 0x00).
+            if matches!(bytes[i + 1], 0xFF | 0x00) {
+                i += 1;
+                continue;
+            }
             let marker = bytes[i + 1];
             if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
                 return dims(u32::from(be16(i + 7)?), u32::from(be16(i + 5)?), "jpeg");
             }
             if marker == 0xDA {
                 break; // start of scan: no frame header follows
+            }
+            // Standalone markers (RSTn, TEM) carry no length field.
+            if matches!(marker, 0xD0..=0xD9 | 0x01) {
+                i += 2;
+                continue;
             }
             let seg_len = usize::from(be16(i + 2)?);
             i += 2 + seg_len.max(2);
@@ -152,15 +166,13 @@ pub fn sniff_image(bytes: &[u8]) -> Option<(ImageDimensions, &'static str)> {
     if bytes.len() >= 21 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return match &bytes[12..16] {
             b"VP8 " => dims(le16(26)? as u32 & 0x3FFF, le16(28)? as u32 & 0x3FFF, "webp"),
+            // VP8L packs (width-1, height-1) as two 14-bit fields of one little-endian u32.
             b"VP8L" => {
-                let b0 = bytes.get(21)?;
-                dims(
-                    (u32::from(le16(21)?) & 0x3FFF) + 1,
-                    (((u32::from(le16(23)?) >> 6) | (u32::from(*b0 & 0xC0) << 8)) & 0x3FFF) + 1,
-                    "webp",
-                )
+                let packed = le32(21)?;
+                dims((packed & 0x3FFF) + 1, ((packed >> 14) & 0x3FFF) + 1, "webp")
             }
-            b"VP8X" => dims(le32(24)? & 0x00FF_FFFF, le32(27)? & 0x00FF_FFFF, "webp"),
+            // VP8X stores (canvas-1) in 24 bits per side.
+            b"VP8X" => dims((le32(24)? & 0x00FF_FFFF) + 1, (le32(27)? & 0x00FF_FFFF) + 1, "webp"),
             _ => None,
         };
     }
@@ -587,6 +599,35 @@ mod tests {
         assert_eq!(poisoned, opened);
         let fitted = transition_image_staging(opened, ImageStagingEvent::ShrinkToFit);
         assert_eq!(transition_image_staging(fitted, ImageStagingEvent::Commit), ImageStagingState::Closed);
+    }
+
+    #[test]
+    fn webp_and_extreme_aspect_dimensions() {
+        // VP8L: (100-1) | (2000-1)<<14 packed at bytes 21..25, signature byte at 20.
+        let mut vp8l = vec![0u8; 32];
+        vp8l[0..4].copy_from_slice(b"RIFF");
+        vp8l[8..12].copy_from_slice(b"WEBP");
+        vp8l[12..16].copy_from_slice(b"VP8L");
+        vp8l[20] = 0x2F;
+        vp8l[21..25].copy_from_slice(&(99u32 | (1999u32 << 14)).to_le_bytes());
+        assert_eq!(sniff_image(&vp8l), Some((ImageDimensions { width_px: 100, height_px: 2000 }, "webp")));
+        // VP8X: canvas minus one in 24 bits per side (640x480, and the 1x1 edge).
+        let mut vp8x = vec![0u8; 32];
+        vp8x[0..4].copy_from_slice(b"RIFF");
+        vp8x[8..12].copy_from_slice(b"WEBP");
+        vp8x[12..16].copy_from_slice(b"VP8X");
+        vp8x[24] = 0x7F; vp8x[25] = 0x02; vp8x[27] = 0xDF; vp8x[28] = 0x01; // 639, 479
+        assert_eq!(sniff_image(&vp8x), Some((ImageDimensions { width_px: 640, height_px: 480 }, "webp")));
+        let mut tiny = vp8x.clone();
+        tiny[24] = 0; tiny[25] = 0; tiny[27] = 0; tiny[28] = 0;
+        assert_eq!(sniff_image(&tiny), Some((ImageDimensions { width_px: 1, height_px: 1 }, "webp")));
+
+        // Extreme aspect: the suggestion never has a zero side its budget could hold.
+        let banner = ImageDimensions { width_px: 10000, height_px: 1 };
+        assert_eq!(banner.scaled_to_fit(10.0, 10.0), (10.0, 1.0));
+        let tower = ImageDimensions { width_px: 1, height_px: 10000 };
+        assert_eq!(tower.scaled_to_fit(10.0, 10.0), (1.0, 10.0));
+        assert_eq!(banner.scaled_to_fit(0.5, 10.0), (0.0, 1.0), "a side clamps only when its own budget holds a point");
     }
 
     #[test]
