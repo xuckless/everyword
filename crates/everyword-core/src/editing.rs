@@ -181,9 +181,10 @@ impl Document {
             | BlockKind::Math(_) => self.replace_in_unit(pos, at, &text, None),
             _ => {
                 let mut caret = pos;
-                // A caret on a Divider has no text to paste into: start the new paragraph after it
-                // (the block `split_block_at` would create) and paste there.
-                if matches!(self.blocks[caret.block_idx].kind, BlockKind::Divider)
+                // A caret on a Divider or a table of contents has no text to paste into:
+                // writing there is a silent no-op that would swallow the first pasted line.
+                // Start the new paragraph after it and paste there.
+                if matches!(self.blocks[caret.block_idx].kind, BlockKind::Divider | BlockKind::TableOfContents(_))
                     && let Ok(new_id) = self.insert_next_block_after(self.blocks[caret.block_idx].id)
                     && let Some(idx) = self.blocks.iter().position(|b| b.id == new_id)
                 {
@@ -408,7 +409,7 @@ mod tests {
         // Pasting "\nhello" onto an empty bullet exits the list in place: the text must land in
         // that paragraph (not vanish, not land in the next one), in bounds.
         type Case = (&'static str, fn(&mut Document) -> DocPos, usize, &'static [&'static str]);
-        let cases: [Case; 3] = [
+        let cases: [Case; 4] = [
             (
                 "empty bullet is last block",
                 |d| {
@@ -445,6 +446,15 @@ mod tests {
                 },
                 4,
                 &["hello world", "", "hello", "second line"],
+            ),
+            (
+                "paste onto a table of contents starts a paragraph after it",
+                |d| {
+                    d.insert_toc_after(0, crate::TocBlock::default());
+                    d.insert_plain_text(DocPos::at(1, 0), "hello\nworld")
+                },
+                5,
+                &["hello world", "", "hello", "world", "second line"],
             ),
         ];
         for (name, op, blocks, texts) in cases {
