@@ -61,6 +61,9 @@ impl EditorShell {
             .then(|| self.document.extract_doc_range(start, end))
             .filter(|text| !text.contains('\n'));
         if let Some(seed) = seed {
+            // `set_text` emits no `Change`, so mirror the seeded query here or the first search
+            // would run the previous (often empty) query instead of the selected text.
+            self.find_query.clone_from(&seed);
             self.find_field.update(cx, |f, cx| f.set_text(&seed, window, cx));
         }
         if matches!(self.find, FindState::Closed) {

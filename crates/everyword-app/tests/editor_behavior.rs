@@ -449,6 +449,70 @@ fn find_and_replace_workflow(cx: &mut TestAppContext) {
     assert_eq!(texts(vcx)[1], "dog nap!", "after Escape typing goes to the page");
 }
 
+/// Opening Find on a selected word searches that word at once (the field's `set_text` emits no
+/// Change event, so the query mirror must be updated with it).
+#[parallax::gpui::test]
+fn find_seeds_a_selected_word_into_the_query(cx: &mut TestAppContext) {
+    let mut doc = Document::new("fs", "Find Seed", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "cat sat on the cat mat");
+    let (shell, vcx) = setup_editor(cx, doc);
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.set_selection_for_test(DocPos::at(0, 15), DocPos::at(0, 18), window, cx));
+    });
+    vcx.dispatch_action(everyword_app::Find);
+    shell.read_with(vcx, |s, _| assert_eq!(s.selection(), (DocPos::at(0, 15), DocPos::at(0, 18))));
+    // The seeded query has matches, so Enter advances (and wraps) to the first "cat".
+    vcx.simulate_keystrokes("enter");
+    shell.read_with(vcx, |s, _| assert_eq!(s.selection(), (DocPos::at(0, 0), DocPos::at(0, 3))));
+}
+
+/// Loading a template replaces the content, never the document's vault identity: the revision the
+/// stale-copy save check compares, the id, and the browser tags/folder must survive, or every later
+/// autosave is refused as if another copy had edited the file.
+#[parallax::gpui::test]
+fn template_load_keeps_vault_identity_and_keeps_saving(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("temporary vault");
+    let vault = everyword_store::Vault::open(dir.path()).expect("vault opens");
+    let mut doc = Document::sample_assignment();
+    doc.tags = vec!["work".to_string()];
+    doc.folder = "Projects".to_string();
+    vault.save_document(&mut doc).expect("first save");
+    let revision = doc.saved_revision;
+    assert!(revision > 0);
+
+    cx.update(|cx| {
+        launch(cx);
+        cx.set_reduce_motion(true);
+    });
+    let mut shell_slot: Option<Entity<EditorShell>> = None;
+    let doc_for_window = doc.clone();
+    let (_, vcx) = cx.add_window_view(|window, cx| {
+        let shell = cx.new(|cx| {
+            EditorShell::with_vault(doc_for_window.clone(), Some(vault.clone()), window, cx)
+        });
+        shell_slot = Some(shell.clone());
+        Root::new(shell, window, cx)
+    });
+    vcx.simulate_resize(size(px(1280.), px(900.)));
+    vcx.run_until_parked();
+    let shell = shell_slot.expect("EditorShell initialized");
+
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.load_template_for_test(TemplateKind::Essay, window, cx));
+    });
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.document().saved_revision, revision, "vault revision survives the template");
+        assert_eq!(s.document().tags, vec!["work".to_string()]);
+        assert_eq!(s.document().folder, "Projects");
+    });
+
+    vcx.dispatch_action(everyword_app::SaveDocument);
+    vcx.run_until_parked();
+    let saved = vault.load_document(&doc.id).expect("template content saved");
+    assert_eq!(saved.title, "Untitled Document");
+    assert_eq!(saved.tags, vec!["work".to_string()]);
+}
+
 /// Clipboard actions while editing a header/footer cell must target the band (paste) or be inert
 /// (cut/copy) — never act on the stale body selection behind the header.
 #[parallax::gpui::test]

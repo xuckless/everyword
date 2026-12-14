@@ -651,6 +651,12 @@ impl StyleSet {
                 id: candidate.clone(),
                 name,
                 built_in: false,
+                // A number of its own: cloning a numbered style must not keep sharing the base
+                // style's counter, or both styles would interleave `Q1.`, `Q2.`, `Q3.`.
+                numbering: template.numbering.map(|mut num| {
+                    num.counter = candidate.0.clone();
+                    num
+                }),
                 ..template
             },
         );
@@ -833,5 +839,22 @@ mod tests {
         );
         assert!(set.remove(&StyleId::new("key-takeaway")).is_ok());
         assert!(set.get(&StyleId::new("key-takeaway")).is_none());
+    }
+
+    #[test]
+    fn custom_style_from_a_numbered_style_numbers_on_its_own_counter() {
+        let mut set = StyleSet::assignment_qa_preset();
+        let id = StyleId::new("follow-up");
+        assert_eq!(
+            set.create_custom("Follow Up", &StyleId::new("question")),
+            Ok(id.clone())
+        );
+        let counter = |style: &str| {
+            set.get(&StyleId::new(style))
+                .and_then(|def| def.numbering.as_ref())
+                .map(|num| num.counter.clone())
+        };
+        assert_eq!(counter("follow-up"), Some("follow-up".to_string()));
+        assert_eq!(counter("question"), Some("question".to_string()));
     }
 }

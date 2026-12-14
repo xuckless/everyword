@@ -1125,6 +1125,15 @@ impl EditorShell {
         self.stage_figure(visual, window, cx);
     }
 
+    pub fn load_template_for_test(
+        &mut self,
+        template: TemplateKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_template(template, window, cx);
+    }
+
     fn build_next_style_items(doc: &Document) -> Vec<SelectItem> {
         let mut items = vec![SelectItem::new("Same Style")];
         for s in doc.styles.ordered_styles() {
@@ -1472,9 +1481,18 @@ impl EditorShell {
         let Some(focused) = window.focused(cx) else {
             return false;
         };
-        [&self.title_field, &self.find_field, &self.replace_field]
-            .iter()
-            .any(|field| field.read(cx).focus_handle(cx) == focused)
+        // Every text field the shell owns, not just the three the bar shows: a field the user is
+        // typing in must keep Select All / clipboard keys for itself (the tags and vault fields
+        // would otherwise also rewrite the document behind them).
+        [
+            &self.title_field,
+            &self.find_field,
+            &self.replace_field,
+            &self.vault_query_field,
+            &self.tags_field,
+        ]
+        .iter()
+        .any(|field| field.read(cx).focus_handle(cx) == focused)
     }
 
     /// The band cell's bounds, column and alignment for `slot` on `page_idx` (mirrors the paint
@@ -3015,7 +3033,12 @@ impl EditorShell {
     ) {
         self.edit(EditGroup::Discrete, cx, |d| {
             let mut replacement = Document::from_template(template);
+            // A template replaces the content, not the document's identity: its id, vault
+            // revision (the stale-copy save check compares it), and browser metadata stay.
             replacement.id.clone_from(&d.id);
+            replacement.saved_revision = d.saved_revision;
+            replacement.tags.clone_from(&d.tags);
+            replacement.folder.clone_from(&d.folder);
             *d = replacement;
         });
         window.set_window_title(&self.document.title);

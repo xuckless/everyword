@@ -2048,6 +2048,12 @@ fn layout_paragraph_or_code(
                     });
                 }
             } else if is_checklist || is_math {
+                let done = is_checklist
+                    && match &block.kind {
+                        BlockKind::Checklist(list) => list.items.get(raw_line_idx).is_some_and(|item| item.done),
+                        _ => false,
+                    };
+                let color: Hsla = if done { rgb(ChromeColors::PAPER_INK2).into() } else { base_color };
                 runs.push(TextRun {
                     len: line_len,
                     font: Font {
@@ -2056,10 +2062,14 @@ fn layout_paragraph_or_code(
                         style: if is_math || base_italic { FontStyle::Italic } else { FontStyle::Normal },
                         ..Default::default()
                     },
-                    color: base_color,
+                    color,
                     background_color: None,
                     underline: None,
-                    strikethrough: None,
+                    // A ticked item reads as done at a glance, as Pages' checklists do.
+                    strikethrough: done.then(|| StrikethroughStyle {
+                        color: Some(color),
+                        thickness: px(1.),
+                    }),
                 });
             } else {
                 append_styled_runs_for_slice(

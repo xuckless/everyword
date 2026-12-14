@@ -169,9 +169,20 @@ const SHELL: LangSpec = LangSpec {
     block_comment: false,
 };
 
+/// The `text` tag code imported from Word/PDF carries: prose or unhighlightable code, so no word
+/// is a keyword and `#`/`--` open no comment. Without this row it fell through to Rust and
+/// highlighted English words like `in`, `as` and `for`.
+const TEXT: LangSpec = LangSpec {
+    names: &["text", "plain", "txt", "none", "output"],
+    keywords: &[],
+    types: &[],
+    line_comments: &[],
+    block_comment: false,
+};
+
 /// Every recognised language row; add new highlighting as a row here, never a branch below.
 const LANGUAGES: &[&LangSpec] = &[
-    &RUST, &PYTHON, &JAVASCRIPT, &JAVA, &C_FAMILY, &GO, &VERILOG, &SQL, &LUA, &SHELL,
+    &TEXT, &RUST, &PYTHON, &JAVASCRIPT, &JAVA, &C_FAMILY, &GO, &VERILOG, &SQL, &LUA, &SHELL,
 ];
 
 /// Every keyword/type across all rows, for the language-agnostic entry point.
@@ -382,6 +393,14 @@ mod tests {
             let at = rust_line.find(needle).unwrap_or(usize::MAX);
             let kind = spans.iter().find(|(r, _)| r.start <= at && at < r.end).map(|(_, k)| *k);
             assert_eq!(kind, Some(Plain), "rust token {needle:?}");
+        }
+        // `text` (Word/PDF imported code) highlights nothing: keywords and comment openers alike.
+        let text_line = "fn as in for # note";
+        let spans = highlight_code_line_for("text", text_line);
+        for needle in ["fn", "as", "# note"] {
+            let at = text_line.find(needle).unwrap_or(usize::MAX);
+            let kind = spans.iter().find(|(r, _)| r.start <= at && at < r.end).map(|(_, k)| *k);
+            assert_eq!(kind, Some(Plain), "text token {needle:?}");
         }
     }
 }
