@@ -1574,7 +1574,7 @@ pub fn import_docx(bytes: &[u8], id: impl Into<String>) -> InteropResult<Documen
         Checklist(Vec<ChecklistItem>),
     }
     let mut pending: Option<Pending> = None;
-    let mut flush = |doc: &mut Document, pending: &mut Option<Pending>| {
+    let flush = |doc: &mut Document, pending: &mut Option<Pending>| {
         match pending.take() {
             Some(Pending::Code(lines)) => {
                 let source = lines.join("\n");
@@ -1723,15 +1723,245 @@ pub fn import_docx(bytes: &[u8], id: impl Into<String>) -> InteropResult<Documen
 
 /// Imports the HTML a browser export (including Google Docs' "web page" download) produces:
 /// headings, paragraphs, quotes, code, lists, tables, and inline formats become typed blocks.
+/// Named HTML entities beyond the five XML ones, as one declarative table read by
+/// `html_unescape`: Latin-1 names in codepoint order (U+00A0..=U+00FF), then symbols/Greek.
+const HTML_LATIN1_NAMES: [&str; 96] = [
+    "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf",
+    "laquo", "not", "shy", "reg", "macr", "deg", "plusmn", "sup2", "sup3", "acute", "micro",
+    "para", "middot", "cedil", "sup1", "ordm", "raquo", "frac14", "frac12", "frac34", "iquest",
+    "Agrave", "Aacute", "Acirc", "Atilde", "Auml", "Aring", "AElig", "Ccedil", "Egrave", "Eacute",
+    "Ecirc", "Euml", "Igrave", "Iacute", "Icirc", "Iuml", "ETH", "Ntilde", "Ograve", "Oacute",
+    "Ocirc", "Otilde", "Ouml", "times", "Oslash", "Ugrave", "Uacute", "Ucirc", "Uuml", "Yacute",
+    "THORN", "szlig", "agrave", "aacute", "acirc", "atilde", "auml", "aring", "aelig", "ccedil",
+    "egrave", "eacute", "ecirc", "euml", "igrave", "iacute", "icirc", "iuml", "eth", "ntilde",
+    "ograve", "oacute", "ocirc", "otilde", "ouml", "divide", "oslash", "ugrave", "uacute",
+    "ucirc", "uuml", "yacute", "thorn", "yuml",
+];
+const HTML_SYMBOL_ENTITIES: &[(&str, &str)] = &[
+    ("ndash", "–"), ("mdash", "—"), ("lsquo", "‘"), ("rsquo", "’"), ("ldquo", "“"),
+    ("rdquo", "”"), ("sbquo", "‚"), ("bdquo", "„"), ("dagger", "†"), ("Dagger", "‡"),
+    ("bull", "•"), ("hellip", "…"), ("prime", "′"), ("Prime", "″"), ("lsaquo", "‹"),
+    ("rsaquo", "›"), ("oline", "‾"), ("frasl", "⁄"), ("euro", "€"), ("trade", "™"),
+    ("larr", "←"), ("uarr", "↑"), ("rarr", "→"), ("darr", "↓"), ("harr", "↔"),
+    ("minus", "−"), ("lowast", "∗"), ("radic", "√"), ("infin", "∞"), ("cap", "∩"),
+    ("cup", "∪"), ("ne", "≠"), ("equiv", "≡"), ("le", "≤"), ("ge", "≥"),
+    ("Alpha", "Α"), ("Beta", "Β"), ("Gamma", "Γ"), ("Delta", "Δ"), ("Epsilon", "Ε"),
+    ("Zeta", "Ζ"), ("Eta", "Η"), ("Theta", "Θ"), ("Iota", "Ι"), ("Kappa", "Κ"),
+    ("Lambda", "Λ"), ("Mu", "Μ"), ("Nu", "Ν"), ("Xi", "Ξ"), ("Omicron", "Ο"), ("Pi", "Π"),
+    ("Rho", "Ρ"), ("Sigma", "Σ"), ("Tau", "Τ"), ("Upsilon", "Υ"), ("Phi", "Φ"),
+    ("Chi", "Χ"), ("Psi", "Ψ"), ("Omega", "Ω"), ("alpha", "α"), ("beta", "β"), ("gamma", "γ"),
+    ("delta", "δ"), ("epsilon", "ε"), ("zeta", "ζ"), ("eta", "η"), ("theta", "θ"),
+    ("iota", "ι"), ("kappa", "κ"), ("lambda", "λ"), ("mu", "μ"), ("nu", "ν"), ("xi", "ξ"),
+    ("omicron", "ο"), ("pi", "π"), ("rho", "ρ"), ("sigmaf", "ς"), ("sigma", "σ"), ("tau", "τ"),
+    ("upsilon", "υ"), ("phi", "φ"), ("chi", "χ"), ("psi", "ψ"), ("omega", "ω"),
+    ("thetasym", "ϑ"), ("upsih", "ϒ"), ("piv", "ϖ"),
+];
+
+fn html_entity(name: &str) -> Option<String> {
+    if let Some(i) = HTML_LATIN1_NAMES.iter().position(|&n| n == name) {
+        return char::from_u32(0xA0 + i as u32).map(|c| c.to_string());
+    }
+    HTML_SYMBOL_ENTITIES
+        .iter()
+        .find(|&&(n, _)| n == name)
+        .map(|&(_, v)| v.to_string())
+}
+
+/// HTML unescaping: the XML entities plus the named HTML table above (single pass, so an
+/// escaped `&amp;nbsp;` stays the literal text `&nbsp;`).
+fn html_unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        let Some(end) = tail.find(';') else {
+            out.push('&');
+            break;
+        };
+        let entity = &tail[..end];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ => {
+                let code = entity.strip_prefix("#x").and_then(|h| u32::from_str_radix(h, 16).ok())
+                    .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()));
+                match code.and_then(char::from_u32) {
+                    Some(c) if xml_char_ok(c) => out.push(c),
+                    Some(_) => {}
+                    None => match html_entity(entity) {
+                        Some(s) => out.push_str(&s),
+                        None => {
+                            out.push('&');
+                            out.push_str(entity);
+                            out.push(';');
+                        }
+                    },
+                }
+            }
+        }
+        rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Minimal standard-base64 decoder for `data:` image URLs (padding optional).
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        let mut vals = [0u8; 4];
+        let mut n = 0usize;
+        for &c in chunk {
+            if c == b'=' {
+                break;
+            }
+            vals[n] = val(c)?;
+            n += 1;
+        }
+        if n < 2 {
+            return None;
+        }
+        out.push((vals[0] << 2) | (vals[1] >> 4));
+        if n > 2 {
+            out.push(((vals[1] & 0xF) << 4) | (vals[2] >> 2));
+        }
+        if n > 3 {
+            out.push(((vals[2] & 0x3) << 6) | vals[3]);
+        }
+    }
+    Some(out)
+}
+
+fn css_rgb(value: &str) -> Option<u32> {
+    let v = value.trim();
+    if let Some(hex) = v.strip_prefix('#') {
+        if hex.len() == 6 {
+            return u32::from_str_radix(hex, 16).ok();
+        }
+        if hex.len() == 3 {
+            let mut rgb = 0u32;
+            for c in hex.chars() {
+                let d = c.to_digit(16)?;
+                rgb = (rgb << 8) | (d * 17);
+            }
+            return Some(rgb);
+        }
+        return None;
+    }
+    let inner = v.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')'))?;
+    let parts: Vec<&str> = inner.split(',').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let mut rgb = 0u32;
+    for part in parts {
+        rgb = (rgb << 8) | u32::from(part.trim().parse::<u8>().ok()?);
+    }
+    Some(rgb)
+}
+
+/// One `<span style="…">` as a format delta: only the properties present override.
+fn span_delta(inside: &str) -> TextFormat {
+    let mut delta = TextFormat::default();
+    let Some(style) = attr_value(inside, "style") else {
+        return delta;
+    };
+    for declaration in style.split(';') {
+        let Some((key, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
+        match key.as_str() {
+            "color" => delta.text_rgb = css_rgb(value),
+            "background" | "background-color" => delta.highlight_rgb = css_rgb(value),
+            "font-family" => {
+                let family = value.split(',').next().unwrap_or("").trim().trim_matches(|c| c == '"' || c == '\'');
+                if !family.is_empty() {
+                    delta.font_family = Some(family.to_string());
+                }
+            }
+            "font-weight" => {
+                let w = value.to_ascii_lowercase();
+                if w == "bold" || w == "bolder" || w.parse::<u32>().is_ok_and(|n| n >= 600) {
+                    delta.bold = true;
+                }
+            }
+            "font-style" if value.eq_ignore_ascii_case("italic") => delta.italic = true,
+            "text-decoration" if value.to_ascii_lowercase().contains("underline") => delta.underline = true,
+            _ => {}
+        }
+    }
+    delta
+}
+
+/// Layers one span delta over the accumulated format (present properties win).
+fn apply_delta(format: &mut TextFormat, delta: &TextFormat) {
+    if delta.bold {
+        format.bold = true;
+    }
+    if delta.italic {
+        format.italic = true;
+    }
+    if delta.underline {
+        format.underline = true;
+    }
+    if delta.strikethrough {
+        format.strikethrough = true;
+    }
+    if delta.inline_code {
+        format.inline_code = true;
+    }
+    if delta.font_family.is_some() {
+        format.font_family.clone_from(&delta.font_family);
+    }
+    if delta.font_size_pt.is_some() {
+        format.font_size_pt = delta.font_size_pt;
+    }
+    if delta.text_rgb.is_some() {
+        format.text_rgb = delta.text_rgb;
+    }
+    if delta.highlight_rgb.is_some() {
+        format.highlight_rgb = delta.highlight_rgb;
+    }
+}
+
+enum HtmlPiece {
+    Para(String, Vec<InlineRun>),
+    /// Cell texts row by row, plus whether a `<th>` marked the first row as header.
+    Table(Vec<Vec<String>>, bool),
+    Image { bytes: Vec<u8>, format: String, alt: String, intrinsic: ImageDimensions },
+    Divider,
+}
+
+/// Google Docs / web-page HTML import: headings, paragraphs, lists, quotes, code, tables
+/// (structured cells, `<th>` headers), images (data URLs decoded, remote sources kept as
+/// figure placeholders), dividers, named entities, and span styling.
 pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document> {
-    let mut blocks: Vec<(String, Vec<InlineRun>)> = Vec::new();
+    let mut blocks: Vec<HtmlPiece> = Vec::new();
     let mut current: Option<(String, Vec<InlineRun>)> = None;
     let mut fmt_stack: Vec<FormatFlag> = Vec::new();
+    let mut span_stack: Vec<TextFormat> = Vec::new();
     let mut table: Option<Vec<Vec<String>>> = None;
+    let mut table_header = false;
     let mut row: Option<Vec<String>> = None;
     let mut cell_text = String::new();
-    // Enclosing `<ul>`/`<ol>` elements, innermost last: an `<li>` takes its marker from the top.
     let mut lists: Vec<ListKind> = Vec::new();
+    let mut quote_depth = 0usize;
     let heading_style = |name: &str| match name {
         "h1" => Some("title"),
         "h2" => Some("heading-1"),
@@ -1741,24 +1971,49 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
         "pre" => Some("code"),
         _ => None,
     };
-    let flush_current = |current: &mut Option<(String, Vec<InlineRun>)>, blocks: &mut Vec<(String, Vec<InlineRun>)>| {
+    fn flush_current(current: &mut Option<(String, Vec<InlineRun>)>, blocks: &mut Vec<HtmlPiece>) {
         if let Some((style, runs)) = current.take()
             && (!runs_text(&runs).trim().is_empty() || style == "body")
         {
-            blocks.push((style, runs));
+            blocks.push(HtmlPiece::Para(style, runs));
         }
+    }
+    let current_format = |fmt_stack: &[FormatFlag], span_stack: &[TextFormat]| {
+        let mut format = TextFormat::default();
+        for flag in fmt_stack {
+            format.set(*flag, true);
+        }
+        for delta in span_stack {
+            apply_delta(&mut format, delta);
+        }
+        format
     };
     for piece in pieces(text) {
         match piece {
-            Piece::Open(_, name) => {
+            Piece::Open(inside, name) => {
                 match name {
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre" => {
-                        flush_current(&mut current, &mut blocks);
-                        current = Some((heading_style(name).unwrap_or("body").to_string(), Vec::new()));
+                        if name == "blockquote" {
+                            quote_depth += 1;
+                        }
+                        if row.is_none() {
+                            flush_current(&mut current, &mut blocks);
+                            current = Some((heading_style(name).unwrap_or("body").to_string(), Vec::new()));
+                        }
                     }
-                    "p" | "div" => {
-                        flush_current(&mut current, &mut blocks);
-                        current = Some(("body".to_string(), Vec::new()));
+                    "p" | "div" | "figcaption" => {
+                        if row.is_none() {
+                            if quote_depth > 0
+                                && current.as_ref().is_some_and(|(style, _)| style == "quote")
+                            {
+                                // A paragraph inside a blockquote continues the quote block
+                                // instead of resetting it to body text.
+                            } else {
+                                flush_current(&mut current, &mut blocks);
+                                let style = if quote_depth > 0 { "quote" } else { "body" };
+                                current = Some((style.to_string(), Vec::new()));
+                            }
+                        }
                     }
                     "ul" => lists.push(ListKind::Bullet),
                     "ol" => lists.push(ListKind::Decimal),
@@ -1776,35 +2031,97 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
                     "u" => fmt_stack.push(FormatFlag::Underline),
                     "s" | "strike" => fmt_stack.push(FormatFlag::Strikethrough),
                     "code" => fmt_stack.push(FormatFlag::InlineCode),
+                    "span" => span_stack.push(span_delta(inside)),
                     "br" => {
                         if let Some((_, runs)) = &mut current {
-                            let mut format = TextFormat::default();
-                            for flag in &fmt_stack {
-                                format.set(*flag, true);
-                            }
+                            let format = current_format(&fmt_stack, &span_stack);
                             runs.push(InlineRun { text: "\n".to_string(), format });
                         }
                     }
-                    "table" => table = Some(Vec::new()),
+                    "hr" => {
+                        flush_current(&mut current, &mut blocks);
+                        blocks.push(HtmlPiece::Divider);
+                    }
+                    "img" => {
+                        // Drop a still-empty wrapper paragraph (a figure's <div>) entirely.
+                        match current.take() {
+                            Some((style, runs)) if !runs_text(&runs).trim().is_empty() => {
+                                blocks.push(HtmlPiece::Para(style, runs));
+                            }
+                            _ => {}
+                        }
+                        // Images are never silently dropped: a data URL decodes to real bytes,
+                        // any other source keeps its place and alt text as a figure well.
+                        let alt = attr_value(inside, "alt").unwrap_or_default();
+                        match attr_value(inside, "src").unwrap_or_default().strip_prefix("data:") {
+                            Some(rest) => {
+                                let (meta, data) = rest.split_once(',').unwrap_or(("", ""));
+                                let bytes = if meta.contains("base64") {
+                                    base64_decode(data).unwrap_or_default()
+                                } else {
+                                    data.as_bytes().to_vec()
+                                };
+                                let (intrinsic, format) = sniff_image(&bytes)
+                                    .unwrap_or((ImageDimensions { width_px: 400, height_px: 300 }, "png"));
+                                blocks.push(HtmlPiece::Image {
+                                    bytes,
+                                    format: format.to_string(),
+                                    alt,
+                                    intrinsic,
+                                });
+                            }
+                            None => blocks.push(HtmlPiece::Image {
+                                bytes: Vec::new(),
+                                format: String::new(),
+                                alt,
+                                intrinsic: ImageDimensions { width_px: 400, height_px: 300 },
+                            }),
+                        }
+                    }
+                    "figure" => {
+                        flush_current(&mut current, &mut blocks);
+                    }
+                    "table" => {
+                        table = Some(Vec::new());
+                        table_header = false;
+                    }
                     "tr" => row = Some(Vec::new()),
-                    "td" | "th" => cell_text = String::new(),
+                    "td" => cell_text = String::new(),
+                    "th" => {
+                        cell_text = String::new();
+                        if table.as_ref().is_some_and(|t| t.is_empty()) {
+                            table_header = true;
+                        }
+                    }
                     _ => {}
                 }
             }
             Piece::Close(name) => {
                 match name {
-                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre" | "p" | "li" | "div" => {
-                        flush_current(&mut current, &mut blocks);
+                    "blockquote" => {
+                        quote_depth = quote_depth.saturating_sub(1);
+                        if row.is_none() {
+                            flush_current(&mut current, &mut blocks);
+                        }
+                    }
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "p" | "li" | "div" | "figcaption" => {
+                        if row.is_none() {
+                            flush_current(&mut current, &mut blocks);
+                        }
                     }
                     "ul" | "ol" => {
                         lists.pop();
                         flush_current(&mut current, &mut blocks);
                     }
-                    "b" | "strong" => fmt_stack.retain(|f| *f != FormatFlag::Bold),
-                    "i" | "em" => fmt_stack.retain(|f| *f != FormatFlag::Italic),
-                    "u" => fmt_stack.retain(|f| *f != FormatFlag::Underline),
-                    "s" | "strike" => fmt_stack.retain(|f| *f != FormatFlag::Strikethrough),
-                    "code" => fmt_stack.retain(|f| *f != FormatFlag::InlineCode),
+                    // Closing a nested identical tag ends only the innermost instance.
+                    "b" | "strong" => pop_flag(&mut fmt_stack, FormatFlag::Bold),
+                    "i" | "em" => pop_flag(&mut fmt_stack, FormatFlag::Italic),
+                    "u" => pop_flag(&mut fmt_stack, FormatFlag::Underline),
+                    "s" | "strike" => pop_flag(&mut fmt_stack, FormatFlag::Strikethrough),
+                    "code" => pop_flag(&mut fmt_stack, FormatFlag::InlineCode),
+                    "span" => {
+                        span_stack.pop();
+                    }
                     "td" | "th" => {
                         if let Some(r) = &mut row {
                             r.push(std::mem::take(&mut cell_text));
@@ -1817,23 +2134,21 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
                     }
                     "table" => {
                         if let Some(t) = table.take() {
+                            let header = table_header;
+                            table_header = false;
                             flush_current(&mut current, &mut blocks);
-                            let text: Vec<String> = t.iter().map(|r| r.join("\t")).collect();
-                            blocks.push(("ew-table".to_string(), plain_runs(&text.join("\n"))));
+                            blocks.push(HtmlPiece::Table(t, header));
                         }
                     }
                     _ => {}
                 }
             }
             Piece::Text(raw) => {
-                let text = xml_unescape(raw);
-                if !cell_text.is_empty() || row.is_some() {
+                let text = html_unescape(raw);
+                if row.is_some() {
                     cell_text.push_str(&text);
                 } else if let Some((style, runs)) = &mut current {
-                    let mut format = TextFormat::default();
-                    for flag in &fmt_stack {
-                        format.set(*flag, true);
-                    }
+                    let mut format = current_format(&fmt_stack, &span_stack);
                     if style == "code" {
                         format.inline_code = false;
                     }
@@ -1849,49 +2164,85 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
         }
     }
     flush_current(&mut current, &mut blocks);
-    // Rebuild in order: <pre> code and HTML tables become their typed block kinds here,
-    // since finish_document builds paragraphs only.
+    // Rebuild in order: <pre> code, HTML tables and images become their typed block kinds
+    // here, since finish_document builds paragraphs only.
     let title: String = blocks
         .iter()
-        .find(|(style, _)| style == "title" || style == "heading-1")
-        .map(|(_, runs)| runs_text(runs))
-        .filter(|t| !t.trim().is_empty())
+        .find_map(|piece| match piece {
+            HtmlPiece::Para(style, runs) if style == "title" || style == "heading-1" => {
+                let t = runs_text(runs);
+                (!t.trim().is_empty()).then_some(t)
+            }
+            _ => None,
+        })
         .unwrap_or_else(|| "Imported Document".to_string());
     let mut ordered = Document::new(id.into(), title, StyleSet::default_presets());
-    for (style, runs) in &blocks {
-        if style == "ew-table" {
-            let text = runs_text(runs);
-            let rows: Vec<Vec<String>> = text.split('\n').map(|l| l.split('\t').map(str::to_string).collect()).collect();
-            let row_count = rows.len().max(1);
-            let col_count = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-            let at = ordered.blocks.len();
-            let tid = ordered.insert_table_after(at.saturating_sub(1), row_count, col_count, row_count > 1);
-            for (r, cells) in rows.iter().enumerate() {
-                for (c, cell) in cells.iter().enumerate() {
-                    let _ = ordered.replace_table_cell_range(tid, r * col_count + c, 0..usize::MAX, cell);
+    for piece in &blocks {
+        match piece {
+            HtmlPiece::Table(rows, header) => {
+                let row_count = rows.len().max(1);
+                let col_count = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+                let at = ordered.blocks.len();
+                let tid = ordered.insert_table_after(at.saturating_sub(1), row_count, col_count, *header);
+                // Every cell is written (missing ones blank), so constructor placeholders
+                // and flattened \n/\t sentinels can never corrupt the shape.
+                for r in 0..row_count {
+                    for c in 0..col_count {
+                        let text = rows.get(r).and_then(|row| row.get(c)).map(String::as_str).unwrap_or("");
+                        let _ = ordered.replace_table_cell_range(tid, r * col_count + c, 0..usize::MAX, text);
+                    }
                 }
             }
-        } else if style == "code" {
-            let at = ordered.blocks.len();
-            ordered.insert_block_after(
-                at.saturating_sub(1),
-                StyleId::new("code"),
-                BlockKind::Code(CodeBlock { language: "text".to_string(), source: runs_text(runs), show_line_numbers: false }),
-            );
-        } else {
-            let list = match style.as_str() {
-                "ew-bullet" => Some(ListKind::Bullet),
-                "ew-numbered" => Some(ListKind::Decimal),
-                _ => None,
-            };
-            let para_style = if list.is_some() { "body" } else { style.as_str() };
-            let _ = ordered.push_paragraph(para_style, "");
-            if let Some(last) = ordered.blocks.last_mut()
-                && let BlockKind::Paragraph { runs: slot, list_override, .. } = &mut last.kind
-            {
-                *slot = if runs.is_empty() { vec![InlineRun::plain("")] } else { runs.clone() };
-                if let Some(kind) = list {
-                    *list_override = Some(kind);
+            HtmlPiece::Image { bytes, format, alt, intrinsic } => {
+                let (width, height) = intrinsic.scaled_to_fit(
+                    ordered.page_setup.content_width_pt(),
+                    (ordered.page_setup.content_height_pt() - 24.0).max(120.0),
+                );
+                let at = ordered.blocks.len();
+                ordered.insert_image_after(
+                    at.saturating_sub(1),
+                    ImageBlock {
+                        asset_id: if bytes.is_empty() { alt.clone() } else { format!("image.{format}") },
+                        alt_text: alt.clone(),
+                        intrinsic: *intrinsic,
+                        display_width_pt: width.max(1.0),
+                        display_height_pt: height.max(1.0),
+                        visual: ImageVisualKind::External,
+                        align: TextAlign::Left,
+                        crop: Default::default(),
+                        page_break_before: false,
+                        asset_bytes: bytes.clone(),
+                        asset_format: format.clone(),
+                    },
+                );
+            }
+            HtmlPiece::Divider => {
+                ordered.insert_divider_after(ordered.blocks.len().saturating_sub(1));
+            }
+            HtmlPiece::Para(style, runs) => {
+                if style == "code" {
+                    let at = ordered.blocks.len();
+                    ordered.insert_block_after(
+                        at.saturating_sub(1),
+                        StyleId::new("code"),
+                        BlockKind::Code(CodeBlock { language: "text".to_string(), source: runs_text(runs), show_line_numbers: false }),
+                    );
+                } else {
+                    let list = match style.as_str() {
+                        "ew-bullet" => Some(ListKind::Bullet),
+                        "ew-numbered" => Some(ListKind::Decimal),
+                        _ => None,
+                    };
+                    let para_style = if list.is_some() { "body" } else { style.as_str() };
+                    let _ = ordered.push_paragraph(para_style, "");
+                    if let Some(last) = ordered.blocks.last_mut()
+                        && let BlockKind::Paragraph { runs: slot, list_override, .. } = &mut last.kind
+                    {
+                        *slot = if runs.is_empty() { vec![InlineRun::plain("")] } else { runs.clone() };
+                        if let Some(kind) = list {
+                            *list_override = Some(kind);
+                        }
+                    }
                 }
             }
         }
@@ -1901,6 +2252,12 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
     }
     ordered.normalize_styles();
     Ok(ordered)
+}
+
+fn pop_flag(stack: &mut Vec<FormatFlag>, flag: FormatFlag) {
+    if let Some(pos) = stack.iter().rposition(|&f| f == flag) {
+        stack.remove(pos);
+    }
 }
 
 // ── Apple Pages (.pages) best-effort text extraction ─────────────────────────
@@ -2385,6 +2742,55 @@ mod tests {
         assert_eq!(list_of("first"), Some(ListKind::Bullet));
         assert_eq!(list_of("second"), Some(ListKind::Bullet));
         assert_eq!(list_of("alpha"), Some(ListKind::Decimal));
+        Ok(())
+    }
+
+    #[test]
+    fn html_import_keeps_images_entities_spans_and_table_shape() -> Result<(), crate::CoreError> {
+        // 1x1 transparent PNG as a data URL (the Google Docs web-page shape).
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let html = format!(
+            "<p>a&nbsp;b &copy; &mdash; caf&eacute;</p>\
+             <p><strong>outer<strong>inner</strong> still</strong> plain</p>\
+             <p><span style=\"color:#ff0000; font-weight:bold\">red</span> normal</p>\
+             <figure><img src=\"data:image/png;base64,{png_b64}\" alt=\"dot\"><figcaption>dot</figcaption></figure>\
+             <hr>\
+             <blockquote><p>quoted para</p></blockquote>\
+             <table><tr><td>a\nb</td><td>c\td</td></tr><tr><td>only</td></tr></table>"
+        );
+        let doc = import_html(&html, "imp")?;
+        let texts: Vec<String> = doc.blocks.iter().map(|b| b.plain_text()).collect();
+        let all = texts.join("\n");
+        assert!(all.contains("a\u{a0}b © — café"), "named entities decode: {texts:?}");
+        // Nested identical format: text after the inner close stays bold.
+        let bold_run = doc.blocks.iter().flat_map(|b| match &b.kind {
+            BlockKind::Paragraph { runs, .. } => runs.iter().cloned().collect::<Vec<_>>(),
+            _ => Vec::new(),
+        }).find(|r| r.text.contains("still")).expect("still run");
+        assert!(bold_run.format.bold, "outer strong survives inner close");
+        let red_run = doc.blocks.iter().flat_map(|b| match &b.kind {
+            BlockKind::Paragraph { runs, .. } => runs.iter().cloned().collect::<Vec<_>>(),
+            _ => Vec::new(),
+        }).find(|r| r.text == "red").expect("red run");
+        assert_eq!(red_run.format.text_rgb, Some(0xFF0000), "span colour survives");
+        assert!(red_run.format.bold, "span font-weight survives");
+        // The image and divider import as typed blocks, in place.
+        let image_at = doc.blocks.iter().position(|b| matches!(b.kind, BlockKind::Image(_))).expect("image block");
+        assert!(matches!(doc.blocks[image_at].kind, BlockKind::Image(ref img) if !img.asset_bytes.is_empty() && img.alt_text == "dot"));
+        assert!(doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::Divider)), "hr imports as divider");
+        // The blockquote paragraph keeps the quote style.
+        let quoted = doc.blocks.iter().find(|b| b.plain_text().contains("quoted para")).expect("quote block");
+        assert_eq!(quoted.style.as_str(), "quote");
+        // Cell newlines/tabs no longer reshape the table; the ragged row pads blank.
+        let table = doc.blocks.iter().find_map(|b| match &b.kind {
+            BlockKind::Table(t) => Some(t.clone()),
+            _ => None,
+        }).expect("table block");
+        assert_eq!((table.rows, table.cols), (2, 2));
+        assert_eq!(table.cell_text(0), "a\nb");
+        assert_eq!(table.cell_text(1), "c\td");
+        assert_eq!(table.cell_text(3), "", "unprovided cell is blank, not a placeholder");
+        assert!(!table.header_row, "no <th> in source, no header row");
         Ok(())
     }
 
