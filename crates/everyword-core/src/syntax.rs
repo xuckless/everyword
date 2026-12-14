@@ -37,6 +37,8 @@ struct LangSpec {
     types: &'static [&'static str],
     line_comments: &'static [&'static str],
     block_comment: bool,
+    /// `'` opens a char literal (`'x'`), never a long string: a lifetime (`'a`) is plain.
+    char_literal: bool,
 }
 
 const RUST: LangSpec = LangSpec {
@@ -53,6 +55,7 @@ const RUST: LangSpec = LangSpec {
     ],
     line_comments: &["//"],
     block_comment: true,
+    char_literal: true,
 };
 
 const PYTHON: LangSpec = LangSpec {
@@ -65,6 +68,7 @@ const PYTHON: LangSpec = LangSpec {
     types: &["int", "float", "str", "bool", "list", "dict", "set", "tuple", "bytes", "object"],
     line_comments: &["#"],
     block_comment: false,
+    char_literal: false,
 };
 
 const JAVASCRIPT: LangSpec = LangSpec {
@@ -79,6 +83,7 @@ const JAVASCRIPT: LangSpec = LangSpec {
     types: &["string", "number", "boolean", "any", "unknown", "never", "interface", "type", "enum"],
     line_comments: &["//"],
     block_comment: true,
+    char_literal: false,
 };
 
 const JAVA: LangSpec = LangSpec {
@@ -92,6 +97,7 @@ const JAVA: LangSpec = LangSpec {
     types: &["int", "long", "short", "byte", "float", "double", "boolean", "char", "String", "Object"],
     line_comments: &["//"],
     block_comment: true,
+    char_literal: true,
 };
 
 const C_FAMILY: LangSpec = LangSpec {
@@ -106,6 +112,7 @@ const C_FAMILY: LangSpec = LangSpec {
     types: &["char", "short", "long", "float", "double", "bool", "size_t", "string", "vector"],
     line_comments: &["//"],
     block_comment: true,
+    char_literal: true,
 };
 
 const GO: LangSpec = LangSpec {
@@ -119,6 +126,7 @@ const GO: LangSpec = LangSpec {
            "uint32", "uint64", "float32", "float64", "byte", "rune", "bool", "error"],
     line_comments: &["//"],
     block_comment: true,
+    char_literal: true,
 };
 
 const VERILOG: LangSpec = LangSpec {
@@ -132,6 +140,7 @@ const VERILOG: LangSpec = LangSpec {
     types: &["bit", "byte", "shortint", "int", "longint", "integer", "time"],
     line_comments: &["//"],
     block_comment: true,
+    char_literal: false,
 };
 
 const SQL: LangSpec = LangSpec {
@@ -145,6 +154,7 @@ const SQL: LangSpec = LangSpec {
     types: &["INT", "INTEGER", "TEXT", "VARCHAR", "CHAR", "REAL", "BLOB", "BOOLEAN", "DATE"],
     line_comments: &["--"],
     block_comment: true,
+    char_literal: false,
 };
 
 const LUA: LangSpec = LangSpec {
@@ -156,6 +166,7 @@ const LUA: LangSpec = LangSpec {
     types: &["string", "number", "boolean", "table"],
     line_comments: &["--"],
     block_comment: false,
+    char_literal: false,
 };
 
 const SHELL: LangSpec = LangSpec {
@@ -167,6 +178,7 @@ const SHELL: LangSpec = LangSpec {
     types: &[],
     line_comments: &["#"],
     block_comment: false,
+    char_literal: false,
 };
 
 /// The `text` tag code imported from Word/PDF carries: prose or unhighlightable code, so no word
@@ -178,6 +190,7 @@ const TEXT: LangSpec = LangSpec {
     types: &[],
     line_comments: &[],
     block_comment: false,
+    char_literal: false,
 };
 
 /// Every recognised language row; add new highlighting as a row here, never a branch below.
@@ -250,8 +263,13 @@ fn highlight_with(line: &str, named: Option<&LangSpec>) -> Vec<(Range<usize>, Sy
             continue;
         }
         // String or char literal (`"` or `'`, backslash-escaped): consumed whole so a comment
-        // marker or keyword inside one is never classified separately.
-        if bytes[i] == b'"' || bytes[i] == b'\'' || bytes[i] == b'`' {
+        // marker or keyword inside one is never classified separately. In a char-literal
+        // language a `'` that is not `'x'`/`'\n'`-shaped is a lifetime, plain punctuation.
+        let opens_string = bytes[i] == b'"'
+            || bytes[i] == b'`'
+            || (bytes[i] == b'\''
+                && !(named.is_some_and(|spec| spec.char_literal) && !char_literal_at(line, i)));
+        if opens_string {
             let quote = bytes[i];
             let start = i;
             i += 1;
@@ -302,6 +320,17 @@ fn highlight_with(line: &str, named: Option<&LangSpec>) -> Vec<(Range<usize>, Sy
     }
 
     out
+}
+
+/// Whether the `'` at `i` opens a char literal: exactly one char (or one escape) then `'`.
+fn char_literal_at(line: &str, i: usize) -> bool {
+    let rest = &line[i + 1..];
+    if let Some(stripped) = rest.strip_prefix('\\') {
+        // `'\n'`, `'\''`, `'\\'`, `'\u{61}'`: a closing quote soon after the backslash.
+        return stripped.find('\'').is_some_and(|rel| rel <= 10);
+    }
+    let mut chars = rest.chars();
+    matches!((chars.next(), chars.next()), (Some(_), Some('\'')))
 }
 
 fn push_span(out: &mut Vec<(Range<usize>, SyntaxKind)>, range: Range<usize>, kind: SyntaxKind) {
@@ -385,6 +414,20 @@ mod tests {
             assert_eq!(spans.iter().map(|(r, _)| r.len()).sum::<usize>(), line.len(), "{lang}: {line:?}");
             assert_eq!(kind_of(line, &spans, needle), Some(expected), "{lang}: {line:?} token {needle:?}");
         }
+        // A lifetime is not a char literal: `&'a str = "hi"` must not open a string at `'a`
+        // and close it at the `"` before `hi`, inverting which text is the string.
+        let lifetime = "let x: &'a str = \"hi\";";
+        let spans = highlight_code_line_for("rust", lifetime);
+        let kind_at = |needle: &str| {
+            let at = lifetime.find(needle).unwrap_or(usize::MAX);
+            spans.iter().find(|(r, _)| r.start <= at && at < r.end).map(|(_, k)| *k)
+        };
+        assert_eq!(kind_at("'a"), Some(SyntaxKind::Plain), "lifetime is plain punctuation");
+        assert_eq!(kind_at("\"hi\""), Some(SyntaxKind::String), "the real string after it");
+        // ...while a genuine char literal still reads as one.
+        let ch = "let c = 'x';";
+        let spans = highlight_code_line_for("rust", ch);
+        assert_eq!(kind_of(ch, &spans, "'x'"), Some(SyntaxKind::String), "char literal stays a string");
         // A Python keyword is plain in Rust, and `#` opens no comment there. (Adjacent plain
         // spans merge, so look up by containment, not exact span text.)
         let rust_line = "def x # y";
