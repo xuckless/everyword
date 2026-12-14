@@ -5,9 +5,9 @@
 use std::rc::Rc;
 
 use everyword_core::{
-    AutoNumbering, BAND_FIELDS, BlockKind, EditGroup, FitOutcome, ImageStagingEvent,
-    ImageStagingState, ImageVisualKind, ListKind, NumberingFormat, PageSetup, SpaceBudget, StyleDef, StyleId,
-    TemplateKind, TextAlign,
+    AutoNumbering, BAND_FIELDS, BlockKind, DiagnosticKind, EditGroup, FitOutcome, ImageStagingEvent,
+    ImageStagingState, ImageVisualKind, ListKind, ModelPackId, ModelPackState, NumberingFormat, PageSetup,
+    SpaceBudget, StyleDef, StyleId, TemplateKind, TextAlign, model_pack_spec,
 };
 use parallax::gpui::{
     AnyElement, App, ClipboardItem, ClickEvent, Entity, Role, SharedString, Window, canvas, div, prelude::*, px,
@@ -381,7 +381,7 @@ fn paragraph_panel(view: Entity<EditorShell>, _window: &mut Window, cx: &mut App
             match tab {
                 FormatTab::Style => style_tab(&view, window, cx),
                 FormatTab::Layout => layout_tab(&view, cx),
-                FormatTab::More => more_tab(&view, cx),
+                FormatTab::More => more_tab(&view, window, cx),
             }
         })))
         .into_any_element()
@@ -543,7 +543,7 @@ fn layout_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
     )
 }
 
-fn more_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
+fn more_tab(view: &Entity<EditorShell>, window: &mut Window, cx: &mut App) -> AnyElement {
     let shell = view.read(cx);
     let style = active_style(shell);
     let (next, prefix, format) =
@@ -584,9 +584,182 @@ fn more_tab(view: &Entity<EditorShell>, cx: &mut App) -> AnyElement {
                 .into_any_element()
         })
         .collect();
+    // Writing: engine choice, live diagnostics with one-click fixes, speech, and the
+    // downloadable local-model packs (all backed by `crate::language` + the core rules).
+    let backend = shell.grammar_backend;
+    let set_backend = view.clone();
+    let engine = Seg::new(
+        "grammar-engine",
+        "Grammar engine",
+        crate::language::GrammarBackend::ALL.map(|b| (b.label(), None)),
+        Some(backend.index()),
+    )
+    .on_change(move |ix, _, cx| {
+        set_backend.update(cx, |this, cx| {
+            this.set_grammar_backend(crate::language::GrammarBackend::from_index(ix), cx)
+        });
+    })
+    .build(true);
+    let diag_count = shell.diagnostics.len();
+    let mut diag_rows: Vec<AnyElement> = shell
+        .diagnostics
+        .iter()
+        .take(6)
+        .enumerate()
+        .flat_map(|(ix, diagnostic)| {
+            let flagged = diagnostic.flagged_text(&shell.document);
+            let suggestion = diagnostic.suggestions.first().cloned().unwrap_or_default();
+            let fix = Btn::new(
+                SharedString::from(format!("fix-diagnostic-{ix}")),
+                Kind::Well,
+            )
+            .label(format!("{flagged} → {suggestion}"))
+            .title(format!(
+                "{}: {}. Fix with {suggestion}",
+                diagnostic.kind.label(),
+                diagnostic.message
+            ))
+            .wide()
+            .on_click(on_shell(view, move |this, window, cx| {
+                this.apply_diagnostic_fix(ix, window, cx)
+            }))
+            .into_any_element();
+            let mut rows = vec![fix];
+            if diagnostic.kind == DiagnosticKind::Spell {
+                rows.push(
+                    Btn::new(SharedString::from(format!("learn-word-{ix}")), Kind::Ghost)
+                        .label(format!("Learn “{flagged}”"))
+                        .title(format!("Add “{flagged}” to your dictionary"))
+                        .wide()
+                        .on_click(on_shell(view, move |this, _, cx| {
+                            this.learn_diagnostic_word(ix, cx)
+                        }))
+                        .into_any_element(),
+                );
+            }
+            rows
+        })
+        .collect();
+    if diag_rows.is_empty() {
+        diag_rows.push(
+            value(if diag_count == 0 {
+                "No suggestions"
+            } else {
+                "…"
+            })
+            .into_any_element(),
+        );
+    }
+    let speaking = matches!(
+        shell.speech_state,
+        everyword_core::SpeechState::Speaking { .. }
+    );
+    let listening = matches!(
+        shell.speech_state,
+        everyword_core::SpeechState::Listening { .. }
+    );
+    let speech_btns: Vec<AnyElement> = vec![
+        Btn::new("read-aloud", Kind::Well)
+            .label(if speaking {
+                "Stop reading"
+            } else {
+                "Read aloud"
+            })
+            .on_click(on_shell(view, |this, _, cx| this.toggle_read_aloud(cx)))
+            .into_any_element(),
+        Btn::new("dictate", Kind::Well)
+            .label(if listening {
+                "Stop dictation"
+            } else {
+                "Dictate"
+            })
+            .on_click(on_shell(view, |this, _, cx| this.toggle_dictation(cx)))
+            .into_any_element(),
+    ];
+    let pack_rows: Vec<AnyElement> = ModelPackId::ALL
+        .iter()
+        .zip(shell.model_packs.iter())
+        .map(|(&id, state)| {
+            let spec = model_pack_spec(id);
+            let (label, disabled): (String, bool) = match state {
+                ModelPackState::Ready => ("Installed".to_string(), true),
+                ModelPackState::Downloading { pct } => (format!("Downloading {pct}%"), true),
+                ModelPackState::Failed { .. } => ("Retry".to_string(), false),
+                ModelPackState::NotInstalled => (format!("Download {} MB", spec.size_mb), false),
+                ModelPackState::Unavailable { .. } => ("Unavailable".to_string(), true),
+            };
+            row(
+                cx,
+                spec.label,
+                row_ctl(
+                    Btn::new(
+                        SharedString::from(format!("pack-{}", id.slug())),
+                        Kind::Ghost,
+                    )
+                    .label(label)
+                    .title(format!(
+                        "{} pack: {} ({} MB)",
+                        spec.label, spec.engine, spec.size_mb
+                    ))
+                    .disabled(disabled)
+                    .on_click(on_shell(view, move |this, _, cx| {
+                        this.install_model_pack(id, cx)
+                    })),
+                ),
+            )
+            .into_any_element()
+        })
+        .collect();
     sections(
         "more-tab",
         vec![
+            disclosure(
+                "writing",
+                "Writing",
+                false,
+                Some(value(format!("{diag_count} suggestions")).into_any_element()),
+                div()
+                .flex()
+                .flex_col()
+                .gap(px(Grid::INSPECTOR_ROW_GAP))
+                .child(row(cx, "Engine", row_ctl(engine)))
+                .child(row(cx, "Suggestions", value(
+                    match diag_count {
+                        0 => "None".to_string(),
+                        1 => "1 suggestion".to_string(),
+                        n => format!("{n} suggestions"),
+                    },
+                )))
+                .children(diag_rows)
+                .child(
+                    Btn::new("check-again", Kind::Well)
+                        .label("Check again")
+                        .wide()
+                        .on_click(on_shell(view, |this, _, cx| {
+                            this.refresh_diagnostics();
+                            let n = this.diagnostics.len();
+                            this.note(
+                                match n {
+                                    0 => "No suggestions — writing is clean".to_string(),
+                                    1 => "1 suggestion".to_string(),
+                                    n => format!("{n} suggestions"),
+                                },
+                                cx,
+                            );
+                        })),
+                )
+                .child(row(cx, "Speech", row_ctl(group(speech_btns))))
+                .children(pack_rows)
+                .child(
+                    div()
+                        .text_size(px(Grid::TEXT_SMALL))
+                        .text_color(palette(cx).ink2_h())
+                        .child("Local models install into the vault models folder; the system engine and built-in rules need none."),
+                ),
+                window,
+                cx,
+            )
+            .into_any_element(),
             section(cx, "Flow")
                 .child(row(cx, "Enter starts", row_ctl(select("next-style", &next, "Next paragraph style"))))
                 .child(style_toggle("Keep with next", "Keep with next", style.keep_with_next, style.id.clone(), view, |d, on| {

@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use everyword_core::{Document, EditHistory, StyleSet};
+use everyword_core::{Document, EditHistory, ModelPackId, StyleSet, model_pack_spec};
 
 #[derive(Debug, thiserror::Error)]
 pub enum VaultError {
@@ -86,6 +86,8 @@ const STYLES: VaultArea = ("styles", ".json");
 const JOURNAL: VaultArea = ("journal", ".ewd.json");
 const HISTORY: VaultArea = ("history", ".json");
 const SNAPSHOTS: VaultArea = ("snapshots", ".json");
+const DICTIONARY: VaultArea = ("dictionary", ".json");
+const MODELS: VaultArea = ("models", "");
 
 /// Local-first directory storing documents and the user's global style sets.
 #[derive(Debug, Clone)]
@@ -130,7 +132,7 @@ impl PendingDocument {
 impl Vault {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
         let root = root.into();
-        for (subdir, _) in [DOCUMENTS, STYLES, JOURNAL, HISTORY, SNAPSHOTS] {
+        for (subdir, _) in [DOCUMENTS, STYLES, JOURNAL, HISTORY, SNAPSHOTS, DICTIONARY, MODELS] {
             let dir = root.join(subdir);
             fs::create_dir_all(&dir).map_err(|source| VaultError::Io { path: dir.clone(), source })?;
             // Sweep temp files a crash inside the prepare→commit window left behind — but only
@@ -158,6 +160,46 @@ impl Vault {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Where downloadable ONNX model packs live: `<root>/models/<pack>/<file>`. The packs
+    /// are never bundled in the installer; this area is empty until a user installs one.
+    pub fn model_pack_dir(&self, pack: ModelPackId) -> PathBuf {
+        self.root.join(MODELS.0).join(pack.slug())
+    }
+
+    /// The weights file a pack installs (`models/<pack>/<file_name>` from the catalogue).
+    pub fn model_pack_file(&self, pack: ModelPackId) -> PathBuf {
+        self.model_pack_dir(pack).join(model_pack_spec(pack).file_name)
+    }
+
+    /// A pack is ready when its weights file is present and non-empty on disk.
+    pub fn model_pack_ready(&self, pack: ModelPackId) -> bool {
+        let path = self.model_pack_file(pack);
+        fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0)
+    }
+
+    /// Creates the pack's directory (where a downloaded pack is unpacked).
+    pub fn ensure_model_pack_dir(&self, pack: ModelPackId) -> Result<PathBuf, VaultError> {
+        let dir = self.model_pack_dir(pack);
+        fs::create_dir_all(&dir).map_err(|source| VaultError::Io { path: dir.clone(), source })?;
+        Ok(dir)
+    }
+
+    /// The user's taught words (names the checker stays silent about), persisted as one
+    /// sorted JSON list in the dictionary area.
+    pub fn save_user_words(&self, words: &[String]) -> Result<PathBuf, VaultError> {
+        let path = self.entry_path(DICTIONARY, "user-words")?;
+        Self::stage(path, &serde_json::to_vec_pretty(words)?)?.commit()
+    }
+
+    pub fn load_user_words(&self) -> Result<Vec<String>, VaultError> {
+        let path = self.entry_path(DICTIONARY, "user-words")?;
+        match fs::read(&path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(source) => Err(VaultError::Io { path, source }),
+        }
     }
 
     /// Saves `doc`, bumping its `saved_revision` to the revision now on disk. A copy whose
@@ -931,6 +973,29 @@ mod tests {
         assert_eq!(vault.list_snapshots(&doc.id)?.len(), 1);
         assert_eq!(format_unix(0), "1970-01-01 00:00");
         assert_eq!(format_unix(1_700_000_000), "2023-11-14 22:13");
+        Ok(())
+    }
+
+    #[test]
+    fn model_packs_and_user_words_persist_in_the_vault() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        for pack in ModelPackId::ALL {
+            assert!(!vault.model_pack_ready(pack), "{pack:?} starts uninstalled");
+            assert_eq!(vault.model_pack_file(pack).parent(), Some(vault.model_pack_dir(pack).as_path()));
+        }
+        // An empty weights file is not a pack; real bytes are.
+        let grammar = vault.model_pack_file(ModelPackId::Grammar);
+        std::fs::create_dir_all(grammar.parent().expect("pack dir"))?;
+        std::fs::write(&grammar, b"")?;
+        assert!(!vault.model_pack_ready(ModelPackId::Grammar));
+        std::fs::write(&grammar, b"onnx-bytes")?;
+        assert!(vault.model_pack_ready(ModelPackId::Grammar));
+        assert_eq!(vault.ensure_model_pack_dir(ModelPackId::Voice)?, vault.model_pack_dir(ModelPackId::Voice));
+
+        assert_eq!(vault.load_user_words()?, Vec::<String>::new());
+        vault.save_user_words(&["Xuckl".to_string(), "Zorblax".to_string()])?;
+        assert_eq!(vault.load_user_words()?, vec!["Xuckl".to_string(), "Zorblax".to_string()]);
         Ok(())
     }
 

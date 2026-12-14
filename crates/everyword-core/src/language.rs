@@ -1,0 +1,734 @@
+//! Writing assistance as pure data and pure rules: spell/grammar diagnostics, the
+//! native-vs-ONNX engine matrix, local model-pack lifecycle, and the speech lifecycle.
+//!
+//! The OS engines (NSSpellChecker, WinRT/SAPI, Web Speech) and the ONNX runtimes are thin
+//! shells in the app crate; everything here is zero-I/O so the rule engine below works on
+//! every platform at 0 MB, and the editor can render/apply diagnostics without knowing
+//! which engine produced them.
+
+use serde::{Deserialize, Serialize};
+
+use crate::document::{BlockKind, DocPos, Document};
+
+/// What a diagnostic is complaining about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiagnosticKind {
+    Spell,
+    Grammar,
+}
+
+impl DiagnosticKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Spell => "Spelling",
+            Self::Grammar => "Grammar",
+        }
+    }
+}
+
+/// Which engine family produced a diagnostic or speaks/listens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EngineKind {
+    /// The pure rule engine in this module (common misspellings and small grammar rules).
+    #[default]
+    Rules,
+    /// The operating system's own checker/voices/recognizer (0 MB bundled).
+    Native,
+    /// A downloadable local ONNX pack in the vault's `models/` area.
+    Onnx,
+}
+
+impl EngineKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rules => "Built-in rules",
+            Self::Native => "System",
+            Self::Onnx => "Local model",
+        }
+    }
+}
+
+/// One finding over one text unit, in the same coordinates as find matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextDiagnostic {
+    pub start: DocPos,
+    pub end: DocPos,
+    pub kind: DiagnosticKind,
+    pub message: String,
+    pub suggestions: Vec<String>,
+    pub engine: EngineKind,
+}
+
+impl TextDiagnostic {
+    /// The flagged text (clamped to the unit, so a stale diagnostic reads empty, never panics).
+    pub fn flagged_text(&self, doc: &Document) -> String {
+        let Some(block) = doc.blocks.get(self.start.block_idx) else {
+            return String::new();
+        };
+        let text = block.cell_text(self.start.cell_idx);
+        let start = self.start.offset.min(text.len());
+        let end = self.end.offset.min(text.len()).max(start);
+        text.get(start..end).unwrap_or_default().to_string()
+    }
+
+    pub fn first_suggestion(&self) -> Option<&str> {
+        self.suggestions.first().map(String::as_str)
+    }
+}
+
+/// Replaces a diagnostic's range with its first suggestion (the way find-replace replaces a
+/// match) and returns the caret just after the inserted text.
+pub fn apply_diagnostic(doc: &mut Document, diagnostic: &TextDiagnostic) -> Option<DocPos> {
+    let replacement = diagnostic.first_suggestion()?;
+    let block = doc.blocks.get(diagnostic.start.block_idx)?;
+    let id = block.id;
+    let range = diagnostic.start.offset..diagnostic.end.offset;
+    let caret = match block.kind {
+        BlockKind::Table(_) => doc.replace_table_cell_range(id, diagnostic.start.cell_idx, range, replacement),
+        _ => doc.replace_range(id, range, replacement),
+    };
+    Some(DocPos::cell(diagnostic.start.block_idx, diagnostic.start.cell_idx, caret.ok()?))
+}
+
+/// The narrow protocols the app's shells implement. `GrammarEngine` is pure (the rule
+/// engine here is one implementation); TTS/STT are shell operations the app performs.
+pub trait GrammarEngine {
+    fn kind(&self) -> EngineKind;
+    fn check_document(&self, doc: &Document) -> Vec<TextDiagnostic>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LanguageError {
+    #[error("unavailable: {0}")]
+    Unavailable(String),
+    #[error("failed: {0}")]
+    Failed(String),
+}
+
+pub trait TtsEngine {
+    fn kind(&self) -> EngineKind;
+    fn speak(&mut self, text: &str) -> Result<(), LanguageError>;
+    fn stop(&mut self);
+    fn is_speaking(&self) -> bool;
+}
+
+pub trait SttEngine {
+    fn kind(&self) -> EngineKind;
+    fn start_listening(&mut self) -> Result<(), LanguageError>;
+    fn stop(&mut self);
+    fn is_listening(&self) -> bool;
+}
+
+// ---------------------------------------------------------------------------
+// Native-vs-ONNX matrix. One row per (platform, capability) the OS covers at
+// 0 MB; anything missing from the table routes to a model pack or the rules.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    MacOs,
+    Windows,
+    Linux,
+    Web,
+    Other,
+}
+
+impl Platform {
+    pub const fn current() -> Self {
+        if cfg!(target_family = "wasm") {
+            Self::Web
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else {
+            Self::Other
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MacOs => "macOS",
+            Self::Windows => "Windows",
+            Self::Linux => "Linux",
+            Self::Web => "Web",
+            Self::Other => "This platform",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capability {
+    Grammar,
+    TextToSpeech,
+    SpeechToText,
+}
+
+impl Capability {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Grammar => "Spell & grammar",
+            Self::TextToSpeech => "Read aloud",
+            Self::SpeechToText => "Dictation",
+        }
+    }
+}
+
+/// One native-OS row of the matrix: the OS engine's name, 0 MB bundled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeSupport {
+    pub platform: Platform,
+    pub capability: Capability,
+    pub engine: &'static str,
+}
+
+/// Every (platform, capability) with a native OS engine. Add a row here to extend the
+/// matrix; `native_support` is the only reader. Linux has no grammar/dictation row and
+/// the web has no canvas spellcheck, so those route to packs/the rules.
+pub const NATIVE_SUPPORT: &[NativeSupport] = &[
+    NativeSupport { platform: Platform::MacOs, capability: Capability::Grammar, engine: "NSSpellChecker" },
+    NativeSupport { platform: Platform::MacOs, capability: Capability::TextToSpeech, engine: "AVSpeechSynthesizer" },
+    NativeSupport { platform: Platform::MacOs, capability: Capability::SpeechToText, engine: "SFSpeechRecognizer" },
+    NativeSupport { platform: Platform::Windows, capability: Capability::Grammar, engine: "ISpellChecker" },
+    NativeSupport { platform: Platform::Windows, capability: Capability::TextToSpeech, engine: "Windows.Media.SpeechSynthesis" },
+    NativeSupport { platform: Platform::Windows, capability: Capability::SpeechToText, engine: "Windows.Media.SpeechRecognition" },
+    NativeSupport { platform: Platform::Linux, capability: Capability::TextToSpeech, engine: "speech-dispatcher" },
+    NativeSupport { platform: Platform::Web, capability: Capability::TextToSpeech, engine: "Web Speech API" },
+    NativeSupport { platform: Platform::Web, capability: Capability::SpeechToText, engine: "Web Speech API" },
+];
+
+pub fn native_support(platform: Platform, capability: Capability) -> Option<&'static NativeSupport> {
+    NATIVE_SUPPORT.iter().find(|row| row.platform == platform && row.capability == capability)
+}
+
+// ---------------------------------------------------------------------------
+// Downloadable ONNX packs (the app shell downloads them into the vault).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelPackId {
+    Grammar,
+    Voice,
+    Dictation,
+}
+
+impl ModelPackId {
+    pub const ALL: [Self; 3] = [Self::Grammar, Self::Voice, Self::Dictation];
+
+    pub const fn capability(self) -> Capability {
+        match self {
+            Self::Grammar => Capability::Grammar,
+            Self::Voice => Capability::TextToSpeech,
+            Self::Dictation => Capability::SpeechToText,
+        }
+    }
+
+    /// The pack's directory name under the vault's `models/` area.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Grammar => "grammar",
+            Self::Voice => "voice",
+            Self::Dictation => "dictation",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelPackSpec {
+    pub id: ModelPackId,
+    pub label: &'static str,
+    /// The model family the pack installs (the runtime session is lazy-loaded by the shell).
+    pub engine: &'static str,
+    pub size_mb: u32,
+    /// On web-sized builds a smaller variant ships instead, when one exists.
+    pub web_size_mb: Option<u32>,
+    /// The file the pack installs under `models/<id>/` in the vault.
+    pub file_name: &'static str,
+}
+
+/// The pack catalogue, as data. Sizes are the published ONNX weights, not downloads
+/// everyword bundles (the installer ships none of them).
+pub const MODEL_PACKS: [ModelPackSpec; 3] = [
+    ModelPackSpec { id: ModelPackId::Grammar, label: "Grammar pack", engine: "GECToR (grammar-en-cc)", size_mb: 125, web_size_mb: Some(125), file_name: "grammar-en-cc.onnx" },
+    ModelPackSpec { id: ModelPackId::Voice, label: "Neural voice pack", engine: "Phonon 31M", size_mb: 62, web_size_mb: Some(62), file_name: "phonon-31m-en.onnx" },
+    ModelPackSpec { id: ModelPackId::Dictation, label: "Offline dictation pack", engine: "Moonshine streaming", size_mb: 160, web_size_mb: Some(50), file_name: "moonshine-streaming-small.onnx" },
+];
+
+pub fn model_pack_spec(id: ModelPackId) -> &'static ModelPackSpec {
+    MODEL_PACKS.iter().find(|spec| spec.id == id).unwrap_or(&MODEL_PACKS[0])
+}
+
+/// One pack's lifecycle: a single enum, transitions only through
+/// [`transition_model_pack`]. `Ready` means the weights file is in the vault;
+/// the runtime session still loads lazily, on first use.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ModelPackState {
+    #[default]
+    NotInstalled,
+    Downloading { pct: u8 },
+    Ready,
+    Failed { reason: String },
+    Unavailable { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelPackEvent {
+    DownloadStarted,
+    Progress(u8),
+    DownloadSucceeded,
+    DownloadFailed { reason: String },
+    Removed,
+    MarkedUnavailable { reason: String },
+}
+
+/// Every `(ModelPackState, ModelPackEvent)` transition; events that make no sense in the
+/// current state are no-ops (a second click while downloading restarts nothing).
+pub fn transition_model_pack(state: ModelPackState, event: ModelPackEvent) -> ModelPackState {
+    use ModelPackEvent as E;
+    use ModelPackState as S;
+    match (state, event) {
+        (S::Downloading { .. }, E::DownloadStarted) => S::Downloading { pct: 0 },
+        (S::NotInstalled | S::Failed { .. } | S::Ready, E::DownloadStarted) => S::Downloading { pct: 0 },
+        (S::Unavailable { .. }, E::DownloadStarted) => S::Downloading { pct: 0 },
+        (S::Downloading { .. }, E::Progress(pct)) => S::Downloading { pct: pct.min(100) },
+        (other, E::Progress(_)) => other,
+        (S::Downloading { .. }, E::DownloadSucceeded) => S::Ready,
+        (other, E::DownloadSucceeded) => other,
+        (S::Downloading { .. }, E::DownloadFailed { reason }) => S::Failed { reason },
+        (other, E::DownloadFailed { .. }) => other,
+        (_, E::Removed) => S::NotInstalled,
+        (_, E::MarkedUnavailable { reason }) => S::Unavailable { reason },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Speech lifecycle (read-aloud karaoke range + dictation partials).
+// ---------------------------------------------------------------------------
+
+/// The speech lifecycle: one enum for speaking/listening, never boolean soup.
+/// `Speaking` carries the range being voiced so the canvas highlights the current words.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SpeechState {
+    #[default]
+    Idle,
+    Speaking { start: DocPos, end: DocPos },
+    Listening { partial: String },
+    Failed { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpeechEvent {
+    SpeakStarted { start: DocPos, end: DocPos },
+    WordBoundary { start: DocPos, end: DocPos },
+    ListenStarted,
+    PartialHeard(String),
+    HeardFinal,
+    Stopped,
+    Failed { reason: String },
+}
+
+/// Every `(SpeechState, SpeechEvent)` transition. Word boundaries only move the
+/// highlight while speaking; a stop always lands back in `Idle`.
+pub fn transition_speech(state: SpeechState, event: SpeechEvent) -> SpeechState {
+    use SpeechEvent as E;
+    use SpeechState as S;
+    match (state, event) {
+        (_, E::SpeakStarted { start, end }) => S::Speaking { start, end },
+        (S::Speaking { .. }, E::WordBoundary { start, end }) => S::Speaking { start, end },
+        (other, E::WordBoundary { .. }) => other,
+        (_, E::ListenStarted) => S::Listening { partial: String::new() },
+        (S::Listening { .. }, E::PartialHeard(text)) => S::Listening { partial: text },
+        (other, E::PartialHeard(_)) => other,
+        (S::Listening { .. }, E::HeardFinal) => S::Idle,
+        (other, E::HeardFinal) => other,
+        (S::Speaking { .. } | S::Listening { .. } | S::Failed { .. }, E::Stopped) => S::Idle,
+        (other, E::Stopped) => other,
+        (_, E::Failed { reason }) => S::Failed { reason },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The built-in rule engine: 0 MB, every platform, deliberately conservative
+// (unknown words are never flagged — only known misspellings and small,
+// unambiguous grammar rules are, so names and jargon stay silent).
+// ---------------------------------------------------------------------------
+
+/// Common misspellings, as data: what was typed, what it almost certainly meant.
+const MISSPELLINGS: &[(&str, &str)] = &[
+    ("teh", "the"), ("recieve", "receive"), ("seperate", "separate"), ("adress", "address"),
+    ("occured", "occurred"), ("accomodate", "accommodate"), ("enviroment", "environment"),
+    ("goverment", "government"), ("independant", "independent"), ("knowlege", "knowledge"),
+    ("libary", "library"), ("milion", "million"), ("neccessary", "necessary"),
+    ("occassion", "occasion"), ("posession", "possession"), ("publically", "publicly"),
+    ("realise", "realize"), ("refering", "referring"), ("rember", "remember"),
+    ("rythm", "rhythm"), ("succesful", "successful"), ("tommorrow", "tomorrow"),
+    ("truely", "truly"), ("untill", "until"), ("wierd", "weird"), ("withing", "within"),
+    ("writen", "written"), ("youse", "use"), ("definately", "definitely"),
+    ("goverments", "governments"), ("seige", "siege"), ("existance", "existence"),
+];
+
+/// Words after which a following `a`/`an` is judged by the *next* word's sound-class:
+/// `a university`/`a one-time` take `a` despite the vowel letter.
+const VOWEL_SOUND_EXCEPTIONS: &[&str] = &["uni", "use", "user", "one", "euro", "once"];
+
+const ABBREVIATIONS: &[&str] = &["e", "i", "etc", "vs", "mr", "mrs", "ms", "dr", "st", "approx"];
+
+struct WordToken {
+    start: usize,
+    end: usize,
+    lower: String,
+}
+
+/// Alphabetic tokens (apostrophes inside a word stay inside), with byte ranges.
+fn word_tokens(text: &str) -> Vec<WordToken> {
+    let mut tokens = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut prev_end = 0usize;
+    let mut last_was_letter = false;
+    for (byte, ch) in text.char_indices() {
+        let is_letter = ch.is_alphabetic();
+        let joins = ch == '\'' && last_was_letter && start.is_some();
+        if is_letter || joins {
+            if start.is_none() {
+                start = Some(byte);
+            }
+        } else if let Some(s) = start.take() {
+            tokens.push(WordToken { start: s, end: prev_end, lower: text[s..prev_end].to_lowercase() });
+        }
+        last_was_letter = is_letter;
+        prev_end = byte + ch.len_utf8();
+    }
+    if let Some(s) = start {
+        tokens.push(WordToken { start: s, end: prev_end, lower: text[s..prev_end].to_lowercase() });
+    }
+    tokens
+}
+
+/// The suggestion in the flagged word's casing (`Teh` → `The`, `TEH` → `THE`).
+fn in_case_of(word: &str, suggestion: &str) -> String {
+    let letters: Vec<char> = word.chars().filter(|c| c.is_alphabetic()).collect();
+    if letters.len() > 1 && letters.iter().all(|c| c.is_uppercase()) {
+        suggestion.to_uppercase()
+    } else if word.chars().next().is_some_and(|c| c.is_uppercase()) {
+        let mut chars = suggestion.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().chain(chars).collect(),
+            None => String::new(),
+        }
+    } else {
+        suggestion.to_string()
+    }
+}
+
+fn takes_an(next_lower: &str) -> Option<bool> {
+    if VOWEL_SOUND_EXCEPTIONS.iter().any(|p| next_lower.starts_with(p)) {
+        return Some(false);
+    }
+    match next_lower.chars().next() {
+        Some(c) if "aeiou".contains(c.to_ascii_lowercase()) => Some(true),
+        Some(c) if c.is_alphabetic() => Some(false),
+        _ => None,
+    }
+}
+
+/// The zero-dependency checker the app runs when no native/ONNX engine is chosen:
+/// known misspellings, repeated words, `a`/`an`, and sentence-initial capitals.
+#[derive(Debug, Clone, Default)]
+pub struct RuleGrammarEngine {
+    user_words: Vec<String>,
+}
+
+impl RuleGrammarEngine {
+    /// `user_words` are names the user taught the checker (stored lowercased here).
+    pub fn new(user_words: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let mut words: Vec<String> = user_words
+            .into_iter()
+            .map(|w| w.into().trim().to_lowercase())
+            .filter(|w| !w.is_empty())
+            .collect();
+        words.sort();
+        words.dedup();
+        Self { user_words: words }
+    }
+
+    fn known_word(&self, lower: &str) -> bool {
+        self.user_words.binary_search_by(|w| w.as_str().cmp(lower)).is_ok()
+    }
+}
+
+impl GrammarEngine for RuleGrammarEngine {
+    fn kind(&self) -> EngineKind {
+        EngineKind::Rules
+    }
+
+    fn check_document(&self, doc: &Document) -> Vec<TextDiagnostic> {
+        let mut out = Vec::new();
+        for (block_idx, block) in doc.blocks.iter().enumerate() {
+            // Code, maths, images and contents lists are never prose-checked.
+            match &block.kind {
+                BlockKind::Code(_) | BlockKind::Math(_) | BlockKind::Image(_) | BlockKind::Divider | BlockKind::TableOfContents(_) => continue,
+                _ => {}
+            }
+            let cells = match &block.kind {
+                BlockKind::Table(table) => table.cell_count(),
+                _ => 1,
+            };
+            // Headings may start lowercase fragments by design; sentence rules skip them.
+            let style = block.style.as_str();
+            let heading = style.starts_with("heading") || style == "title";
+            for cell_idx in 0..cells {
+                let text = block.cell_text(cell_idx);
+                out.extend(self.check_unit(&text, block_idx, cell_idx, heading));
+            }
+        }
+        out
+    }
+}
+
+impl RuleGrammarEngine {
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &self,
+        out: &mut Vec<TextDiagnostic>,
+        block_idx: usize,
+        cell_idx: usize,
+        range: std::ops::Range<usize>,
+        kind: DiagnosticKind,
+        message: &str,
+        suggestions: Vec<String>,
+    ) {
+        out.push(TextDiagnostic {
+            start: DocPos::cell(block_idx, cell_idx, range.start),
+            end: DocPos::cell(block_idx, cell_idx, range.end),
+            kind,
+            message: message.to_string(),
+            suggestions,
+            engine: EngineKind::Rules,
+        });
+    }
+
+    fn check_unit(&self, text: &str, block_idx: usize, cell_idx: usize, heading: bool) -> Vec<TextDiagnostic> {
+        let mut out = Vec::new();
+        let tokens = word_tokens(text);
+
+        for (i, token) in tokens.iter().enumerate() {
+            let word = &text[token.start..token.end];
+
+            if !self.known_word(&token.lower)
+                && let Some(&(_, fix)) = MISSPELLINGS.iter().find(|&&(bad, _)| bad == token.lower)
+            {
+                self.push(&mut out, block_idx, cell_idx, token.start..token.end, DiagnosticKind::Spell,
+                    "Possible spelling mistake", vec![in_case_of(word, fix)]);
+            }
+
+            // Repeated word: the same word twice with nothing but spaces between.
+            if let Some(next) = tokens.get(i + 1)
+                && next.lower == token.lower
+                && text[token.end..next.start].trim().is_empty()
+                && !token.lower.is_empty()
+            {
+                self.push(&mut out, block_idx, cell_idx, token.start..next.end, DiagnosticKind::Grammar,
+                    "Repeated word", vec![word.to_string()]);
+            }
+
+            // a/an before the following word.
+            let article = token.lower.as_str();
+            if (article == "a" || article == "an")
+                && let Some(next) = tokens.get(i + 1)
+                && text[token.end..next.start].trim().is_empty()
+                && let Some(want_an) = takes_an(&next.lower)
+                && want_an != (article == "an")
+            {
+                let fix = if want_an { "an" } else { "a" };
+                self.push(&mut out, block_idx, cell_idx, token.start..token.end, DiagnosticKind::Grammar,
+                    if want_an { "Use “an” here" } else { "Use “a” here" }, vec![in_case_of(word, fix)]);
+            }
+        }
+
+        // Sentence-initial capitals: after unit/line start or [.!?] + space, a lowercase
+        // letter that is not part of an abbreviation (`e.g. this`) is flagged.
+        if !heading {
+            let bytes: Vec<(usize, char)> = text.char_indices().collect();
+            for (i, &(byte, ch)) in bytes.iter().enumerate() {
+                if !ch.is_lowercase() || !ch.is_alphabetic() {
+                    continue;
+                }
+                let sentence_start = match i {
+                    0 => true,
+                    _ => {
+                        let prev = bytes[i - 1].1;
+                        let before_prev = (i >= 2).then(|| bytes[i - 2].1);
+                        (prev == '\n')
+                            || (prev == ' ' && before_prev.is_some_and(|p| ".!?".contains(p)))
+                    }
+                };
+                if !sentence_start {
+                    continue;
+                }
+                // `e.g. word`/`i.e. word`: the text before the dot ends an abbreviation.
+                let before = text[..byte].to_lowercase();
+                if before.ends_with("e.g. ") || before.ends_with("i.e. ") {
+                    continue;
+                }
+                if i >= 2 && bytes[i - 1].1 == ' ' && bytes[i - 2].1 == '.' {
+                    let word_start = text[..bytes[i - 2].0].rfind(|c: char| !c.is_alphabetic());
+                    let prev_word = word_start.map_or(&text[..bytes[i - 2].0], |s| &text[s + 1..bytes[i - 2].0]);
+                    if ABBREVIATIONS.contains(&prev_word.to_lowercase().as_str()) {
+                        continue;
+                    }
+                }
+                let end = byte + ch.len_utf8();
+                self.push(&mut out, block_idx, cell_idx, byte..end, DiagnosticKind::Grammar,
+                    "Capitalize the first letter", vec![ch.to_uppercase().collect()]);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StyleSet;
+
+    fn engine() -> RuleGrammarEngine {
+        RuleGrammarEngine::new(["xuckl"])
+    }
+
+    fn doc_with(text: &str) -> Document {
+        let mut d = Document::new("d", "T", StyleSet::default_presets());
+        let _ = d.push_paragraph("body", text);
+        d
+    }
+
+    fn flagged(d: &Document) -> Vec<(DiagnosticKind, String, Vec<String>)> {
+        engine()
+            .check_document(d)
+            .iter()
+            .map(|x| (x.kind, x.flagged_text(d), x.suggestions.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn rule_engine_cases() {
+        // (name, text, expected [(kind, flagged, first suggestion)])
+        let cases: Vec<(&str, &str, Vec<(DiagnosticKind, &str, &str)>)> = vec![
+            ("misspelling", "Teh cat sat.", vec![(DiagnosticKind::Spell, "Teh", "The")]),
+            ("uppercase misspelling keeps case", "TEH CAT", vec![(DiagnosticKind::Spell, "TEH", "THE")]),
+            ("user word is silent", "I saw xuckl today.", vec![]),
+            ("unknown name is silent", "Zorblax arrived.", vec![]),
+            ("repeated word", "The the cat sat.", vec![(DiagnosticKind::Grammar, "The the", "The")]),
+            ("a before vowel", "A apple fell.", vec![(DiagnosticKind::Grammar, "A", "An")]),
+            ("an before consonant", "An dog ran.", vec![(DiagnosticKind::Grammar, "An", "A")]),
+            ("a university is correct", "A university degree", vec![]),
+            ("an hour-ish vowel is fine", "An apple a day", vec![]),
+            ("sentence capital", "done. now go.", vec![(DiagnosticKind::Grammar, "d", "D"), (DiagnosticKind::Grammar, "n", "N")]),
+            ("abbreviation is not a sentence", "Use e.g. this one.", vec![]),
+            ("clean prose", "The cat sat. A dog ran.", vec![]),
+            ("empty unit", "", vec![]),
+        ];
+        for (name, text, expected) in cases {
+            let d = doc_with(text);
+            let flags = flagged(&d);
+            let got: Vec<_> = flags
+                .iter()
+                .map(|(k, f, s)| (*k, f.as_str(), s.first().map(String::as_str).unwrap_or_default()))
+                .collect();
+            assert_eq!(got, expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn rule_engine_skips_code_tables_are_checked_by_cell() {
+        let mut d = Document::new("d", "T", StyleSet::default_presets());
+        let _ = d.push_code_block("rust", "let teh = 1;", false);
+        let head = d.blocks.len();
+        let _ = d.push_paragraph("heading-1", "teh heading starts low");
+        let t = d.insert_table_after(d.blocks.len() - 1, 1, 1, false);
+        let _ = d.replace_table_cell_range(t, 0, 0..0, "teh cell");
+        let diags = engine().check_document(&d);
+        assert!(diags.iter().all(|x| x.start.block_idx != 0), "code is never prose-checked");
+        // The heading still gets spelling (just no sentence-capital rule).
+        assert!(diags.iter().any(|x| x.kind == DiagnosticKind::Spell && x.start.block_idx == head));
+        let cell = diags.iter().find(|x| x.start.block_idx == d.blocks.len() - 1);
+        assert_eq!(cell.map(|x| (x.start.cell_idx, x.flagged_text(&d))), Some((0, "teh".to_string())));
+    }
+
+    #[test]
+    fn applying_a_diagnostic_replaces_its_range() {
+        let mut d = doc_with("Teh cat sat teh.");
+        let first = engine().check_document(&d)[0].clone();
+        let caret = apply_diagnostic(&mut d, &first);
+        assert_eq!(d.blocks[0].plain_text(), "The cat sat teh.");
+        assert_eq!(caret, Some(DocPos::at(0, 3)));
+    }
+
+    #[test]
+    fn model_pack_transition_table() {
+        use ModelPackEvent as E;
+        use ModelPackState as S;
+        let cases = [
+            ("install starts at zero", S::NotInstalled, E::DownloadStarted, S::Downloading { pct: 0 }),
+            ("progress clamps", S::Downloading { pct: 10 }, E::Progress(140), S::Downloading { pct: 100 }),
+            ("progress ignored when idle", S::NotInstalled, E::Progress(50), S::NotInstalled),
+            ("success lands ready", S::Downloading { pct: 90 }, E::DownloadSucceeded, S::Ready),
+            ("stray success ignored", S::NotInstalled, E::DownloadSucceeded, S::NotInstalled),
+            ("failure keeps reason", S::Downloading { pct: 1 }, E::DownloadFailed { reason: "offline".into() }, S::Failed { reason: "offline".into() }),
+            ("retry from failed", S::Failed { reason: "offline".into() }, E::DownloadStarted, S::Downloading { pct: 0 }),
+            ("remove from ready", S::Ready, E::Removed, S::NotInstalled),
+            ("remove while downloading cancels", S::Downloading { pct: 5 }, E::Removed, S::NotInstalled),
+            ("unavailable sticks until retry", S::NotInstalled, E::MarkedUnavailable { reason: "web".into() }, S::Unavailable { reason: "web".into() }),
+            ("re-click while downloading does not restart", S::Downloading { pct: 42 }, E::DownloadStarted, S::Downloading { pct: 0 }),
+        ];
+        for (name, start, event, expected) in cases {
+            assert_eq!(transition_model_pack(start, event), expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn speech_transition_table() {
+        use SpeechEvent as E;
+        use SpeechState as S;
+        let a = DocPos::at(0, 0);
+        let b = DocPos::at(0, 3);
+        let cases = [
+            ("speak from idle", S::Idle, E::SpeakStarted { start: a, end: b }, S::Speaking { start: a, end: b }),
+            ("word boundary moves highlight", S::Speaking { start: a, end: b }, E::WordBoundary { start: b, end: DocPos::at(0, 7) }, S::Speaking { start: b, end: DocPos::at(0, 7) }),
+            ("word boundary ignored when idle", S::Idle, E::WordBoundary { start: a, end: b }, S::Idle),
+            ("stop while speaking idles", S::Speaking { start: a, end: b }, E::Stopped, S::Idle),
+            ("listen starts empty", S::Idle, E::ListenStarted, S::Listening { partial: String::new() }),
+            ("partial replaces partial", S::Listening { partial: "hel".into() }, E::PartialHeard("hello".into()), S::Listening { partial: "hello".into() }),
+            ("final heard idles", S::Listening { partial: "hello".into() }, E::HeardFinal, S::Idle),
+            ("stop while listening idles", S::Listening { partial: "x".into() }, E::Stopped, S::Idle),
+            ("failure is a state", S::Speaking { start: a, end: b }, E::Failed { reason: "no voice".into() }, S::Failed { reason: "no voice".into() }),
+            ("stop after failure idles", S::Failed { reason: "no voice".into() }, E::Stopped, S::Idle),
+            ("double stop is a no-op", S::Idle, E::Stopped, S::Idle),
+        ];
+        for (name, start, event, expected) in cases {
+            assert_eq!(transition_speech(start, event), expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn native_matrix_and_pack_catalogue_are_data() {
+        let cases = [
+            ("macos grammar is native", native_support(Platform::MacOs, Capability::Grammar).map(|r| r.engine), Some("NSSpellChecker")),
+            ("windows tts is native", native_support(Platform::Windows, Capability::TextToSpeech).map(|r| r.engine), Some("Windows.Media.SpeechSynthesis")),
+            ("linux grammar has no native row", native_support(Platform::Linux, Capability::Grammar).map(|r| r.engine), None),
+            ("linux tts is speech-dispatcher", native_support(Platform::Linux, Capability::TextToSpeech).map(|r| r.engine), Some("speech-dispatcher")),
+            ("web grammar has no native row", native_support(Platform::Web, Capability::Grammar).map(|r| r.engine), None),
+            ("web dictation is native", native_support(Platform::Web, Capability::SpeechToText).map(|r| r.engine), Some("Web Speech API")),
+        ];
+        for (name, got, expected) in cases {
+            assert_eq!(got, expected, "case: {name}");
+        }
+        assert_eq!(model_pack_spec(ModelPackId::Grammar).size_mb, 125);
+        assert_eq!(model_pack_spec(ModelPackId::Voice).file_name, "phonon-31m-en.onnx");
+        assert_eq!(model_pack_spec(ModelPackId::Dictation).web_size_mb, Some(50));
+        for pack in ModelPackId::ALL {
+            assert_eq!(pack.capability(), model_pack_spec(pack).id.capability(), "pack {:?} routes to its capability", pack);
+        }
+    }
+}

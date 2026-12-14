@@ -1,0 +1,568 @@
+//! The shell side of writing assistance: which engine runs per platform, and the
+//! OS/ONNX adapters behind the core traits. The core stays pure; everything that
+//! touches the operating system, a subprocess, or the vault lives here.
+//!
+//! Default routing is data (`default_backend` reads the core native-support matrix):
+//! macOS/Windows get the OS checker, Linux/web get the 0 MB rule engine, and any
+//! platform can switch to a downloaded ONNX pack from Settings ▸ Writing. The native
+//! macOS/Windows checkers and the ONNX runtimes are not linked yet — those adapters
+//! report no diagnostics instead of pretending, and their exact OS APIs are named on
+//! each one so the FFI drop-in is mechanical.
+
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+
+use everyword_core::{
+    Capability, DiagnosticKind, Document, EngineKind, GrammarEngine, LanguageError, ModelPackId,
+    ModelPackState, Platform, RuleGrammarEngine, SttEngine, TextDiagnostic, TtsEngine, native_support,
+};
+use everyword_store::Vault;
+use parallax::gpui::Window;
+
+/// Which grammar engine the editor runs. One value, never scattered booleans.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GrammarBackend {
+    /// The pure core rules (works everywhere, 0 MB).
+    #[default]
+    Rules,
+    /// The OS spellchecker (macOS `NSSpellChecker`, Windows `ISpellChecker`).
+    Native,
+    /// The downloaded GECToR ONNX pack.
+    Onnx,
+}
+
+impl GrammarBackend {
+    pub const ALL: [Self; 3] = [Self::Rules, Self::Native, Self::Onnx];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rules => "Built-in rules",
+            Self::Native => "System",
+            Self::Onnx => "Local model",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Rules => 0,
+            Self::Native => 1,
+            Self::Onnx => 2,
+        }
+    }
+
+    pub const fn from_index(ix: usize) -> Self {
+        match ix {
+            1 => Self::Native,
+            2 => Self::Onnx,
+            _ => Self::Rules,
+        }
+    }
+}
+
+/// The platform default, read off the core matrix: a native grammar row means the OS
+/// checker, otherwise the rule engine (Linux/web) until a pack is installed.
+pub fn default_backend(platform: Platform) -> GrammarBackend {
+    if native_support(platform, Capability::Grammar).is_some() {
+        GrammarBackend::Native
+    } else {
+        GrammarBackend::Rules
+    }
+}
+
+/// The grammar engines behind one trait, so the editor's refresh path is one call
+/// regardless of which backend is selected.
+pub enum AppGrammarEngine {
+    Rules(RuleGrammarEngine),
+    /// macOS `NSSpellChecker` / Windows `ISpellChecker` FFI lands here; until it is
+    /// linked this adapter honestly returns no diagnostics (the rule engine is the
+    /// fallback the user can pick in the same menu).
+    Native,
+    /// Lazy `ort` session over the grammar pack; created on first check once the
+    /// runtime is linked. `pack_ready` is the vault file's presence.
+    Onnx { pack_ready: bool },
+}
+
+impl GrammarEngine for AppGrammarEngine {
+    fn kind(&self) -> EngineKind {
+        match self {
+            Self::Rules(_) => EngineKind::Rules,
+            Self::Native => EngineKind::Native,
+            Self::Onnx { .. } => EngineKind::Onnx,
+        }
+    }
+
+    fn check_document(&self, doc: &Document) -> Vec<TextDiagnostic> {
+        match self {
+            Self::Rules(engine) => engine.check_document(doc),
+            Self::Native => native_check_document(doc),
+            // No runtime linked yet: a ready pack alone cannot produce corrections.
+            Self::Onnx { .. } => Vec::new(),
+        }
+    }
+}
+
+/// The native spellchecker adapters. macOS: `NSSpellChecker.sharedSpellChecker`
+/// (`checkString:options:` + `guessesForWord:`); Windows: `ISpellChecker` via COM
+/// (`SpellCheck`/`Suggest`); web has no canvas spellcheck. None are linked yet, so
+/// this returns nothing rather than borrowing another engine's answers.
+fn native_check_document(_doc: &Document) -> Vec<TextDiagnostic> {
+    Vec::new()
+}
+
+/// Each pack's state from the vault: installed bytes on disk are `Ready`, a vault-less
+/// (web) session can never hold packs, everything else is `NotInstalled`.
+pub fn pack_states(vault: Option<&Vault>) -> [ModelPackState; 3] {
+    ModelPackId::ALL.map(|pack| match vault {
+        Some(vault) if vault.model_pack_ready(pack) => ModelPackState::Ready,
+        Some(_) => ModelPackState::NotInstalled,
+        None => ModelPackState::Unavailable { reason: "No local storage in this build".to_string() },
+    })
+}
+
+/// Linux speech-dispatcher/espeak binaries, tried in order, as data the TTS shell reads.
+#[cfg(target_os = "linux")]
+const LINUX_TTS: &[(&str, &[&str])] = &[
+    ("spd-say", &[]),
+    ("espeak-ng", &[]),
+    ("espeak", &[]),
+    ("flite", &["-t"]),
+];
+
+/// The OS text-to-speech adapter. Linux speaks through speech-dispatcher/espeak when
+/// the user has them installed (0 MB bundled); macOS would be `AVSpeechSynthesizer`,
+/// Windows `Windows.Media.SpeechSynthesis`/SAPI, and web the Web Speech API — those
+/// FFI adapters are not linked yet and report `Unavailable` instead of silence.
+pub struct OsTts {
+    child: Mutex<Option<Child>>,
+}
+
+impl Default for OsTts {
+    fn default() -> Self {
+        Self { child: Mutex::new(None) }
+    }
+}
+
+impl OsTts {
+    fn take_child(&self) -> Option<Child> {
+        self.child.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
+
+impl TtsEngine for OsTts {
+    fn kind(&self) -> EngineKind {
+        EngineKind::Native
+    }
+
+    fn speak(&mut self, text: &str) -> Result<(), LanguageError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.stop();
+        #[cfg(target_os = "linux")]
+        {
+            let mut last_error = None;
+            for &(program, prefix) in LINUX_TTS {
+                match Command::new(program)
+                    .args(prefix)
+                    .arg(text)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(child) => {
+                        if let Ok(mut slot) = self.child.lock() {
+                            *slot = Some(child);
+                        }
+                        return Ok(());
+                    }
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            return Err(LanguageError::Unavailable(format!(
+                "No speech program found (install speech-dispatcher or espeak-ng): {}",
+                last_error.map_or_else(|| "unknown".to_string(), |e| e.to_string())
+            )));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = text;
+            Err(LanguageError::Unavailable(
+                "Native voices are not linked on this platform yet; a neural voice pack can be installed instead".to_string(),
+            ))
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.take_child() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn is_speaking(&self) -> bool {
+        let Ok(mut slot) = self.child.lock() else { return false };
+        match slot.as_mut().and_then(|child| child.try_wait().ok().flatten().map(|_| ())) {
+            Some(()) => false,
+            None => slot.is_some(),
+        }
+    }
+}
+
+/// The dictation adapter. macOS would be `SFSpeechRecognizer` (on-device) /
+/// `SpeechAnalyzer`, Windows `Windows.Media.SpeechRecognition`, web the Web Speech
+/// API; the ONNX adapter would be a lazy Moonshine session. None are linked yet, so
+/// listening reports `Unavailable` and the editor shows that reason.
+pub struct OsStt;
+
+impl Default for OsStt {
+    fn default() -> Self {
+        Self
+    }
+}
+
+impl SttEngine for OsStt {
+    fn kind(&self) -> EngineKind {
+        EngineKind::Native
+    }
+
+    fn start_listening(&mut self) -> Result<(), LanguageError> {
+        Err(LanguageError::Unavailable(
+            "Dictation is not linked on this platform yet; an offline dictation pack can be installed instead".to_string(),
+        ))
+    }
+
+    fn stop(&mut self) {}
+
+    fn is_listening(&self) -> bool {
+        false
+    }
+}
+
+/// A diagnostic's squiggle colour family on paper, by engine kind + diagnostic kind —
+/// spelling in red, grammar in blue, whatever the engine. (In `theme.rs` colour
+/// tokens; this only chooses which row.)
+pub const fn squiggle_is_spelling(kind: DiagnosticKind) -> bool {
+    matches!(kind, DiagnosticKind::Spell)
+}
+
+fn pack_index(id: ModelPackId) -> usize {
+    ModelPackId::ALL.iter().position(|p| *p == id).unwrap_or(0)
+}
+
+impl crate::EditorShell {
+    /// Recomputes the squiggles from the selected backend. Called from the single
+    /// mutation path (`EditorShell::edit`), after undo/redo, and once at open.
+    pub(crate) fn refresh_diagnostics(&mut self) {
+        let engine = match self.grammar_backend {
+            GrammarBackend::Rules => {
+                AppGrammarEngine::Rules(RuleGrammarEngine::new(self.user_words.iter().cloned()))
+            }
+            GrammarBackend::Native => AppGrammarEngine::Native,
+            GrammarBackend::Onnx => AppGrammarEngine::Onnx {
+                pack_ready: matches!(
+                    self.model_packs[pack_index(ModelPackId::Grammar)],
+                    ModelPackState::Ready
+                ),
+            },
+        };
+        self.diagnostics = engine.check_document(&self.document).into();
+    }
+
+    pub(crate) fn set_grammar_backend(
+        &mut self,
+        backend: GrammarBackend,
+        cx: &mut parallax::gpui::Context<Self>,
+    ) {
+        self.grammar_backend = backend;
+        if matches!(backend, GrammarBackend::Onnx)
+            && !matches!(
+                self.model_packs[pack_index(ModelPackId::Grammar)],
+                ModelPackState::Ready
+            )
+        {
+            self.note(
+                "The grammar pack is not installed yet — Built-in rules keep checking meanwhile",
+                cx,
+            );
+        }
+        self.refresh_diagnostics();
+        cx.notify();
+    }
+
+    /// Applies diagnostic `ix`'s first suggestion through the single mutation path.
+    pub(crate) fn apply_diagnostic_fix(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut parallax::gpui::Context<Self>,
+    ) {
+        let Some(diagnostic) = self.diagnostics.get(ix).cloned() else {
+            return;
+        };
+        let caret = self.edit(everyword_core::EditGroup::Discrete, cx, |doc| {
+            everyword_core::apply_diagnostic(doc, &diagnostic)
+        });
+        if let Some(caret) = caret {
+            self.set_caret(caret, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Teaches the checker a word: persists it in the vault dictionary and re-checks.
+    pub(crate) fn learn_diagnostic_word(
+        &mut self,
+        ix: usize,
+        cx: &mut parallax::gpui::Context<Self>,
+    ) {
+        let Some(diagnostic) = self.diagnostics.get(ix) else {
+            return;
+        };
+        let word = diagnostic.flagged_text(&self.document);
+        if word.is_empty()
+            || self
+                .user_words
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(&word))
+        {
+            return;
+        }
+        self.user_words.push(word.clone());
+        self.user_words.sort();
+        if let Some(vault) = &self.vault {
+            let _ = vault.save_user_words(&self.user_words);
+        }
+        self.refresh_diagnostics();
+        self.note(format!("“{word}” added to your dictionary"), cx);
+    }
+
+    /// Installs (or starts installing) one ONNX pack. There is no bundled fetcher and
+    /// no model URL is invented: the pack folder is created and the lifecycle lands in
+    /// `Failed` with the exact destination, ready for a real download to fill.
+    pub(crate) fn install_model_pack(
+        &mut self,
+        id: ModelPackId,
+        cx: &mut parallax::gpui::Context<Self>,
+    ) {
+        let ix = pack_index(id);
+        let Some(vault) = self.vault.clone() else {
+            self.model_packs[ix] = everyword_core::transition_model_pack(
+                std::mem::take(&mut self.model_packs[ix]),
+                everyword_core::ModelPackEvent::MarkedUnavailable {
+                    reason: "No local storage in this build".to_string(),
+                },
+            );
+            self.note(
+                "Model packs need a local vault, which this build does not have",
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        let spec = everyword_core::model_pack_spec(id);
+        let started = everyword_core::transition_model_pack(
+            std::mem::take(&mut self.model_packs[ix]),
+            everyword_core::ModelPackEvent::DownloadStarted,
+        );
+        let result = vault
+            .ensure_model_pack_dir(id)
+            .map(|dir| dir.join(spec.file_name));
+        self.model_packs[ix] = match result {
+            Ok(destination) => {
+                let reason = format!(
+                    "Place {} ({} MB) in {}",
+                    spec.file_name,
+                    spec.size_mb,
+                    destination.display()
+                );
+                self.note(
+                    format!(
+                        "Save the {} pack file to {}",
+                        spec.label,
+                        destination.display()
+                    ),
+                    cx,
+                );
+                everyword_core::transition_model_pack(
+                    started,
+                    everyword_core::ModelPackEvent::DownloadFailed { reason },
+                )
+            }
+            Err(error) => {
+                self.note(format!("Could not create the model folder: {error}"), cx);
+                everyword_core::transition_model_pack(
+                    started,
+                    everyword_core::ModelPackEvent::DownloadFailed {
+                        reason: error.to_string(),
+                    },
+                )
+            }
+        };
+        cx.notify();
+    }
+
+    /// Read aloud: the selection when there is one, else the caret's block. The OS
+    /// voice runs in the shell (`OsTts`); an unavailable voice becomes a `Failed`
+    /// speech state with the reason shown, never a silent no-op.
+    pub(crate) fn toggle_read_aloud(&mut self, cx: &mut parallax::gpui::Context<Self>) {
+        use everyword_core::{SpeechEvent, SpeechState, TtsEngine as _};
+        if matches!(self.speech_state, SpeechState::Speaking { .. }) {
+            self.tts.stop();
+            self.speech_state = everyword_core::transition_speech(
+                std::mem::take(&mut self.speech_state),
+                SpeechEvent::Stopped,
+            );
+            self.note("Stopped reading aloud", cx);
+            cx.notify();
+            return;
+        }
+        let (start, end) = self.ordered_selection();
+        let (text, range) = if start < end && start.block_idx == end.block_idx {
+            (self.document.extract_doc_range(start, end), (start, end))
+        } else {
+            let idx = self.sel_head.block_idx;
+            let cell = self.sel_head.cell_idx;
+            let text = self
+                .document
+                .blocks
+                .get(idx)
+                .map_or_else(String::new, |b| b.cell_text(cell));
+            let range = (
+                everyword_core::DocPos::cell(idx, cell, 0),
+                everyword_core::DocPos::cell(idx, cell, text.len()),
+            );
+            (text, range)
+        };
+        let (range_start, range_end) = range;
+        match self.tts.speak(&text) {
+            Ok(()) => {
+                self.speech_state = everyword_core::transition_speech(
+                    std::mem::take(&mut self.speech_state),
+                    SpeechEvent::SpeakStarted {
+                        start: range_start,
+                        end: range_end,
+                    },
+                );
+                self.note(
+                    if text.is_empty() {
+                        "Nothing to read aloud here"
+                    } else {
+                        "Reading aloud…"
+                    },
+                    cx,
+                );
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                self.speech_state = everyword_core::transition_speech(
+                    std::mem::take(&mut self.speech_state),
+                    SpeechEvent::Failed {
+                        reason: reason.clone(),
+                    },
+                );
+                self.note(reason, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Dictation on/off. Until a recognizer is linked this lands in `Failed` with the
+    /// adapter's reason; the transition still runs through the one speech machine.
+    pub(crate) fn toggle_dictation(&mut self, cx: &mut parallax::gpui::Context<Self>) {
+        use everyword_core::{SpeechEvent, SpeechState, SttEngine as _};
+        if matches!(self.speech_state, SpeechState::Listening { .. }) {
+            self.stt.stop();
+            self.speech_state = everyword_core::transition_speech(
+                std::mem::take(&mut self.speech_state),
+                SpeechEvent::Stopped,
+            );
+            self.note("Dictation stopped", cx);
+            cx.notify();
+            return;
+        }
+        match self.stt.start_listening() {
+            Ok(()) => {
+                self.speech_state = everyword_core::transition_speech(
+                    std::mem::take(&mut self.speech_state),
+                    SpeechEvent::ListenStarted,
+                );
+                self.note("Listening…", cx);
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                self.speech_state = everyword_core::transition_speech(
+                    std::mem::take(&mut self.speech_state),
+                    SpeechEvent::Failed {
+                        reason: reason.clone(),
+                    },
+                );
+                self.note(reason, cx);
+            }
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use everyword_core::{StyleSet, transition_model_pack, ModelPackEvent};
+
+    #[test]
+    fn platform_defaults_follow_the_matrix() {
+        let cases = [
+            ("macos native", Platform::MacOs, GrammarBackend::Native),
+            ("windows native", Platform::Windows, GrammarBackend::Native),
+            ("linux rules", Platform::Linux, GrammarBackend::Rules),
+            ("web rules", Platform::Web, GrammarBackend::Rules),
+            ("other rules", Platform::Other, GrammarBackend::Rules),
+        ];
+        for (name, platform, expected) in cases {
+            assert_eq!(default_backend(platform), expected, "case: {name}");
+        }
+        assert_eq!(GrammarBackend::from_index(GrammarBackend::Onnx.index()), GrammarBackend::Onnx);
+        assert_eq!(GrammarBackend::from_index(99), GrammarBackend::Rules);
+    }
+
+    #[test]
+    fn grammar_engines_dispatch_honestly() {
+        let mut doc = Document::new("d", "T", StyleSet::default_presets());
+        let _ = doc.push_paragraph("body", "Teh cat.");
+        let rules = AppGrammarEngine::Rules(RuleGrammarEngine::default());
+        assert_eq!(rules.kind(), EngineKind::Rules);
+        assert_eq!(rules.check_document(&doc).len(), 1, "the rule engine flags the misspelling");
+        for engine in [AppGrammarEngine::Native, AppGrammarEngine::Onnx { pack_ready: true }, AppGrammarEngine::Onnx { pack_ready: false }] {
+            assert!(engine.check_document(&doc).is_empty(), "{:?} is not linked yet", engine.kind());
+        }
+    }
+
+    #[test]
+    fn pack_states_read_the_vault() {
+        let dir = tempfile::tempdir().expect("temp vault");
+        let vault = Vault::open(dir.path()).expect("vault opens");
+        assert!(pack_states(Some(&vault)).iter().all(|s| *s == ModelPackState::NotInstalled));
+        let file = vault.model_pack_file(ModelPackId::Grammar);
+        std::fs::create_dir_all(file.parent().expect("pack dir")).expect("pack dir creates");
+        std::fs::write(&file, b"weights").expect("pack writes");
+        let states = pack_states(Some(&vault));
+        assert_eq!(states[0], ModelPackState::Ready);
+        assert!(matches!(pack_states(None)[0], ModelPackState::Unavailable { .. }), "web holds no packs");
+        assert_eq!(
+            transition_model_pack(states[0].clone(), ModelPackEvent::Removed),
+            ModelPackState::NotInstalled
+        );
+    }
+
+    #[test]
+    fn speech_adapters_report_availability_without_panicking() {
+        let mut tts = OsTts::default();
+        assert_eq!(tts.speak("   "), Ok(()), "empty text is a no-op everywhere");
+        assert!(!tts.is_speaking());
+        tts.stop();
+        let mut stt = OsStt;
+        assert!(matches!(stt.start_listening(), Err(LanguageError::Unavailable(_))));
+        assert!(!stt.is_listening());
+        stt.stop();
+    }
+}

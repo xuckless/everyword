@@ -5,6 +5,7 @@
 
 pub mod editor;
 mod find;
+pub mod language;
 mod icons;
 mod inspector;
 mod menus;
@@ -20,7 +21,7 @@ use std::time::Duration;
 use everyword_core::{
     Block, BlockKind, CharacterStyle, ChecklistBlock, ChecklistItem, CodeBlock, DeleteUnit, DocPos, Document, EditGroup, EditHistory,
     ExportFormat, FindOptions, FitOutcome, FontWeight, FormatFlag, ImageBlock, ImageStagingEvent, ImageStagingState,
-    ImageVisualKind, ListKind, MathBlock, SpaceBudget, StyleDef, StyleId, TableBlock, TemplateKind, TextAlign, TextFormat, TocBlock,
+    ImageVisualKind, ListKind, MathBlock, ModelPackState, SpaceBudget, SpeechState, StyleDef, StyleId, TableBlock, TemplateKind, TextAlign, TextDiagnostic, TextFormat, TocBlock,
     check_image_fit, next_char_boundary, next_word_boundary, prev_char_boundary,
     prev_word_boundary, sniff_image, transition_image_staging,
 };
@@ -407,6 +408,19 @@ pub struct EditorShell {
     /// Whether the canvas should scroll the caret into view at its next prepaint.
     pub(crate) caret_reveal: CaretReveal,
     pub(crate) find: FindState,
+    /// Live writing diagnostics (squiggles + inspector fixes), recomputed on every edit
+    /// through the single mutation path, like find matches.
+    pub(crate) diagnostics: Rc<[TextDiagnostic]>,
+    /// Which grammar engine produced `diagnostics` (system / built-in rules / local pack).
+    pub(crate) grammar_backend: crate::language::GrammarBackend,
+    /// Each downloadable ONNX pack's lifecycle (indexed by `ModelPackId::ALL` order).
+    pub(crate) model_packs: [ModelPackState; 3],
+    /// Read-aloud/dictation lifecycle; the canvas highlights the speaking range.
+    pub(crate) speech_state: SpeechState,
+    /// Names the user taught the checker, persisted in the vault dictionary.
+    pub(crate) user_words: Vec<String>,
+    tts: crate::language::OsTts,
+    stt: crate::language::OsStt,
     /// What the inspector widgets last showed; see [`EditorShell::sync_inspector_widgets`].
     inspector_synced: Option<InspectorInputs>,
     pub(crate) find_options: FindOptions,
@@ -1057,6 +1071,8 @@ impl EditorShell {
         let initial_mode = LayoutMode::from_width(window.viewport_size().width.as_f32());
         let panels_open = initial_mode.panels_open_by_default();
         let history_doc_id = document.id.clone();
+        let initial_packs = crate::language::pack_states(vault.as_ref());
+        let initial_user_words = vault.as_ref().and_then(|v| v.load_user_words().ok()).unwrap_or_default();
         let mut shell = Self {
             document_counts: document.word_and_char_count(),
             document,
@@ -1111,6 +1127,13 @@ impl EditorShell {
             canvas_scroll: ScrollHandle::new(),
             caret_reveal: CaretReveal::Idle,
             find: FindState::Closed,
+            diagnostics: Rc::from([]),
+            grammar_backend: crate::language::default_backend(everyword_core::Platform::current()),
+            model_packs: initial_packs,
+            speech_state: SpeechState::Idle,
+            user_words: initial_user_words,
+            tts: crate::language::OsTts::default(),
+            stt: crate::language::OsStt::default(),
             inspector_synced: None,
             find_options: FindOptions::default(),
             find_query: String::new(),
@@ -1145,6 +1168,7 @@ impl EditorShell {
             _widget_subs: subs,
         };
         shell.sync_inspector_widgets(window, cx);
+        shell.refresh_diagnostics();
         shell
     }
 
@@ -1168,6 +1192,16 @@ impl EditorShell {
 
     pub fn pending_format(&self) -> Option<&TextFormat> {
         self.pending_format.as_ref()
+    }
+
+    /// The live writing diagnostics (squiggles) for the current document and engine.
+    pub fn diagnostics(&self) -> &[TextDiagnostic] {
+        &self.diagnostics
+    }
+
+    /// The read-aloud/dictation lifecycle value (idle, speaking range, listening…).
+    pub fn speech_state(&self) -> &SpeechState {
+        &self.speech_state
     }
 
     /// The transient HUD note currently shown (`Saved snapshot`, a copy, an error), if any.
@@ -1217,6 +1251,14 @@ impl EditorShell {
         cx: &mut Context<Self>,
     ) {
         self.stage_figure(visual, window, cx);
+    }
+
+    /// Forces the built-in rule engine (the platform default differs: macOS/Windows
+    /// start on the OS checker, which the headless tests cannot link).
+    pub fn use_rules_engine_for_test(&mut self, cx: &mut Context<Self>) {
+        self.grammar_backend = crate::language::GrammarBackend::Rules;
+        self.refresh_diagnostics();
+        cx.notify();
     }
 
     pub fn load_template_for_test(
@@ -3294,6 +3336,7 @@ impl EditorShell {
         self.sync_identity_fields(window, cx);
         self.clamp_selection(window, cx);
         self.refresh_find();
+        self.refresh_diagnostics();
         // A restored caret names where the undone edit began; re-selecting the current find
         // match would silently move it.
         if caret.is_none() {
@@ -3318,6 +3361,7 @@ impl EditorShell {
         if self.document != before {
             self.history.record_with_caret(before, group, caret_before);
             self.refresh_find();
+            self.refresh_diagnostics();
             self.mark_dirty(cx);
         }
         out
@@ -4627,6 +4671,11 @@ impl Render for EditorShell {
             find_matches: match &self.find {
                 FindState::Open { matches, current } => (matches.clone(), *current),
                 FindState::Closed => (Rc::from([]), None),
+            },
+            diagnostics: self.diagnostics.clone(),
+            speaking_range: match &self.speech_state {
+                SpeechState::Speaking { start, end } => Some((*start, *end)),
+                _ => None,
             },
         };
         let paper_view =
