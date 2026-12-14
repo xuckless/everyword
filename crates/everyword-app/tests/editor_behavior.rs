@@ -664,6 +664,61 @@ fn hud_notes_show_and_clear_themselves(cx: &mut TestAppContext) {
     assert_eq!(shell.read_with(vcx, |s, _| s.status_note().map(str::to_string)), None);
 }
 
+/// The bar's title field starts with its caret at the beginning (not at the end `set_text`
+/// leaves), so a narrow field reads from the title's opening words, and opening Find leaves it be.
+#[parallax::gpui::test]
+fn title_field_starts_with_a_leading_caret(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup_editor(cx, showcase_document());
+    let selection = |vcx: &mut VisualTestContext| {
+        shell.read_with(vcx, |s, cx| {
+            let field = s.document_title_field();
+            let selection = field.read(cx).selection();
+            (selection.base, selection.extent)
+        })
+    };
+    assert_eq!(selection(vcx), (0, 0));
+    vcx.dispatch_action(everyword_app::Find);
+    assert_eq!(selection(vcx), (0, 0), "opening Find leaves the title field alone");
+}
+
+/// The bar's title field never runs under the navigator button (a title clipped on its left read
+/// as the tail of a word): the bar's groups lay out side by side.
+#[parallax::gpui::test]
+fn bar_title_does_not_overlap_the_navigator_button(cx: &mut TestAppContext) {
+    let (_shell, vcx) = setup_editor(cx, showcase_document());
+    vcx.dispatch_action(everyword_app::Find);
+    vcx.simulate_accessibility_activation();
+    for _ in 0..2 {
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+    }
+    let nodes: Vec<(String, f64, f64, f64)> = vcx
+        .a11y_tree_updates()
+        .iter()
+        .flat_map(|update| update.nodes.iter())
+        .filter_map(|(_, node)| {
+            let bounds = node.bounds()?;
+            Some((node.label().unwrap_or_default().to_string(), bounds.x0, bounds.x1, bounds.y0))
+        })
+        .collect();
+    let bar_node = |label: &str| {
+        nodes
+            .iter()
+            .filter(|(text, ..)| text == label)
+            .min_by(|a, b| a.3.total_cmp(&b.3))
+            .map(|(_, x0, x1, _)| (*x0, *x1))
+    };
+    let title = bar_node("Document title").expect("title field node");
+    let navigator = bar_node("Pages and outline").expect("navigator button node");
+    assert!(
+        title.0 >= navigator.1 - 1.0,
+        "the title field ({title:?}) starts left of the navigator button's end ({navigator:?})"
+    );
+}
+
 /// Clipboard actions while editing a header/footer cell must target the band (paste) or be inert
 /// (cut/copy) — never act on the stale body selection behind the header.
 #[parallax::gpui::test]

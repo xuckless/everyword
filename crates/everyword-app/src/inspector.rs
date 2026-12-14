@@ -704,11 +704,9 @@ fn document_panel(view: Entity<EditorShell>, cx: &mut App) -> AnyElement {
                 .child(orientation)
                 .into_any_element(),
             section(cx, "Margins")
-                .child(cols([
-                    col(cx, "Top", stepper("margin-top", &top, "Top margin")),
-                    col(cx, "Bottom", stepper("margin-bottom", &bottom, "Bottom margin")),
-                    col(cx, "Sides", stepper("margin-sides", &sides, "Side margins")),
-                ]))
+                .child(row(cx, "Top", row_ctl(stepper("margin-top", &top, "Top margin"))))
+                .child(row(cx, "Bottom", row_ctl(stepper("margin-bottom", &bottom, "Bottom margin"))))
+                .child(row(cx, "Sides", row_ctl(stepper("margin-sides", &sides, "Side margins"))))
                 .into_any_element(),
             section(cx, "Header and footer")
                 .child(div().text_color(palette(cx).ink2_h()).child("Click a header or footer on the page to edit it. Fields:"))

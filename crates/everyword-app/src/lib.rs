@@ -545,6 +545,9 @@ impl EditorShell {
                     s.text_size(px(Grid::TEXT_LABEL)).font_weight(GpuiFontWeight::MEDIUM)
                 });
             tf.set_text(&initial_title, window, cx);
+            // `set_text` leaves the caret at the end, which scrolls a narrow field to show the
+            // tail (a title read as "ystems Notes"). Show the beginning until the user edits it.
+            tf.set_selection(parallax::ext::text_selection::Selection::collapsed(0), window, cx);
             tf
         });
         subs.push(cx.subscribe_in(
@@ -963,7 +966,10 @@ impl EditorShell {
             },
         ));
         let tags_field = find::new_field("doc-tags-field", "Tags, comma separated", cx);
-        tags_field.update(cx, |f, cx| f.set_text(&initial_tags, window, cx));
+        tags_field.update(cx, |f, cx| {
+            f.set_text(&initial_tags, window, cx);
+            f.set_selection(parallax::ext::text_selection::Selection::collapsed(0), window, cx);
+        });
         subs.push(cx.subscribe_in(
             &tags_field,
             window,
@@ -981,7 +987,10 @@ impl EditorShell {
         ));
         let initial_folder = document.folder.clone();
         let folder_field = find::new_field("doc-folder-field", "Folder", cx);
-        folder_field.update(cx, |f, cx| f.set_text(&initial_folder, window, cx));
+        folder_field.update(cx, |f, cx| {
+            f.set_text(&initial_folder, window, cx);
+            f.set_selection(parallax::ext::text_selection::Selection::collapsed(0), window, cx);
+        });
         subs.push(cx.subscribe_in(
             &folder_field,
             window,
@@ -1126,6 +1135,11 @@ impl EditorShell {
         (self.find_field.clone(), self.replace_field.clone())
     }
 
+    /// The bar's document-title field (its selection decides which end of a long title shows).
+    pub fn document_title_field(&self) -> Entity<TextField> {
+        self.title_field.clone()
+    }
+
     pub fn set_caret_for_test(&mut self, pos: DocPos, window: &mut Window, cx: &mut Context<Self>) {
         self.set_caret(pos, window, cx);
         cx.notify();
@@ -1233,12 +1247,18 @@ impl EditorShell {
     /// Called after undo, snapshot restore and template loads: those replace the document behind
     /// the fields, whose stale text would otherwise be written back on the next blur.
     fn sync_identity_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self.document.title.clone();
-        self.title_field.update(cx, |f, cx| f.set_text(&title, window, cx));
-        let tags = self.document.tags.join(", ");
-        self.tags_field.update(cx, |f, cx| f.set_text(&tags, window, cx));
-        let folder = self.document.folder.clone();
-        self.folder_field.update(cx, |f, cx| f.set_text(&folder, window, cx));
+        use parallax::ext::text_selection::Selection;
+        let fields = [
+            (self.title_field.clone(), self.document.title.clone()),
+            (self.tags_field.clone(), self.document.tags.join(", ")),
+            (self.folder_field.clone(), self.document.folder.clone()),
+        ];
+        for (field, text) in fields {
+            field.update(cx, |f, cx| {
+                f.set_text(&text, window, cx);
+                f.set_selection(Selection::collapsed(0), window, cx);
+            });
+        }
     }
 
     /// Synchronizes all stateful Parallax widgets in the Inspector without emitting change events.
