@@ -1458,20 +1458,12 @@ impl Document {
                 Ok(start + replacement.len())
             }
             BlockKind::Code(code) => {
-                let start = code.source.floor_char_boundary(range.start.min(code.source.len()));
-                let end = code
-                    .source
-                    .floor_char_boundary(range.end.min(code.source.len()).max(start));
+                let (start, end) = text_range_bounds(&code.source, range);
                 code.source.replace_range(start..end, replacement);
                 Ok(start + replacement.len())
             }
             BlockKind::Image(img) => {
-                let start = img
-                    .alt_text
-                    .floor_char_boundary(range.start.min(img.alt_text.len()));
-                let end = img
-                    .alt_text
-                    .floor_char_boundary(range.end.min(img.alt_text.len()).max(start));
+                let (start, end) = text_range_bounds(&img.alt_text, range);
                 img.alt_text.replace_range(start..end, replacement);
                 Ok(start + replacement.len())
             }
@@ -1479,17 +1471,13 @@ impl Document {
                 // Checklist text is its items joined by newlines: edit that string, then
                 // re-derive the items (newlines typed or pasted become new items).
                 let mut joined = ChecklistBlock::joined_text(&list.items);
-                let start = joined.floor_char_boundary(range.start.min(joined.len()));
-                let end = joined.floor_char_boundary(range.end.min(joined.len()).max(start));
+                let (start, end) = text_range_bounds(&joined, range);
                 joined.replace_range(start..end, replacement);
                 list.items = ChecklistBlock::from_joined(&list.items.clone(), &joined);
                 Ok(start + replacement.len())
             }
             BlockKind::Math(math) => {
-                let start = math.source.floor_char_boundary(range.start.min(math.source.len()));
-                let end = math
-                    .source
-                    .floor_char_boundary(range.end.min(math.source.len()).max(start));
+                let (start, end) = text_range_bounds(&math.source, range);
                 math.source.replace_range(start..end, replacement);
                 Ok(start + replacement.len())
             }
@@ -1512,8 +1500,7 @@ impl Document {
         let Some(cell) = table.cell_text_mut(cell_idx) else {
             return Ok(0);
         };
-        let start = cell.floor_char_boundary(range.start.min(cell.len()));
-        let end = cell.floor_char_boundary(range.end.min(cell.len()).max(start));
+        let (start, end) = text_range_bounds(cell, range);
         cell.replace_range(start..end, replacement);
         Ok(start + replacement.len())
     }
@@ -1849,12 +1836,12 @@ impl Document {
                 BlockKind::Checklist(list) => {
                     let id = self.insert_checklist_after(target_idx, list.items.clone());
                     let idx = self.index_of(id).unwrap_or(target_idx);
-                    return DocPos::at(idx, self.blocks[idx].plain_text().len());
+                    return self.end_pos(idx);
                 }
                 BlockKind::Math(math) => {
                     let id = self.insert_math_after(target_idx, math.source.clone(), math.display);
                     let idx = self.index_of(id).unwrap_or(target_idx);
-                    return DocPos::at(idx, self.blocks[idx].plain_text().len());
+                    return self.end_pos(idx);
                 }
                 BlockKind::Code(code) if matches!(self.blocks[target_idx].kind, BlockKind::Code(_)) => {
                     let text = code.source.clone();
@@ -1863,7 +1850,7 @@ impl Document {
                 _ => {
                     let id = self.insert_block_after(target_idx, block.style.clone(), block.kind.clone());
                     let idx = self.index_of(id).unwrap_or(target_idx);
-                    return DocPos::at(idx, self.blocks[idx].plain_text().len());
+                    return self.end_pos(idx);
                 }
             }
         }
@@ -1892,7 +1879,7 @@ impl Document {
         }
         let mut last_merged_len: Option<usize> = None;
         if split_para
-            && blocks.len() > 1
+            && !blocks.is_empty()
             && matches!(blocks.last().map(|b| &b.kind), Some(BlockKind::Paragraph { .. }))
             && let Some(last) = blocks.pop() {
                 if let BlockKind::Paragraph { runs, .. } = &last.kind {
@@ -1910,7 +1897,7 @@ impl Document {
             // The paste caret sits where pasted text ends and the split remainder begins:
             // the right half now lives after however many whole blocks were inserted.
             Some(len) => DocPos::at(right_idx + (insert_after_idx - target_idx), len),
-            None => DocPos::at(insert_after_idx, self.blocks[insert_after_idx].plain_text().len()),
+            None => self.end_pos(insert_after_idx),
         }
     }
 
@@ -2383,6 +2370,28 @@ pub fn next_word_boundary(text: &str, offset: usize) -> usize {
     indices.get(end).map_or(text.len(), |&i| clamped + i)
 }
 
+/// `(start, end)` for `range` inside `text`: start floors to a char boundary, and a
+/// non-empty range's end ceils, so a mid-character range covers every whole character it
+/// touches; a pure insert point stays floored (inserts before, never replaces).
+fn text_range_bounds(text: &str, range: Range<usize>) -> (usize, usize) {
+    let start = text.floor_char_boundary(range.start.min(text.len()));
+    let end = if range.end > range.start {
+        let clamped = range.end.min(text.len());
+        if text.is_char_boundary(clamped) {
+            clamped
+        } else {
+            text.char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(text.len()))
+                .find(|&i| i > clamped)
+                .unwrap_or(text.len())
+        }
+    } else {
+        text.floor_char_boundary(range.end.min(text.len()))
+    };
+    (start, end.max(start))
+}
+
 /// The smallest char boundary in run coordinates at or after `offset`.
 fn ceil_run_boundary(runs: &[InlineRun], offset: usize) -> usize {
     let mut cursor = 0usize;
@@ -2713,6 +2722,17 @@ mod tests {
         d.replace_range(p2, 1..1, "x")?;
         assert_eq!(d.blocks[1].plain_text(), "xé", "insert point floors");
 
+        // The non-paragraph arms share the rule: a mid-character range end ceils (the
+        // paragraph comment claims they do — code blocks and table cells floored instead,
+        // leaving the second touched character behind).
+        let code = d.push_code_block("rust", "éé", false)?;
+        d.replace_range(code, 1..3, "")?;
+        assert_eq!(d.blocks[2].plain_text(), "", "code: touched chars removed whole");
+        let cell_tbl = d.insert_table_after(2, 1, 1, false);
+        d.replace_table_cell_range(cell_tbl, 0, 0..4, "éé")?;
+        d.replace_table_cell_range(cell_tbl, 0, 1..3, "")?;
+        assert_eq!(d.blocks[3].cell_text(0), "", "table cell: touched chars removed whole");
+
         // Same-table range delete clamps phantom cells instead of wiping the last cell
         // past the selection.
         let mut t = Document::new("t", "T", StyleSet::default_presets());
@@ -2766,6 +2786,21 @@ mod tests {
         assert!(matches!(dst.blocks[2].kind, BlockKind::Table(_)));
         assert_eq!(dst.blocks[3].plain_text(), "after");
         assert_eq!(caret.block_idx, 2, "caret after the pasted table");
+        assert_eq!(caret, DocPos::cell(2, 3, 4), "caret ends in the table's last cell, past its text");
+
+        // Exactly two pasted paragraphs mid-paragraph: the first joins the left half, the
+        // last joins the right half — the tail must not be left as its own block.
+        let mut src2 = Document::new("s2", "S2", StyleSet::default_presets());
+        src2.push_paragraph("body", "X")?;
+        src2.push_paragraph("body", "Y")?;
+        let pair = src2.extract_doc_blocks(DocPos::default(), src2.end_pos(1));
+        let mut host2 = Document::new("h2", "H2", StyleSet::default_presets());
+        host2.push_paragraph("body", "before | after")?;
+        let caret2 = host2.insert_blocks_at(DocPos::at(0, 9), pair);
+        assert_eq!(host2.blocks.len(), 2, "two-paragraph paste merges both ends");
+        assert_eq!(host2.blocks[0].plain_text(), "before | X");
+        assert_eq!(host2.blocks[1].plain_text(), "Yafter");
+        assert_eq!(caret2, DocPos::at(1, 1));
 
         // The same table pasted onto a 1x1 cell grows and fills it (spreadsheet paste).
         let mut host = Document::new("h", "H", StyleSet::default_presets());
