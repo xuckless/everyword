@@ -57,7 +57,7 @@ cargo test --workspace
 
 - [Roadmap](Roadmap.md) — what's shipped (Phases 0–5) and what's next (Phase 6: Comments, Track Changes, Footnotes, PDF → Editing Mode, Apple & Windows AI)
 - [AGENTS.md](AGENTS.md) — product pillars, engineering rules, and Parallax 0.9 conventions
-- [Parallax 0.9 guide](docs/parallax/README.md) — local reference for widgets, glass, motion, icons, and the CLI
+- [Parallax 0.9 docs](https://xuckless.github.io/parallax/) — widgets, glass, motion, icons, and the CLI
 
 ## Status
 

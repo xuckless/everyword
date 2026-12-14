@@ -1,5 +1,8 @@
 /target
 /models
+/.agents
+/.claude
+/docs/parallax
 **/*.rs.bk
 .DS_Store
 *.swp
