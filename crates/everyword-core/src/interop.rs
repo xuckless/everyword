@@ -781,6 +781,8 @@ fn pdf_stream_lines(content: &[u8]) -> Vec<String> {
     let mut current = String::new();
     let mut i = 0usize;
     let mut pending: Vec<String> = Vec::new();
+    // Numeric operands seen since the last operator: `Td`/`TD` read their tx/ty from here.
+    let mut operands: Vec<f32> = Vec::new();
     while i < content.len() {
         match content[i] {
             b'(' => {
@@ -826,9 +828,16 @@ fn pdf_stream_lines(content: &[u8]) -> Vec<String> {
                     b"Td" | b"TD" => {
                         // New line only on real vertical movement: horizontal Td also
                         // separates header/footer columns sharing a baseline — treat any
-                        // Td gap as a line break would shred those; a zero ty keeps the line.
-                        if !current.is_empty() {
-                            lines.push(std::mem::take(&mut current));
+                        // Td gap as a line break would shred those; a zero ty keeps the
+                        // line (with a space for the horizontal hop).
+                        let tx = operands.first().copied().unwrap_or(0.0);
+                        let ty = operands.get(1).copied().unwrap_or(0.0);
+                        if ty != 0.0 {
+                            if !current.is_empty() {
+                                lines.push(std::mem::take(&mut current));
+                            }
+                        } else if tx != 0.0 && !current.is_empty() && !current.ends_with(char::is_whitespace) {
+                            current.push(' ');
                         }
                         pending.clear();
                     }
@@ -844,6 +853,21 @@ fn pdf_stream_lines(content: &[u8]) -> Vec<String> {
                         pending.clear();
                     }
                     _ => pending.clear(),
+                }
+                operands.clear();
+            }
+            b'0'..=b'9' | b'-' | b'+' | b'.' => {
+                let start = i;
+                if matches!(content[i], b'-' | b'+') {
+                    i += 1;
+                }
+                while i < content.len() && (content[i].is_ascii_digit() || content[i] == b'.') {
+                    i += 1;
+                }
+                if let Ok(text) = std::str::from_utf8(&content[start..i])
+                    && let Ok(value) = text.parse::<f32>()
+                {
+                    operands.push(value);
                 }
             }
             _ => i += 1,
@@ -2715,6 +2739,22 @@ mod tests {
         d.insert_math_after(5, "e = mc^2", true);
         d.push_paragraph("question", "Why?")?;
         Ok(d)
+    }
+
+    #[test]
+    fn pdf_td_moves_only_break_lines_on_vertical_movement() {
+        // (name, content stream, expected lines): a Td with ty=0 keeps the line (columns
+        // on one baseline), a zero Td is a no-op, ty!=0 breaks — the operands decide.
+        let cases: Vec<(&str, &[u8], Vec<&str>)> = vec![
+            ("horizontal column move keeps the line", b"BT (Left) Tj 100 0 Td (Center) Tj ET", vec!["Left Center"]),
+            ("zero move is a no-op", b"BT (A) Tj 0 0 Td (B) Tj ET", vec!["AB"]),
+            ("vertical move breaks", b"BT (A) Tj 0 -12 Td (B) Tj ET", vec!["A", "B"]),
+            ("diagonal move breaks", b"BT (A) Tj 5 -3 TD (B) Tj ET", vec!["A", "B"]),
+            ("decimal operands", b"BT (A) Tj 12.5 -0.5 Td (B) Tj ET", vec!["A", "B"]),
+        ];
+        for (name, content, expected) in cases {
+            assert_eq!(pdf_stream_lines(content), expected, "case: {name}");
+        }
     }
 
     #[test]
