@@ -2069,6 +2069,13 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
         "pre" => Some("code"),
         _ => None,
     };
+    /// Line break inside a table cell: once, between content (Google Docs wraps cell
+    /// paragraphs in <p> and breaks lines with <br>; both are newlines, not glue).
+    fn cell_break(cell: &mut String) {
+        if !cell.is_empty() && !cell.ends_with('\n') {
+            cell.push('\n');
+        }
+    }
     fn flush_current(current: &mut Option<(String, Vec<InlineRun>)>, blocks: &mut Vec<HtmlPiece>) {
         if let Some((style, runs)) = current.take()
             && (!runs_text(&runs).trim().is_empty() || style == "body")
@@ -2101,7 +2108,9 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
                         }
                     }
                     "p" | "div" | "figcaption" => {
-                        if row.is_none() {
+                        if row.is_some() {
+                            cell_break(&mut cell_text);
+                        } else if row.is_none() {
                             if quote_depth > 0
                                 && current.as_ref().is_some_and(|(style, _)| style == "quote")
                             {
@@ -2133,7 +2142,9 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
                     "span" => span_stack.push(span_delta(inside)),
                     "a" => link_stack.push(attr_value_decoded(inside, "href", html_unescape).filter(|h| !h.is_empty())),
                     "br" => {
-                        if let Some((_, runs)) = &mut current {
+                        if row.is_some() {
+                            cell_break(&mut cell_text);
+                        } else if let Some((_, runs)) = &mut current {
                             let format = current_format(&fmt_stack, &span_stack, &link_stack);
                             runs.push(InlineRun { text: "\n".to_string(), format });
                         }
@@ -2207,6 +2218,8 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "p" | "li" | "div" | "figcaption" => {
                         if row.is_none() {
                             flush_current(&mut current, &mut blocks);
+                        } else if matches!(name, "p" | "div") {
+                            cell_break(&mut cell_text);
                         }
                     }
                     "ul" | "ol" => {
@@ -2227,7 +2240,10 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
                     }
                     "td" | "th" => {
                         if let Some(r) = &mut row {
-                            r.push(std::mem::take(&mut cell_text));
+                            // Drop the trailing break a closing </p> added; cell text
+                            // itself never ends on a separator.
+                            let cell = std::mem::take(&mut cell_text);
+                            r.push(cell.trim_end_matches('\n').to_string());
                         }
                     }
                     "tr" => {
@@ -2919,7 +2935,8 @@ mod tests {
              <figure><img src=\"data:image/png;base64,{png_b64}\" alt=\"5 > 3 &eacute;\"><figcaption>dot</figcaption></figure>\
              <hr>\
              <blockquote><p>quoted para</p></blockquote>\
-             <table><tr><td>a\nb</td><td>c\td</td></tr><tr><td>only</td></tr></table>"
+             <table><tr><td>a\nb</td><td>c\td</td></tr><tr><td>only</td></tr></table>\
+             <table><tr><td><p>line1</p><p>line2</p></td><td>x<br>y</td></tr></table>"
         );
         let doc = import_html(&html, "imp")?;
         let texts: Vec<String> = doc.blocks.iter().map(|b| b.plain_text()).collect();
@@ -2974,6 +2991,14 @@ mod tests {
             assert_eq!(table.cell_text(3), "", "unprovided cell is blank, not a placeholder");
             assert!(!table.header_row, "no <th> in source, no header row");
         }
+        // Google-Docs-style cells: <p> paragraphs and <br> are line breaks, not glue.
+        let tables: Vec<_> = doc.blocks.iter().filter_map(|b| match &b.kind {
+            BlockKind::Table(t) => Some(t.clone()),
+            _ => None,
+        }).collect();
+        assert_eq!(tables.len(), 2, "both tables import");
+        assert_eq!(tables[1].cell_text(0), "line1\nline2", "cell paragraphs join with a newline");
+        assert_eq!(tables[1].cell_text(1), "x\ny", "cell <br> is a newline");
         Ok(())
     }
 
