@@ -829,11 +829,17 @@ impl Document {
     /// unticked item right after it. Enter on an empty item exits the checklist instead: the
     /// item is dropped and a paragraph follows the block. Returns the caret to place.
     pub fn split_checklist_at(&mut self, pos: DocPos) -> Result<DocPos, CoreError> {
-        let index = pos.block_idx.min(self.blocks.len().saturating_sub(1));
+        if self.blocks.is_empty() {
+            return Err(CoreError::InvalidDocument("Split checklist in a document with no blocks"));
+        }
+        let index = pos.block_idx.min(self.blocks.len() - 1);
         let id = self.blocks[index].id;
         let BlockKind::Checklist(list) = &self.blocks[index].kind else {
             return Ok(pos);
         };
+        if list.items.is_empty() {
+            return Err(CoreError::InvalidDocument("Checklist has no items to split"));
+        }
         let item_idx = ChecklistBlock::item_at_offset(&list.items, pos.offset);
         let item_start: usize = list.items[..item_idx].iter().map(|i| i.text.len() + 1).sum();
         let local = pos.offset.saturating_sub(item_start).min(list.items[item_idx].text.len());
@@ -1262,8 +1268,9 @@ impl Document {
             return Ok(());
         };
         let total_len: usize = runs.iter().map(|r| r.text.len()).sum();
-        let start = range.start.min(total_len);
-        let end = range.end.min(total_len);
+        // Same whole-char rule as `replace_range_with_format`: floor the start, ceil the end.
+        let start = floor_run_boundary(runs, range.start.min(total_len));
+        let end = ceil_run_boundary(runs, range.end.min(total_len)).max(start);
         if start >= end {
             return Ok(());
         }
@@ -1351,11 +1358,18 @@ impl Document {
         match &mut block.kind {
             BlockKind::Paragraph { runs, .. } => {
                 let total: usize = runs.iter().map(|r| r.text.len()).sum();
-                // Both ends floor to char boundaries in run coordinates, as the Code/Image/Table
-                // arms below do in theirs: a mid-character range removes the whole characters it
-                // touches instead of a raw byte slice that silently removes nothing.
+                // Start floors and end ceils to char boundaries in run coordinates, as the
+                // Code/Image/Table arms below do in theirs: a mid-character range removes the
+                // whole characters it touches instead of a raw byte slice that silently removes
+                // nothing. A pure insert point (empty range) keeps both ends floored, so inserting
+                // mid-character lands before that character rather than replacing it.
                 let start = floor_run_boundary(runs, range.start.min(total));
-                let end = floor_run_boundary(runs, range.end.min(total)).max(start);
+                let end = if range.end > range.start {
+                    ceil_run_boundary(runs, range.end.min(total))
+                } else {
+                    floor_run_boundary(runs, range.end.min(total))
+                }
+                .max(start);
 
                 let (before, rest) = split_runs_at(runs, start);
                 let (_removed, after) = split_runs_at(&rest, end - start);
@@ -1545,28 +1559,35 @@ impl Document {
         if s_idx == e_idx {
             let id = self.blocks[s_idx].id;
             if matches!(self.blocks[s_idx].kind, BlockKind::Table(_)) {
-                if start.cell_idx == end.cell_idx {
+                // Clamp cells exactly as the multi-block path below: `cell_text` clamps an
+                // out-of-range cell to the last one, so an unclamped loop would treat phantom
+                // cells as middle cells and wipe the last cell past the selection (and spin
+                // ~forever on a huge index).
+                let count = self.blocks[s_idx].cell_text_count().max(1);
+                let from = start.cell_idx.min(count - 1);
+                let to = end.cell_idx.min(count - 1);
+                if from == to {
                     let caret = self
-                        .replace_table_cell_range(id, start.cell_idx, start.offset..end.offset, "")
+                        .replace_table_cell_range(id, from, start.offset..end.offset, "")
                         .unwrap_or(start.offset);
-                    return DocPos::cell(s_idx, start.cell_idx, caret);
+                    return DocPos::cell(s_idx, from, caret);
                 }
                 let mut caret = start.offset;
-                for c in start.cell_idx..=end.cell_idx {
+                for c in from..=to {
                     let len = self.blocks[s_idx].cell_text(c).len();
-                    let r = if c == start.cell_idx {
+                    let r = if c == from {
                         start.offset.min(len)..len
-                    } else if c == end.cell_idx {
+                    } else if c == to {
                         0..end.offset.min(len)
                     } else {
                         0..len
                     };
                     let replaced = self.replace_table_cell_range(id, c, r, "").unwrap_or(start.offset);
-                    if c == start.cell_idx {
+                    if c == from {
                         caret = replaced;
                     }
                 }
-                return DocPos::cell(s_idx, start.cell_idx, caret);
+                return DocPos::cell(s_idx, from, caret);
             }
             let caret = self
                 .replace_range(id, start.offset..end.offset, "")
@@ -1704,6 +1725,41 @@ impl Document {
     }
 }
 
+/// Combining marks and joiners that belong to the preceding base char's word class: UAX #29
+/// keeps them with their base, so `cafe\u{301}` is one word, not a word plus a stray accent.
+/// Ranges are the common Mn/Me blocks plus variation selectors, emoji modifiers and ZWJ;
+/// a char classified here that is really a letter is harmless — it stays a word char either way.
+const WORD_JOINER_RANGES: &[(u32, u32)] = &[
+    (0x0300, 0x036F), (0x0483, 0x0489), (0x0591, 0x05BD), (0x05BF, 0x05BF),
+    (0x05C1, 0x05C2), (0x05C4, 0x05C7), (0x0610, 0x061A), (0x064B, 0x065F),
+    (0x0670, 0x0670), (0x06D6, 0x06DC), (0x06DF, 0x06E4), (0x06E7, 0x06E8),
+    (0x06EA, 0x06ED), (0x0711, 0x0711), (0x0730, 0x074A), (0x07A6, 0x07B0),
+    (0x08D3, 0x08E1), (0x0900, 0x0902), (0x093A, 0x093A), (0x093C, 0x093C),
+    (0x0941, 0x0948), (0x094D, 0x094D), (0x0951, 0x0957), (0x0962, 0x0963),
+    (0x1AB0, 0x1AFF), (0x1DC0, 0x1DFF), (0x20D0, 0x20F0), (0xFE00, 0xFE0F),
+    (0xFE20, 0xFE2F), (0x200C, 0x200D), (0x1F3FB, 0x1F3FF), (0xE0100, 0xE01EF),
+];
+
+fn is_joiner(c: char) -> bool {
+    WORD_JOINER_RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&(c as u32)))
+}
+
+/// Per-char word class for `text`: alphanumeric/`_`/joiner, plus any char a joiner follows —
+/// an emoji base before a skin-tone modifier is word-class even though it is not alphanumeric.
+fn word_flags(text: &str) -> Vec<bool> {
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            c.is_alphanumeric()
+                || c == '_'
+                || is_joiner(c)
+                || chars.get(i + 1).is_some_and(|&next| is_joiner(next))
+        })
+        .collect()
+}
+
 /// Finds the previous UTF-8 word boundary before `offset` (for `Ctrl/Alt+Left` and `Ctrl/Alt+Backspace`).
 pub fn prev_word_boundary(text: &str, offset: usize) -> usize {
     let clamped = text.floor_char_boundary(offset.min(text.len()));
@@ -1711,35 +1767,28 @@ pub fn prev_word_boundary(text: &str, offset: usize) -> usize {
         return 0;
     }
     let slice = &text[..clamped];
-    let mut chars = slice.char_indices().rev().peekable();
-
-    // 1. Skip trailing whitespace
-    while let Some(&(_, ch)) = chars.peek() {
-        if ch.is_whitespace() {
-            chars.next();
-        } else {
-            break;
-        }
+    let indices: Vec<usize> = slice.char_indices().map(|(i, _)| i).collect();
+    let flags = word_flags(slice);
+    let chars: Vec<char> = slice.chars().collect();
+    // Skip trailing whitespace, then walk back over the same class.
+    let mut end = chars.len();
+    while end > 0 && chars[end - 1].is_whitespace() {
+        end -= 1;
     }
-    let Some(&(first_idx, first_ch)) = chars.peek() else {
+    if end == 0 {
         return 0;
-    };
-    let is_word = first_ch.is_alphanumeric() || first_ch == '_';
-    let mut result = first_idx;
-    while let Some(&(idx, ch)) = chars.peek() {
-        let same_class = if is_word {
-            ch.is_alphanumeric() || ch == '_'
-        } else {
-            !ch.is_whitespace() && !ch.is_alphanumeric() && ch != '_'
-        };
-        if same_class {
-            result = idx;
-            chars.next();
+    }
+    let is_word = flags[end - 1];
+    let mut start = end - 1;
+    while start > 0 {
+        let (word, ws) = (flags[start - 1], chars[start - 1].is_whitespace());
+        if (is_word && word) || (!is_word && !word && !ws) {
+            start -= 1;
         } else {
             break;
         }
     }
-    result
+    indices[start]
 }
 
 /// Finds the next UTF-8 word boundary after `offset` (for `Ctrl/Alt+Right` and `Ctrl/Alt+Delete`).
@@ -1749,35 +1798,48 @@ pub fn next_word_boundary(text: &str, offset: usize) -> usize {
         return text.len();
     }
     let slice = &text[clamped..];
-    let mut chars = slice.char_indices().peekable();
-
-    // 1. Skip leading whitespace
-    while let Some(&(_, ch)) = chars.peek() {
-        if ch.is_whitespace() {
-            chars.next();
-        } else {
-            break;
-        }
+    let indices: Vec<usize> = slice.char_indices().map(|(i, _)| i).collect();
+    let flags = word_flags(slice);
+    let chars: Vec<char> = slice.chars().collect();
+    let mut start = 0;
+    while start < chars.len() && chars[start].is_whitespace() {
+        start += 1;
     }
-    let Some(&(_, first_ch)) = chars.peek() else {
+    if start == chars.len() {
         return text.len();
-    };
-    let is_word = first_ch.is_alphanumeric() || first_ch == '_';
-    while let Some(&(_, ch)) = chars.peek() {
-        let same_class = if is_word {
-            ch.is_alphanumeric() || ch == '_'
-        } else {
-            !ch.is_whitespace() && !ch.is_alphanumeric() && ch != '_'
-        };
-        if same_class {
-            chars.next();
+    }
+    let is_word = flags[start];
+    let mut end = start;
+    while end < chars.len() {
+        let (word, ws) = (flags[end], chars[end].is_whitespace());
+        if (is_word && word) || (!is_word && !word && !ws) {
+            end += 1;
         } else {
             break;
         }
     }
-    chars
-        .peek()
-        .map_or(text.len(), |&(rel_idx, _)| clamped + rel_idx)
+    indices.get(end).map_or(text.len(), |&i| clamped + i)
+}
+
+/// The smallest char boundary in run coordinates at or after `offset`.
+fn ceil_run_boundary(runs: &[InlineRun], offset: usize) -> usize {
+    let mut cursor = 0usize;
+    for run in runs {
+        let end = cursor + run.text.len();
+        if offset < end {
+            let local = offset - cursor;
+            let ceiled = run
+                .text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(run.text.len()))
+                .find(|&i| i >= local)
+                .unwrap_or(run.text.len());
+            return cursor + ceiled;
+        }
+        cursor = end;
+    }
+    cursor
 }
 
 /// The largest char boundary in run coordinates at or before `offset`.
@@ -2055,6 +2117,50 @@ mod tests {
         for (name, from, expected) in next_cases {
             assert_eq!(next_word_boundary(text, from), expected, "next: {name}");
         }
+
+        // Combining marks and emoji modifiers stay with their base char's word.
+        let decomposed = "cafe\u{301} 😀\u{1f3fd} x";
+        assert_eq!(prev_word_boundary(decomposed, 4 + "e\u{301}".len() - 1), 0, "accent rides with cafe");
+        assert_eq!(next_word_boundary(decomposed, 0), 4 + "e\u{301}".len() - 1, "next stops after the mark");
+        let emoji_start = decomposed.find('\u{1f600}').expect("emoji present");
+        let emoji_end = emoji_start + "😀\u{1f3fd}".len();
+        assert_eq!(next_word_boundary(decomposed, emoji_start), emoji_end, "modifier rides with emoji");
+    }
+
+    #[test]
+    fn structural_guards_and_table_range_delete_clamp() -> Result<(), CoreError> {
+        // Splitting a checklist in an empty document is an error, not a panic.
+        let mut empty = Document::new("e", "E", StyleSet::default_presets());
+        assert!(empty.split_checklist_at(DocPos::default()).is_err());
+        empty.push_paragraph("body", "x")?;
+        if let BlockKind::Checklist(list) = &mut empty.blocks[0].kind {
+            let _ = list;
+        }
+        empty.blocks[0].kind = BlockKind::Checklist(ChecklistBlock { items: Vec::new() });
+        assert!(empty.split_checklist_at(DocPos::default()).is_err(), "item-less checklist");
+
+        // A mid-character range removes the whole characters it touches; a pure insert
+        // point inside a character inserts before it.
+        let mut d = Document::new("m", "M", StyleSet::default_presets());
+        let p = d.push_paragraph("body", "éé")?;
+        d.replace_range(p, 1..3, "")?;
+        assert_eq!(d.blocks[0].plain_text(), "", "touched chars removed whole");
+        let p2 = d.push_paragraph("body", "é")?;
+        d.replace_range(p2, 1..1, "x")?;
+        assert_eq!(d.blocks[1].plain_text(), "xé", "insert point floors");
+
+        // Same-table range delete clamps phantom cells instead of wiping the last cell
+        // past the selection.
+        let mut t = Document::new("t", "T", StyleSet::default_presets());
+        let _ = t.push_paragraph("body", "x")?;
+        let tbl = t.insert_table_after(0, 1, 2, false);
+        t.replace_table_cell_range(tbl, 0, 0..8, "A")?;
+        t.replace_table_cell_range(tbl, 1, 0..8, "BB")?;
+        t.delete_doc_range(DocPos::cell(1, 0, 0), DocPos::cell(1, 5, 1));
+        let block = &t.blocks[1];
+        assert_eq!(block.cell_text(0), "", "first cell cleared");
+        assert_eq!(block.cell_text(1), "B", "last cell keeps text past the clamped offset");
+        Ok(())
     }
 
     #[test]

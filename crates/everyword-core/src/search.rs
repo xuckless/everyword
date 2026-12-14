@@ -129,13 +129,15 @@ fn find_in_text(text: &str, query: &str, options: FindOptions) -> Vec<std::ops::
     let mut hay: Vec<char> = Vec::new();
     let mut starts: Vec<usize> = Vec::new();
     let mut ends: Vec<usize> = Vec::new();
+    let mut firsts: Vec<bool> = Vec::new();
     for (byte, ch) in text.char_indices() {
         let mut f = Vec::new();
         fold_char(ch, &mut f, options.match_case);
-        for fc in f {
+        for (n, fc) in f.into_iter().enumerate() {
             hay.push(fc);
             starts.push(byte);
             ends.push(byte + ch.len_utf8());
+            firsts.push(n == 0);
         }
     }
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
@@ -151,7 +153,10 @@ fn find_in_text(text: &str, query: &str, options: FindOptions) -> Vec<std::ops::
         let bounded = !options.whole_words
             || ((!left_needs || i.checked_sub(1).is_none_or(|p| !is_word(hay[p])))
                 && (!right_needs || hay.get(end_i).is_none_or(|c| !is_word(*c))));
-        if hit && bounded {
+        // A match must start at a source char's first folded char: querying the combining dot
+        // of `İ` alone must not match half a character. (Ending mid-fold is fine — the range
+        // extends to the whole source char below.)
+        if hit && bounded && firsts[i] {
             let end = ends[end_i - 1];
             out.push(starts[i]..end);
             // Skip every folded char of the source chars this match consumed, so the second
@@ -285,6 +290,7 @@ mod tests {
         // `i` matches only the first folded char of `İ`; the range still covers all of `İ`,
         // never the empty (0, 0) that made replace-all insert beside it instead.
         assert_eq!(hits("i"), vec![(0, 2)], "partial fold of İ");
+        assert_eq!(hits("\u{307}"), vec![], "the combining dot alone is half a character, never a match");
         // Full folding: `ß` is `ss`, the ligature `ﬀ` is `ff` — both directions.
         assert_eq!(hits("strasse"), vec![(3, 10), (15, 22)], "ß/ss fold");
         assert_eq!(hits("straße"), vec![(3, 10), (15, 22)], "ss/ß fold");
