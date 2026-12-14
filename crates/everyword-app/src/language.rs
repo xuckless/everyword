@@ -294,15 +294,76 @@ impl TtsEngine for OsTts {
     }
 }
 
-/// The dictation adapter. macOS would be `SFSpeechRecognizer` (on-device) /
-/// `SpeechAnalyzer`, Windows `Windows.Media.SpeechRecognition`, web the Web Speech
-/// API; the ONNX adapter would be a lazy Moonshine session. None are linked yet, so
-/// listening reports `Unavailable` and the editor shows that reason.
-pub struct OsStt;
+/// Audio recorders that write 16 kHz mono WAV, tried in order, as data.
+#[cfg(target_os = "linux")]
+const RECORDERS: &[(&str, &[&str])] = &[
+    ("pw-record", &["--rate", "16000", "--channels", "1", "--format", "s16"]),
+    ("parecord", &["--rate=16000", "--channels=1", "--format=s16le", "--file-format=wav"]),
+    ("arecord", &["-f", "S16_LE", "-r", "16000", "-c", "1"]),
+    ("sox", &["-d", "-r", "16000", "-c", "1", "-b", "16", "-e", "signed-integer"]),
+];
+#[cfg(target_os = "macos")]
+const RECORDERS: &[(&str, &[&str])] = &[("sox", &["-d", "-r", "16000", "-c", "1", "-b", "16", "-e", "signed-integer"])];
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const RECORDERS: &[(&str, &[&str])] = &[];
+
+/// The dictation adapter. With the offline dictation pack installed it records
+/// to a WAV through the OS recorder table and transcribes with Moonshine;
+/// without a pack (or a recorder) listening reports `Unavailable`. The native
+/// OS recognizers (macOS `SFSpeechRecognizer`, Windows
+/// `Windows.Media.SpeechRecognition`, web) land in their own adapters.
+pub struct OsStt {
+    child: Mutex<Option<Child>>,
+    moonshine: Option<std::sync::Arc<crate::ai::MoonshineStt>>,
+    moonshine_error: Option<String>,
+    recording: Option<std::path::PathBuf>,
+}
 
 impl Default for OsStt {
     fn default() -> Self {
-        Self
+        Self { child: Mutex::new(None), moonshine: None, moonshine_error: None, recording: None }
+    }
+}
+
+impl OsStt {
+    /// Loads the offline dictation pack from its vault directory on first use.
+    pub fn ensure_moonshine(&mut self, dir: &std::path::Path) -> bool {
+        if self.moonshine.is_some() {
+            return true;
+        }
+        if self.moonshine_error.is_some() {
+            return false;
+        }
+        match crate::ai::MoonshineStt::load(dir) {
+            Ok(engine) => {
+                self.moonshine = Some(std::sync::Arc::new(engine));
+                true
+            }
+            Err(reason) => {
+                self.moonshine_error = Some(reason);
+                false
+            }
+        }
+    }
+
+    pub fn has_moonshine(&self) -> bool {
+        self.moonshine.is_some()
+    }
+
+    pub fn moonshine_arc(&self) -> Option<std::sync::Arc<crate::ai::MoonshineStt>> {
+        self.moonshine.clone()
+    }
+
+    pub fn moonshine_error(&self) -> Option<&str> {
+        self.moonshine_error.as_deref()
+    }
+
+    /// The recorded samples, once recording has stopped (the recorder is
+    /// killed first by `stop`, so its final bytes are on disk).
+    pub fn take_samples(&mut self) -> Option<Vec<f32>> {
+        let path = self.recording.take()?;
+        let bytes = std::fs::read(&path).ok()?;
+        crate::ai::decode_wav_to_16k(&bytes).ok()
     }
 }
 
@@ -312,15 +373,49 @@ impl SttEngine for OsStt {
     }
 
     fn start_listening(&mut self) -> Result<(), LanguageError> {
-        Err(LanguageError::Unavailable(
-            "Dictation is not linked on this platform yet; an offline dictation pack can be installed instead".to_string(),
-        ))
+        if self.moonshine.is_none() {
+            return Err(LanguageError::Unavailable(
+                "Dictation needs the offline dictation pack (or a linked system recognizer)".to_string(),
+            ));
+        }
+        if self.is_listening() {
+            return Ok(());
+        }
+        let path = std::env::temp_dir().join("everyword-dictation.wav");
+        let mut last_error = None;
+        for &(program, args) in RECORDERS {
+            match Command::new(program).args(args).arg(&path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                Ok(child) => {
+                    if let Ok(mut slot) = self.child.lock() {
+                        *slot = Some(child);
+                    }
+                    self.recording = Some(path);
+                    return Ok(());
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(LanguageError::Unavailable(format!(
+            "No audio recorder found (install pw-record, parecord, arecord or sox): {}",
+            last_error.map_or_else(|| "no recorder configured for this platform".to_string(), |e| e.to_string())
+        )))
     }
 
-    fn stop(&mut self) {}
+    fn stop(&mut self) {
+        if let Ok(mut slot) = self.child.lock()
+            && let Some(mut child) = slot.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 
     fn is_listening(&self) -> bool {
-        false
+        let Ok(mut slot) = self.child.lock() else { return false };
+        match slot.as_mut().and_then(|child| child.try_wait().ok().flatten().map(|_| ())) {
+            Some(()) => false,
+            None => slot.is_some(),
+        }
     }
 }
 
@@ -651,12 +746,89 @@ impl crate::EditorShell {
         cx.notify();
     }
 
-    /// Dictation on/off. Until a recognizer is linked this lands in `Failed` with the
-    /// adapter's reason; the transition still runs through the one speech machine.
-    pub(crate) fn toggle_dictation(&mut self, cx: &mut parallax::gpui::Context<Self>) {
+    /// Inserts a finished dictation transcript at the caret through the single
+    /// mutation path, like a one-click diagnostic fix; returns the new caret.
+    fn insert_dictation_text(&mut self, text: &str, cx: &mut parallax::gpui::Context<Self>) -> Option<everyword_core::DocPos> {
+        use everyword_core::DocPos;
+        let pos = self.sel_head;
+        self.edit(everyword_core::EditGroup::Discrete, cx, |doc| {
+            let block = doc.blocks.get(pos.block_idx)?;
+            let id = block.id;
+            let offset = match &block.kind {
+                everyword_core::BlockKind::Table(_) => doc.replace_table_cell_range(id, pos.cell_idx, pos.offset..pos.offset, text),
+                _ => doc.replace_range(id, pos.offset..pos.offset, text),
+            }
+            .ok()?;
+            Some(DocPos::cell(pos.block_idx, pos.cell_idx, offset))
+        })
+    }
+
+    /// Dictation on/off. With the offline pack, stopping transcribes the
+    /// recording on a background thread and inserts the text at the caret;
+    /// without a recognizer this lands in `Failed` with the adapter's reason.
+    /// Every transition still runs through the one speech machine.
+    pub(crate) fn toggle_dictation(&mut self, window: &mut Window, cx: &mut parallax::gpui::Context<Self>) {
         use everyword_core::{SpeechEvent, SpeechState, SttEngine as _};
+        use parallax::gpui::AppContext as _;
         if matches!(self.speech_state, SpeechState::Listening { .. }) {
             self.stt.stop();
+            if let Some(text) = self.stt.take_transcript().filter(|t| !t.trim().is_empty()) {
+                if let Some(caret) = self.insert_dictation_text(text.trim(), cx) {
+                    self.set_caret(caret, window, cx);
+                }
+                self.speech_state = everyword_core::transition_speech(
+                    std::mem::take(&mut self.speech_state),
+                    SpeechEvent::HeardFinal,
+                );
+                self.note("Dictation inserted", cx);
+                cx.notify();
+                return;
+            }
+            if let (Some(engine), Some(samples)) = (self.stt.moonshine_arc(), self.stt.take_samples()) {
+                self.note("Transcribing…", cx);
+                self.speech_task = Some(cx.spawn(async move |this, cx| {
+                    let transcript: Result<String, String> = cx.background_spawn(async move { engine.transcribe(&samples) }).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if !matches!(this.speech_state, SpeechState::Listening { .. }) {
+                            return;
+                        }
+                        match &transcript {
+                            Ok(text) if !text.trim().is_empty() => {
+                                if let Some(caret) = this.insert_dictation_text(text.trim(), cx) {
+                                    this.sel_anchor = caret;
+                                    this.sel_head = caret;
+                                    this.pending_format = None;
+                                    this.preferred_x = None;
+                                    this.marked_range = None;
+                                    this.caret_reveal = crate::CaretReveal::Pending;
+                                }
+                                this.speech_state = everyword_core::transition_speech(
+                                    std::mem::take(&mut this.speech_state),
+                                    SpeechEvent::HeardFinal,
+                                );
+                                this.note(format!("“{}”", text.trim()), cx);
+                            }
+                            Ok(_) => {
+                                this.speech_state = everyword_core::transition_speech(
+                                    std::mem::take(&mut this.speech_state),
+                                    SpeechEvent::HeardFinal,
+                                );
+                                this.note("Nothing was heard", cx);
+                            }
+                            Err(reason) => {
+                                this.speech_state = everyword_core::transition_speech(
+                                    std::mem::take(&mut this.speech_state),
+                                    SpeechEvent::Failed { reason: reason.clone() },
+                                );
+                                this.note(reason.clone(), cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                }));
+                cx.notify();
+                return;
+            }
             self.speech_state = everyword_core::transition_speech(
                 std::mem::take(&mut self.speech_state),
                 SpeechEvent::Stopped,
@@ -664,6 +836,17 @@ impl crate::EditorShell {
             self.note("Dictation stopped", cx);
             cx.notify();
             return;
+        }
+        if !self.stt.has_moonshine()
+            && let Some(vault) = &self.vault
+            && vault.model_pack_ready(ModelPackId::Dictation)
+        {
+            let dir = vault.model_pack_dir(ModelPackId::Dictation);
+            if !self.stt.ensure_moonshine(&dir)
+                && let Some(reason) = self.stt.moonshine_error()
+            {
+                self.note(format!("Offline dictation could not start: {reason}"), cx);
+            }
         }
         match self.stt.start_listening() {
             Ok(()) => {
@@ -746,7 +929,7 @@ mod tests {
         assert_eq!(tts.speak("   "), Ok(()), "empty text is a no-op everywhere");
         assert!(!tts.is_speaking());
         tts.stop();
-        let mut stt = OsStt;
+        let mut stt = OsStt::default();
         assert!(matches!(stt.start_listening(), Err(LanguageError::Unavailable(_))));
         assert!(!stt.is_listening());
         stt.stop();

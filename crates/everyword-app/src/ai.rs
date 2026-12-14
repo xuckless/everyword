@@ -767,9 +767,9 @@ fn apply_norm_rule(text: &str, rule: &NormRule) -> String {
     }
 }
 
-/// Pocket-tts sentence preparation before tokenizing: collapse whitespace,
-/// capitalize the first letter, ensure terminal punctuation, and pad very
-/// short prompts so the model gets enough tokens to work with.
+/// Sentence preparation before tokenizing: collapse whitespace, capitalize
+/// the first letter, ensure terminal punctuation. (No space-padding for short
+/// prompts: the exported graph speaks them cleaner unpadded.)
 pub fn prepare_tts_text(text: &str) -> String {
     let mut out = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if out.is_empty() {
@@ -781,9 +781,6 @@ pub fn prepare_tts_text(text: &str) -> String {
     }
     if !out.ends_with(['.', '!', '?', '…']) {
         out.push('.');
-    }
-    if out.split_whitespace().count() <= 4 {
-        out = format!("        {out}");
     }
     out
 }
@@ -981,16 +978,38 @@ impl PhononTts {
         }
     }
 
-    /// Synthesizes `text` (sentence by sentence) to a complete 24 kHz WAV.
+    /// Synthesizes `text` to a complete 24 kHz WAV. The flow model speaks
+    /// whole multi-sentence chunks far better than isolated sentences, so the
+    /// text is grouped into ~40-word chunks (broken at sentence ends) and each
+    /// chunk is synthesized in one prompting.
     #[cfg(not(any(target_os = "android", target_family = "wasm")))]
     pub fn synthesize_wav(&self, text: &str) -> Result<Vec<u8>, String> {
         let mut pcm: Vec<f32> = Vec::new();
-        for range in everyword_core::split_sentences(text).into_iter().take(200) {
-            let sentence = prepare_tts_text(&text[range]);
-            if sentence.trim().is_empty() {
+        let mut chunk = String::new();
+        let mut chunk_words = 0usize;
+        let mut chunks: Vec<String> = Vec::new();
+        for range in everyword_core::split_sentences(text) {
+            let sentence = text[range].trim();
+            let words = sentence.split_whitespace().count();
+            if chunk_words > 0 && chunk_words + words > 40 {
+                chunks.push(std::mem::take(&mut chunk));
+                chunk_words = 0;
+            }
+            if !chunk.is_empty() {
+                chunk.push(' ');
+            }
+            chunk.push_str(sentence);
+            chunk_words += words;
+        }
+        if !chunk.trim().is_empty() {
+            chunks.push(chunk);
+        }
+        for chunk in chunks.into_iter().take(200) {
+            let prepared = prepare_tts_text(&chunk);
+            if prepared.trim().is_empty() {
                 continue;
             }
-            let frames = self.synthesize_sentence(&sentence)?;
+            let frames = self.synthesize_sentence(&prepared)?;
             let decoded = self.decode_frames(&frames)?;
             pcm.extend(decoded);
         }
@@ -1080,11 +1099,11 @@ impl PhononTts {
         let mut frames: Vec<f32> = latents;
         let mut total = text_len + prompt_len;
         let frames_after_eos = if sentence.split_whitespace().count() <= 4 { 3 } else { 1 };
-        let mut keep_frames = frames.len() / 32;
+        let mut keep_frames = usize::MAX;
         if let Some(at) = eos.iter().position(|logit| *logit > 4.0) {
-            keep_frames = keep_frames.min(at + frames_after_eos);
+            keep_frames = at + frames_after_eos;
         }
-        while keep_frames >= frames.len() / 32 {
+        while keep_frames == usize::MAX {
             let last_latent = frames[frames.len().saturating_sub(32)..].to_vec();
             let (latents, eos, presents) = run(
                 &mut flow,
@@ -1111,7 +1130,7 @@ impl PhononTts {
                 break;
             }
         }
-        frames.truncate(keep_frames * 32);
+        frames.truncate(keep_frames.min(frames.len() / 32) * 32);
         Ok(frames)
     }
 
@@ -1161,6 +1180,224 @@ pub fn encode_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
         out.extend_from_slice(&((clamped * i16::MAX as f32) as i16).to_le_bytes());
     }
     out
+}
+
+
+// ---------------------------------------------------------------------------
+// The dictation pack: Moonshine streaming encoder + merged decoder (q8).
+// Decoding feeds the full prefix each step with empty KV pasts (the export's
+// no-cache branch); utterances are short, so the quadratic cost is invisible
+// and there is no cache state to get wrong.
+// ---------------------------------------------------------------------------
+
+/// Decodes a WAV (PCM16/float, any channel count/rate) to mono 16 kHz f32 —
+/// the dictation model's exact input. Tolerant of recorder headers whose
+/// final sizes were never written (a killed recorder): chunk sizes clamp to
+/// the bytes actually present.
+pub fn decode_wav_to_16k(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("not a WAV file".to_string());
+    }
+    let mut channels = 1u16;
+    let mut sample_rate = 16_000u32;
+    let mut bits = 16u16;
+    let mut float = false;
+    let mut data: &[u8] = &[];
+    let mut ix = 12usize;
+    while ix + 8 <= bytes.len() {
+        let id = &bytes[ix..ix + 4];
+        let size = u32::from_le_bytes(bytes[ix + 4..ix + 8].try_into().unwrap_or_default()) as usize;
+        let body_start = ix + 8;
+        let body_end = (body_start + size).min(bytes.len());
+        match id {
+            b"fmt " => {
+                if body_end - body_start >= 16 {
+                    let fmt = &bytes[body_start..body_start + 16];
+                    float = u16::from_le_bytes([fmt[0], fmt[1]]) == 3;
+                    channels = u16::from_le_bytes([fmt[2], fmt[3]]).max(1);
+                    sample_rate = u32::from_le_bytes(fmt[4..8].try_into().unwrap_or_default());
+                    bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+                }
+            }
+            b"data" => data = &bytes[body_start..body_end],
+            _ => {}
+        }
+        ix = body_start + size + (size % 2);
+    }
+    if data.is_empty() {
+        return Err("WAV holds no audio".to_string());
+    }
+    let channels = channels as usize;
+    let mut samples: Vec<f32> = Vec::new();
+    if float && bits == 32 {
+        for chunk in data.chunks_exact(4 * channels) {
+            let sum: f32 = chunk.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).sum();
+            samples.push(sum / channels as f32);
+        }
+    } else {
+        for chunk in data.chunks_exact(2 * channels) {
+            let sum: i32 = chunk.chunks_exact(2).map(|c| i32::from(i16::from_le_bytes([c[0], c[1]]))).sum();
+            samples.push(sum as f32 / channels as f32 / i16::MAX as f32);
+        }
+    }
+    if sample_rate == 16_000 || sample_rate == 0 {
+        return Ok(samples);
+    }
+    // Linear-interpolation resample to 16 kHz (dictation utterances are short).
+    let ratio = 16_000f64 / sample_rate as f64;
+    let out_len = (samples.len() as f64 * ratio) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let at = i as f64 / ratio;
+        let lo = at.floor() as usize;
+        let hi = (lo + 1).min(samples.len() - 1);
+        let frac = (at - lo as f64) as f32;
+        out.push(samples[lo] * (1.0 - frac) + samples[hi] * frac);
+    }
+    Ok(out)
+}
+
+/// Joins Moonshine piece ids back to text: `▁` is a space, `<0xXX>` pieces are
+/// raw bytes to reassemble, specials are dropped.
+fn decode_moonshine_pieces(ids: &[u32], vocab: &std::collections::HashMap<u32, String>) -> String {
+    let mut out = String::new();
+    let mut bytes: Vec<u8> = Vec::new();
+    let flush = |bytes: &mut Vec<u8>, out: &mut String| {
+        if !bytes.is_empty() {
+            out.push_str(&String::from_utf8_lossy(bytes));
+            bytes.clear();
+        }
+    };
+    for id in ids {
+        let Some(piece) = vocab.get(id) else { continue };
+        if let Some(hex) = piece.strip_prefix("<0x").and_then(|s| s.strip_suffix('>')) {
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                bytes.push(byte);
+            }
+            continue;
+        }
+        flush(&mut bytes, &mut out);
+        match piece.as_str() {
+            "<s>" | "</s>" | "<unk>" | "<pad>" => {}
+            _ => out.push_str(&piece.replace('▁', " ")),
+        }
+    }
+    flush(&mut bytes, &mut out);
+    out.trim().to_string()
+}
+
+/// The offline dictation pack: encoder + merged decoder sessions and the
+/// tokenizer vocabulary (decode only — the model emits ids directly).
+pub struct MoonshineStt {
+    vocab: std::collections::HashMap<u32, String>,
+    #[cfg(not(any(target_os = "android", target_family = "wasm")))]
+    encoder: std::sync::Mutex<ort::session::Session>,
+    #[cfg(not(any(target_os = "android", target_family = "wasm")))]
+    decoder: std::sync::Mutex<ort::session::Session>,
+    #[cfg(not(any(target_os = "android", target_family = "wasm")))]
+    environment: ort::environment::Environment,
+}
+
+impl MoonshineStt {
+    pub fn load(dir: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
+        let root: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("tokenizer.json: {e}"))?;
+        let mut vocab = std::collections::HashMap::new();
+        if let Some(map) = root["model"]["vocab"].as_object() {
+            for (piece, id) in map {
+                if let Some(id) = id.as_u64() {
+                    // Byte pieces keep their <0xXX> spelling; specials drop at decode.
+                    let _ = piece;
+                    vocab.insert(id as u32, piece.clone());
+                }
+            }
+        }
+        if vocab.is_empty() {
+            return Err("tokenizer.json: empty vocabulary".to_string());
+        }
+        #[cfg(any(target_os = "android", target_family = "wasm"))]
+        {
+            let _ = dir;
+            Err("Offline dictation is not available in this build".to_string())
+        }
+        #[cfg(not(any(target_os = "android", target_family = "wasm")))]
+        {
+            let environment = ort_environment()?;
+            let load = |name: &str| -> Result<ort::session::Session, String> {
+                let model = dir.join("onnx").join(name);
+                ort::session::Session::builder(&environment)
+                    .map_err(|e| e.to_string())?
+                    .commit_from_file(&model)
+                    .map_err(|e| format!("{}: {e}", model.display()))
+            };
+            Ok(Self {
+                vocab,
+                encoder: std::sync::Mutex::new(load("encoder_model_quantized.onnx")?),
+                decoder: std::sync::Mutex::new(load("decoder_model_merged_quantized.onnx")?),
+                environment,
+            })
+        }
+    }
+
+    /// Transcribes mono 16 kHz samples. The audio frontend folds samples into
+    /// 5 ms frames inside the graph, so the input is zero-padded to a multiple
+    /// of 80 samples first.
+    pub fn transcribe(&self, samples: &[f32]) -> Result<String, String> {
+        #[cfg(any(target_os = "android", target_family = "wasm"))]
+        {
+            let _ = samples;
+            Err("Offline dictation is not available in this build".to_string())
+        }
+        #[cfg(not(any(target_os = "android", target_family = "wasm")))]
+        {
+            self.transcribe_inner(samples)
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_family = "wasm")))]
+    fn transcribe_inner(&self, samples: &[f32]) -> Result<String, String> {
+        use ort::value::Tensor;
+        let mut padded = samples.to_vec();
+        let pad = (80 - padded.len() % 80) % 80;
+        padded.resize(padded.len() + pad, 0.0);
+        let hidden: Vec<f32> = {
+            let mut encoder = self.encoder.lock().map_err(|_| "dictation encoder lock poisoned".to_string())?;
+            let input = Tensor::<f32>::from_array((vec![1, padded.len() as i64], padded)).map_err(|e| e.to_string())?;
+            let outputs = encoder.run(ort::inputs!["input_values" => input]).map_err(|e| e.to_string())?;
+            let (_, data) = outputs["last_hidden_state"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+            data.to_vec()
+        };
+        let enc_len = (hidden.len() / 620) as i64;
+        let mut decoder = self.decoder.lock().map_err(|_| "dictation decoder lock poisoned".to_string())?;
+        let mut prefix: Vec<i64> = vec![1];
+        let mut ids: Vec<u32> = Vec::new();
+        for _ in 0..300 {
+            let mut inputs: Vec<(std::borrow::Cow<'_, str>, ort::session::SessionInputValue<'_>)> = Vec::new();
+            let ids_tensor = Tensor::<i64>::from_array((vec![1, prefix.len() as i64], prefix.clone())).map_err(|e| e.to_string())?;
+            inputs.push(("input_ids".into(), ids_tensor.into()));
+            let hidden_tensor = Tensor::<f32>::from_array((vec![1, enc_len, 620], hidden.clone())).map_err(|e| e.to_string())?;
+            inputs.push(("encoder_hidden_states".into(), hidden_tensor.into()));
+            for layer in 0..10 {
+                for kind in ["decoder.key", "decoder.value", "encoder.key", "encoder.value"] {
+                    let tensor = Tensor::<f32>::from_array((vec![1i64, 8, 0, 64], Vec::<f32>::new())).map_err(|e| e.to_string())?;
+                    inputs.push((format!("past_key_values.{layer}.{kind}").into(), tensor.into()));
+                }
+            }
+            let cache_tensor = Tensor::<bool>::from_array((vec![1i64], vec![false])).map_err(|e| e.to_string())?;
+            inputs.push(("use_cache_branch".into(), cache_tensor.into()));
+            let outputs = decoder.run(inputs).map_err(|e| e.to_string())?;
+            let (_, logits) = outputs["logits"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+            let vocab_size = 32768usize;
+            let last = &logits[logits.len().saturating_sub(vocab_size)..];
+            let Some((next, _)) = last.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)) else { break };
+            if next == 2 {
+                break;
+            }
+            ids.push(next as u32);
+            prefix.push(next as i64);
+        }
+        Ok(decode_moonshine_pieces(&ids, &self.vocab))
+    }
 }
 
 
@@ -1234,10 +1471,10 @@ mod tests {
     #[test]
     fn tts_text_preparation_table() {
         let cases = [
-            ("Hello world.", "        Hello world."),
+            ("Hello world.", "Hello world."),
             ("hello world this is a longer sentence", "Hello world this is a longer sentence."),
-            ("two\nlines   here", "        Two lines here."),
-            ("already punctuated!", "        Already punctuated!"),
+            ("two\nlines   here", "Two lines here."),
+            ("already punctuated!", "Already punctuated!"),
             ("", ""),
         ];
         for (text, expected) in cases {
@@ -1302,6 +1539,47 @@ mod tests {
         let samples: Vec<i16> = wav[44..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
         let rms = (samples.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>() / samples.len() as f64).sqrt();
         assert!(rms > 300.0, "synthesized speech is not silence (rms {rms})");
+        Ok(())
+    }
+
+    #[test]
+    fn wav_decoding_roundtrips_and_resamples() -> Result<(), Box<dyn std::error::Error>> {
+        let samples: Vec<f32> = (0..2400).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
+        let wav = encode_wav(&samples, 24_000);
+        let decoded = decode_wav_to_16k(&wav)?;
+        assert_eq!(decoded.len(), 1600, "24k -> 16k resample keeps duration");
+        assert!((decoded[100] - samples[150]).abs() < 0.01, "sample at 100 (16k) ≈ sample at 150 (24k)");
+        let same_rate = decode_wav_to_16k(&encode_wav(&samples[..1600], 16_000))?;
+        assert_eq!(same_rate.len(), 1600);
+        assert!(decode_wav_to_16k(b"not a wav").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn moonshine_pieces_decode_with_byte_fallback() {
+        let vocab: std::collections::HashMap<u32, String> = [
+            (1, "<s>".to_string()), (2, "</s>".to_string()),
+            (10, "▁Hello".to_string()), (11, "▁world".to_string()),
+            (20, "<0xE2>".to_string()), (21, "<0x82>".to_string()), (22, "<0xAC>".to_string()),
+        ].into_iter().collect();
+        assert_eq!(decode_moonshine_pieces(&[10, 11], &vocab), "Hello world");
+        assert_eq!(decode_moonshine_pieces(&[1, 10, 20, 21, 22, 11, 2], &vocab), "Hello€ world");
+    }
+
+    #[test]
+    #[ignore = "needs the downloaded tts + dictation packs under models/"]
+    fn moonshine_transcribes_phonon_speech() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        if !root.join("tts/onnx/model_int8.onnx").exists() || !root.join("stt/onnx/encoder_model_quantized.onnx").exists() {
+            return Ok(());
+        }
+        let voice = PhononTts::load(&root.join("tts"))?;
+        let wav = voice.synthesize_wav("Hello from Phonon. This is a test.")?;
+        let samples = decode_wav_to_16k(&wav)?;
+        let stt = MoonshineStt::load(&root.join("stt"))?;
+        let text = stt.transcribe(&samples)?;
+        assert!(text.to_lowercase().contains("hello"), "transcript hears the synthesized speech: {text:?}");
+        assert!(text.to_lowercase().contains("test"), "transcript hears the full sentence: {text:?}");
         Ok(())
     }
 

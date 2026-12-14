@@ -117,6 +117,12 @@ pub trait SttEngine {
     fn start_listening(&mut self) -> Result<(), LanguageError>;
     fn stop(&mut self);
     fn is_listening(&self) -> bool;
+    /// A finished transcript waiting to be inserted, when the recognizer
+    /// produces text asynchronously (web/native callback engines). Engines
+    /// that transcribe on stop return `None` here and hand text back directly.
+    fn take_transcript(&mut self) -> Option<String> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------

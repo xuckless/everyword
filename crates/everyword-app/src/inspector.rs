@@ -673,7 +673,7 @@ fn more_tab(view: &Entity<EditorShell>, window: &mut Window, cx: &mut App) -> An
             } else {
                 "Dictate"
             })
-            .on_click(on_shell(view, |this, _, cx| this.toggle_dictation(cx)))
+            .on_click(on_shell(view, |this, window, cx| this.toggle_dictation(window, cx)))
             .into_any_element(),
     ];
     let pack_rows: Vec<AnyElement> = ModelPackId::ALL
