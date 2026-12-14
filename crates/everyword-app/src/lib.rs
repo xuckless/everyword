@@ -410,6 +410,10 @@ pub struct EditorShell {
     /// waits past 3s from here, so continuous typing still reaches disk (and a crash inside a
     /// long typing burst loses seconds, not minutes).
     dirty_since: Option<std::time::Instant>,
+    /// When the crash journal was last written. The journal duplicates the whole document
+    /// (imported image bytes included), so writing it on every keystroke serializes megabytes
+    /// and fsyncs per character; a 250 ms cadence bounds a crash loss to that window instead.
+    last_journal: Option<std::time::Instant>,
     /// A failed-save retry timer is already pending, so failures don't stack timers.
     save_retry_pending: bool,
     pub(crate) saved_style_sets: Vec<String>,
@@ -1041,6 +1045,7 @@ impl EditorShell {
             vault,
             autosave: None,
             dirty_since: None,
+            last_journal: None,
             save_retry_pending: false,
             saved_style_sets,
             status_note: None,
@@ -2972,13 +2977,21 @@ impl EditorShell {
     }
 
     pub(crate) fn mark_dirty(&mut self, cx: &mut Context<Self>) {
-        // Crash-recovery journal: the pre-autosave edit, written now (atomically) so a crash
-        // inside the 600ms debounce window still recovers it. Cleared by the next good save.
-        if let Some(vault) = &self.vault {
-            let _ = vault.write_journal(&self.document);
+        let now = std::time::Instant::now();
+        // Crash-recovery journal: the pre-autosave edits, written atomically at most every 250 ms
+        // so a crash inside the 600 ms debounce still recovers nearly everything without
+        // serializing and fsyncing the whole document on every keystroke. Cleared by the next
+        // good save (which also resets the cadence, so the next edit journals at once).
+        let journal_due = self
+            .last_journal
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(250));
+        if journal_due
+            && let Some(vault) = &self.vault
+            && vault.write_journal(&self.document).is_ok()
+        {
+            self.last_journal = Some(now);
         }
         self.save_state = transition_save_state(self.save_state.clone(), SaveEvent::Edited);
-        let now = std::time::Instant::now();
         let since = *self.dirty_since.get_or_insert(now);
         // Debounce 600ms from the last edit, but flush at least every 3s of continuous typing.
         let wait = (since + Duration::from_secs(3)).saturating_duration_since(now)
@@ -3013,6 +3026,7 @@ impl EditorShell {
                                 let _ = vault.clear_journal(&id);
                             }
                             this.dirty_since = None;
+                            this.last_journal = None;
                             this.save_retry_pending = false;
                             this.confirm_saved(cx);
                             SaveEvent::FlushSucceeded { flushed_revision: revision }
@@ -3165,6 +3179,7 @@ impl EditorShell {
                     let _ = vault.clear_journal(&self.document.id);
                 }
                 self.dirty_since = None;
+                self.last_journal = None;
                 self.save_retry_pending = false;
                 self.confirm_saved(cx);
                 transition_save_state(
