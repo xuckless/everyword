@@ -254,8 +254,14 @@ fn xml_unescape(text: &str) -> String {
     out
 }
 
-/// Value of `attr="…"` (either quote) inside one tag.
+/// Value of `attr="…"` (either quote) inside one tag, XML-unescaped (the DOCX case).
 fn attr_value(tag: &str, attr: &str) -> Option<String> {
+    attr_value_decoded(tag, attr, xml_unescape)
+}
+
+/// [`attr_value`] with the caller's entity decoder: HTML attributes carry named entities
+/// (`&eacute;`, `&copy;`) that the five-entity XML decoder would leave verbatim.
+fn attr_value_decoded(tag: &str, attr: &str, decode: fn(&str) -> String) -> Option<String> {
     let key = format!("{attr}=\"");
     let key_sq = format!("{attr}='");
     for needle in [&key, &key_sq] {
@@ -263,7 +269,7 @@ fn attr_value(tag: &str, attr: &str) -> Option<String> {
             let from = at + needle.len();
             let quote = needle.as_bytes()[needle.len() - 1];
             let end = tag[from..].find(quote as char)?;
-            return Some(xml_unescape(&tag[from..from + end]));
+            return Some(decode(&tag[from..from + end]));
         }
     }
     None
@@ -282,13 +288,36 @@ enum Piece<'a> {
     Text(&'a str),
 }
 
+/// Byte index of the `>` ending the tag `rest` opens with, skipping `>` inside quoted
+/// attribute values (`alt="5 > 3"`), or `None` when the tag never closes.
+fn tag_end(rest: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (i, c) in rest.char_indices().skip(1) {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '>' => return Some(i),
+            None => {}
+        }
+    }
+    None
+}
+
 fn pieces(xml: &str) -> Vec<Piece<'_>> {
     let mut out = Vec::new();
     let mut rest = xml;
     while !rest.is_empty() {
-        if rest.starts_with('<') {
+        if rest.starts_with("<!--") {
+            // Comments are skipped whole: a `>` inside one must not end it early and leak
+            // the remainder into the document as text.
+            match rest.find("-->") {
+                Some(end) => rest = &rest[end + 3..],
+                None => break,
+            }
+        } else if rest.starts_with('<') {
             // Every arm advances past the tag (or consumes the rest), so this always progresses.
-            match rest.find('>') {
+            match tag_end(rest) {
                 Some(gt) => {
                     let inside = &rest[1..gt];
                     if let Some(name) = inside.strip_prefix('/') {
@@ -1456,7 +1485,8 @@ fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>, rels: &BTree
                         if let Some(p) = &mut para
                             && let Some(descr) = attr_value(inside, "descr")
                         {
-                            p.alt = Some(xml_unescape(&descr));
+                            // attr_value already unescaped the value once.
+                            p.alt = Some(descr);
                         }
                     }
                     "instrText" | "delText" => suppress += 1,
@@ -1943,7 +1973,7 @@ fn css_rgb(value: &str) -> Option<u32> {
 /// One `<span style="…">` as a format delta: only the properties present override.
 fn span_delta(inside: &str) -> TextFormat {
     let mut delta = TextFormat::default();
-    let Some(style) = attr_value(inside, "style") else {
+    let Some(style) = attr_value_decoded(inside, "style", html_unescape) else {
         return delta;
     };
     for declaration in style.split(';') {
@@ -2099,7 +2129,7 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
                     "s" | "strike" => fmt_stack.push(FormatFlag::Strikethrough),
                     "code" => fmt_stack.push(FormatFlag::InlineCode),
                     "span" => span_stack.push(span_delta(inside)),
-                    "a" => link_stack.push(attr_value(inside, "href").filter(|h| !h.is_empty())),
+                    "a" => link_stack.push(attr_value_decoded(inside, "href", html_unescape).filter(|h| !h.is_empty())),
                     "br" => {
                         if let Some((_, runs)) = &mut current {
                             let format = current_format(&fmt_stack, &span_stack, &link_stack);
@@ -2120,8 +2150,8 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
                         }
                         // Images are never silently dropped: a data URL decodes to real bytes,
                         // any other source keeps its place and alt text as a figure well.
-                        let alt = attr_value(inside, "alt").unwrap_or_default();
-                        match attr_value(inside, "src").unwrap_or_default().strip_prefix("data:") {
+                        let alt = attr_value_decoded(inside, "alt", html_unescape).unwrap_or_default();
+                        match attr_value_decoded(inside, "src", html_unescape).unwrap_or_default().strip_prefix("data:") {
                             Some(rest) => {
                                 let (meta, data) = rest.split_once(',').unwrap_or(("", ""));
                                 let bytes = if meta.contains("base64") {
@@ -2880,10 +2910,11 @@ mod tests {
         // 1x1 transparent PNG as a data URL (the Google Docs web-page shape).
         let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
         let html = format!(
-            "<p>a&nbsp;b &copy; &mdash; caf&eacute;</p>\
+            "<!-- a > b --><p>a&nbsp;b &copy; &mdash; caf&eacute;</p>\
              <p><strong>outer<strong>inner</strong> still</strong> plain</p>\
              <p><span style=\"color:#ff0000; font-weight:bold\">red</span> normal</p>\
-             <figure><img src=\"data:image/png;base64,{png_b64}\" alt=\"dot\"><figcaption>dot</figcaption></figure>\
+             <p><a href=\"https://x.test/?a=1&copy;=2\">link</a></p>\
+             <figure><img src=\"data:image/png;base64,{png_b64}\" alt=\"5 > 3 &eacute;\"><figcaption>dot</figcaption></figure>\
              <hr>\
              <blockquote><p>quoted para</p></blockquote>\
              <table><tr><td>a\nb</td><td>c\td</td></tr><tr><td>only</td></tr></table>"
@@ -2914,7 +2945,13 @@ mod tests {
         let image_at = doc.blocks.iter().position(|b| matches!(b.kind, BlockKind::Image(_)));
         assert!(image_at.is_some(), "image block");
         let image_at = image_at.unwrap_or(0);
-        assert!(matches!(doc.blocks[image_at].kind, BlockKind::Image(ref img) if !img.asset_bytes.is_empty() && img.alt_text == "dot"));
+        assert!(matches!(doc.blocks[image_at].kind, BlockKind::Image(ref img) if !img.asset_bytes.is_empty() && img.alt_text == "5 > 3 é"), "quoted > and named entities in attributes survive");
+        assert!(!all.contains("-->"), "comment contents do not leak as text: {texts:?}");
+        let link_run = doc.blocks.iter().flat_map(|b| match &b.kind {
+            BlockKind::Paragraph { runs, .. } => runs.to_vec(),
+            _ => Vec::new(),
+        }).find(|r| r.text == "link");
+        assert!(matches!(link_run.as_ref().map(|r| r.format.link.as_deref()), Some(Some("https://x.test/?a=1©=2"))), "href entities decode: {link_run:?}");
         assert!(doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::Divider)), "hr imports as divider");
         // The blockquote paragraph keeps the quote style.
         let quoted = doc.blocks.iter().find(|b| b.plain_text().contains("quoted para"));
@@ -2974,7 +3011,7 @@ mod tests {
         png.extend_from_slice(&2_000u32.to_be_bytes());
         png.extend_from_slice(&20_000u32.to_be_bytes());
         png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
-        let document = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body><w:p><w:r><w:drawing><pic:pic><pic:blipFill><a:blip r:embed="rId5"/></pic:blipFill></pic:pic></w:drawing></w:r></w:p></w:body></w:document>"#;
+        let document = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body><w:p><w:r><w:drawing><wp:docPr descr="Fish &amp;amp; Chips"/><pic:pic><pic:blipFill><a:blip r:embed="rId5"/></pic:blipFill></pic:pic></w:drawing></w:r></w:p></w:body></w:document>"#;
         let rels = r#"<Relationships><Relationship Id="rId5" Target="media/image1.png"/></Relationships>"#;
         let bytes = zip_store(&[
             ("word/document.xml", document.as_bytes()),
@@ -2998,6 +3035,7 @@ mod tests {
         );
         let ratio = image.display_height_pt / image.display_width_pt.max(1.0);
         assert!((ratio - 10.0).abs() < 0.2, "aspect is kept: {ratio}");
+        assert_eq!(image.alt_text, "Fish &amp; Chips", "alt text unescapes exactly once");
         Ok(())
     }
 
