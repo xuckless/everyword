@@ -2748,12 +2748,17 @@ mod tests {
         let texts: Vec<String> = doc.blocks.iter().map(|b| b.plain_text()).collect();
         // Interleaved code/checklist keep encounter order (checklist, code, checklist groupings
         // flushed as encountered): a checklist appears before the code block.
-        let first_checklist = kinds.iter().position(|k| *k == "checklist").expect("a checklist");
-        let code_at = kinds.iter().position(|k| *k == "code").expect("a code block");
+        let first_checklist = kinds.iter().position(|k| *k == "checklist");
+        let code_at = kinds.iter().position(|k| *k == "code");
+        assert!(first_checklist.is_some() && code_at.is_some(), "a checklist and a code block");
+        let (first_checklist, code_at) = (first_checklist.unwrap_or(usize::MAX), code_at.unwrap_or(usize::MAX));
         assert!(first_checklist < code_at, "checklist before code, kinds={kinds:?}");
         // The mono paragraph stayed a paragraph with its runs intact.
-        let mono_para = doc.blocks.iter().find(|b| b.plain_text().starts_with("run code()")).expect("mono para");
-        assert!(matches!(mono_para.kind, BlockKind::Paragraph { .. }), "mono run does not make a code block");
+        let mono_para = doc.blocks.iter().find(|b| b.plain_text().starts_with("run code()"));
+        assert!(mono_para.is_some(), "mono para");
+        if let Some(mono_para) = mono_para {
+            assert!(matches!(mono_para.kind, BlockKind::Paragraph { .. }), "mono run does not make a code block");
+        }
         let all = texts.join("\n");
         assert!(all.contains("first task") && all.contains("second task"), "both tasks: {all}");
         assert!(all.contains("let x = 1;"), "code text: {all}");
@@ -2761,7 +2766,9 @@ mod tests {
         assert!(all.contains("Page  end"), "field surroundings kept without the instruction: {all}");
         assert!(!all.contains("deleted words"), "tracked deletion dropped: {all}");
         // Ragged headerless table: no phantom header cells, missing cell blank.
-        let ragged = doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::Table(_)) && b.plain_text().contains("only")).expect("ragged table");
+        let ragged = doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::Table(_)) && b.plain_text().contains("only"));
+        assert!(ragged.is_some(), "ragged table");
+        let ragged = ragged.unwrap_or(&doc.blocks[0]);
         assert!(!all.contains("Column "), "no placeholder leaks: {all}");
         if let BlockKind::Table(t) = &ragged.kind {
             assert!(!t.header_row, "no tblHeader in source, none imported");
@@ -2796,7 +2803,9 @@ mod tests {
         assert!(xml.contains("<w:hyperlink"), "docx hyperlink element:\n{xml}");
         assert!(xml.contains("TargetMode=\"External\""), "docx hyperlink rel:\n{xml}");
         let back = import_docx(&bytes, "imp")?;
-        let idx = back.blocks.iter().position(|b| b.plain_text().starts_with("see the site")).expect("linked para");
+        let idx = back.blocks.iter().position(|b| b.plain_text().starts_with("see the site"));
+        assert!(idx.is_some(), "linked para");
+        let idx = idx.unwrap_or(0);
         assert_eq!(back.link_at(crate::DocPos::at(idx, 9)).as_deref(), Some("https://example.com/x"), "docx link round-trips");
         assert_eq!(back.link_at(crate::DocPos::at(idx, 18)).as_deref(), Some("https://example.com/?a=\"b\""));
 
@@ -2827,7 +2836,8 @@ mod tests {
         doc.push_paragraph("body", "before\u{1}after\u{7f}")?;
         let bytes = export_docx(&doc);
         let entries = zip_entries(&bytes);
-        let xml = String::from_utf8_lossy(zip_read(&entries, "word/document.xml").expect("document.xml")).into_owned();
+        let document_xml = zip_read(&entries, "word/document.xml").unwrap_or_default();
+        let xml = String::from_utf8_lossy(document_xml).into_owned();
         assert!(xml.contains("beforeafter"), "control stripped, text kept:\n{xml}");
         assert!(!xml.contains('\u{1}'), "raw control never reaches document.xml");
         Ok(())
@@ -2884,33 +2894,47 @@ mod tests {
         assert!(all.contains("a\u{a0}b © — café"), "named entities decode: {texts:?}");
         // Nested identical format: text after the inner close stays bold.
         let bold_run = doc.blocks.iter().flat_map(|b| match &b.kind {
-            BlockKind::Paragraph { runs, .. } => runs.iter().cloned().collect::<Vec<_>>(),
+            BlockKind::Paragraph { runs, .. } => runs.to_vec(),
             _ => Vec::new(),
-        }).find(|r| r.text.contains("still")).expect("still run");
-        assert!(bold_run.format.bold, "outer strong survives inner close");
+        }).find(|r| r.text.contains("still"));
+        assert!(bold_run.is_some(), "still run");
+        if let Some(bold_run) = bold_run {
+            assert!(bold_run.format.bold, "outer strong survives inner close");
+        }
         let red_run = doc.blocks.iter().flat_map(|b| match &b.kind {
-            BlockKind::Paragraph { runs, .. } => runs.iter().cloned().collect::<Vec<_>>(),
+            BlockKind::Paragraph { runs, .. } => runs.to_vec(),
             _ => Vec::new(),
-        }).find(|r| r.text == "red").expect("red run");
-        assert_eq!(red_run.format.text_rgb, Some(0xFF0000), "span colour survives");
-        assert!(red_run.format.bold, "span font-weight survives");
+        }).find(|r| r.text == "red");
+        assert!(red_run.is_some(), "red run");
+        if let Some(red_run) = red_run {
+            assert_eq!(red_run.format.text_rgb, Some(0xFF0000), "span colour survives");
+            assert!(red_run.format.bold, "span font-weight survives");
+        }
         // The image and divider import as typed blocks, in place.
-        let image_at = doc.blocks.iter().position(|b| matches!(b.kind, BlockKind::Image(_))).expect("image block");
+        let image_at = doc.blocks.iter().position(|b| matches!(b.kind, BlockKind::Image(_)));
+        assert!(image_at.is_some(), "image block");
+        let image_at = image_at.unwrap_or(0);
         assert!(matches!(doc.blocks[image_at].kind, BlockKind::Image(ref img) if !img.asset_bytes.is_empty() && img.alt_text == "dot"));
         assert!(doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::Divider)), "hr imports as divider");
         // The blockquote paragraph keeps the quote style.
-        let quoted = doc.blocks.iter().find(|b| b.plain_text().contains("quoted para")).expect("quote block");
-        assert_eq!(quoted.style.as_str(), "quote");
+        let quoted = doc.blocks.iter().find(|b| b.plain_text().contains("quoted para"));
+        assert!(quoted.is_some(), "quote block");
+        if let Some(quoted) = quoted {
+            assert_eq!(quoted.style.as_str(), "quote");
+        }
         // Cell newlines/tabs no longer reshape the table; the ragged row pads blank.
         let table = doc.blocks.iter().find_map(|b| match &b.kind {
             BlockKind::Table(t) => Some(t.clone()),
             _ => None,
-        }).expect("table block");
-        assert_eq!((table.rows, table.cols), (2, 2));
-        assert_eq!(table.cell_text(0), "a\nb");
-        assert_eq!(table.cell_text(1), "c\td");
-        assert_eq!(table.cell_text(3), "", "unprovided cell is blank, not a placeholder");
-        assert!(!table.header_row, "no <th> in source, no header row");
+        });
+        assert!(table.is_some(), "table block");
+        if let Some(table) = table {
+            assert_eq!((table.rows, table.cols), (2, 2));
+            assert_eq!(table.cell_text(0), "a\nb");
+            assert_eq!(table.cell_text(1), "c\td");
+            assert_eq!(table.cell_text(3), "", "unprovided cell is blank, not a placeholder");
+            assert!(!table.header_row, "no <th> in source, no header row");
+        }
         Ok(())
     }
 

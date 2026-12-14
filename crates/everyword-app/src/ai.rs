@@ -205,7 +205,7 @@ pub fn bpe_chunks(text: &str) -> Vec<std::ops::Range<usize>> {
         chars.get(ix).map_or(text.len(), |(byte, _)| *byte)
     };
     let contraction_len = |ix: usize| -> Option<usize> {
-        if chars.get(ix).map_or(false, |(_, c)| *c != '\'') {
+        if chars.get(ix).is_some_and(|(_, c)| *c != '\'') {
             return None;
         }
         let rest: String = chars.iter().skip(ix + 1).take(2).map(|(_, c)| c.to_ascii_lowercase()).collect();
@@ -247,7 +247,7 @@ pub fn bpe_chunks(text: &str) -> Vec<std::ops::Range<usize>> {
             }
             // Exactly one space: it prefixes the chunk that follows.
         }
-        let first = if char_class(chars[probe].1) == CharClass::Space { probe } else { probe };
+        let first = probe;
         let class = char_class(chars[first].1);
         let mut end = first + 1;
         while end < chars.len() && char_class(chars[end].1) == class {
@@ -336,7 +336,7 @@ pub struct GecOnnx {
     tokenizer: BpeTokenizer,
     labels: Vec<String>,
     #[cfg(not(any(target_os = "android", target_family = "wasm")))]
-    environment: ort::environment::Environment,
+    _environment: ort::environment::Environment,
     #[cfg(not(any(target_os = "android", target_family = "wasm")))]
     session: std::sync::Mutex<ort::session::Session>,
 }
@@ -371,7 +371,7 @@ impl GecOnnx {
                 .map_err(|e| e.to_string())?
                 .commit_from_file(&model)
                 .map_err(|e| format!("{}: {e}", model.display()))?;
-            Ok(Self { tokenizer, labels, environment, session: std::sync::Mutex::new(session) })
+            Ok(Self { tokenizer, labels, _environment: environment, session: std::sync::Mutex::new(session) })
         }
     }
 
@@ -927,6 +927,9 @@ impl NoiseRng {
     }
 }
 
+/// One present/past K-V tensor: (shape, data) copies carried between calls.
+type KvTensors = Vec<(Vec<i64>, Vec<f32>)>;
+
 /// The voice pack: Phonon flow model + Mimi decoder + its Unigram tokenizer and
 /// default voice latents, loaded lazily from the vault pack directory.
 pub struct PhononTts {
@@ -937,7 +940,7 @@ pub struct PhononTts {
     #[cfg(not(any(target_os = "android", target_family = "wasm")))]
     decoder: std::sync::Mutex<ort::session::Session>,
     #[cfg(not(any(target_os = "android", target_family = "wasm")))]
-    environment: ort::environment::Environment,
+    _environment: ort::environment::Environment,
 }
 
 impl PhononTts {
@@ -947,7 +950,7 @@ impl PhononTts {
         if voice_bytes.len() % 4 != 0 || voice_bytes.is_empty() {
             return Err("voices/default.bin: not float32 latents".to_string());
         }
-        let flat: Vec<f32> = voice_bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let flat: Vec<f32> = voice_bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         // The file is [1, 512, frames]; the graph wants [1, frames, 512].
         let frames = flat.len() / 512;
         let mut voice = vec![0.0f32; flat.len()];
@@ -974,7 +977,7 @@ impl PhononTts {
                 .map_err(|e| e.to_string())?
                 .commit_from_file(&decoder_model)
                 .map_err(|e| format!("{}: {e}", decoder_model.display()))?;
-            Ok(Self { tokenizer, voice, flow: std::sync::Mutex::new(flow), decoder: std::sync::Mutex::new(decoder), environment })
+            Ok(Self { tokenizer, voice, flow: std::sync::Mutex::new(flow), decoder: std::sync::Mutex::new(decoder), _environment: environment })
         }
     }
 
@@ -1035,7 +1038,7 @@ impl PhononTts {
         let layer_count = 6usize;
         let mut rng = NoiseRng(seed_from_clock());
         let noise = |rng: &mut NoiseRng| -> Vec<f32> { (0..8 * 32).map(|_| rng.gaussian() * 0.3f32.sqrt()).collect() };
-        let empty_kv = |len: usize| -> Vec<(Vec<i64>, Vec<f32>)> {
+        let empty_kv = |len: usize| -> KvTensors {
             (0..layer_count).flat_map(|_| vec![(vec![1i64, 8, len as i64, 64], Vec::new()), (vec![1i64, 8, len as i64, 64], Vec::new())]).collect()
         };
         let run = |flow: &mut ort::session::Session,
@@ -1043,11 +1046,11 @@ impl PhononTts {
                    prompt: Vec<f32>,
                    prompt_frames: usize,
                    past_audio: Vec<f32>,
-                   kv: &[(Vec<i64>, Vec<f32>)],
+                   kv: &KvTensors,
                    positions: Vec<i64>,
                    mask_len: usize,
                    rng: &mut NoiseRng|
-         -> Result<(Vec<f32>, Vec<f32>, Vec<(Vec<i64>, Vec<f32>)>), String> {
+         -> Result<(Vec<f32>, Vec<f32>, KvTensors), String> {
             let mut inputs: Vec<(std::borrow::Cow<'_, str>, ort::session::SessionInputValue<'_>)> = Vec::new();
             let ids_tensor = Tensor::<i64>::from_array((vec![1, input_ids.len() as i64], input_ids)).map_err(|e| e.to_string())?;
             inputs.push(("input_ids".into(), ids_tensor.into()));
@@ -1231,12 +1234,12 @@ pub fn decode_wav_to_16k(bytes: &[u8]) -> Result<Vec<f32>, String> {
     let mut samples: Vec<f32> = Vec::new();
     if float && bits == 32 {
         for chunk in data.chunks_exact(4 * channels) {
-            let sum: f32 = chunk.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).sum();
+            let sum: f32 = chunk.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).sum();
             samples.push(sum / channels as f32);
         }
     } else {
         for chunk in data.chunks_exact(2 * channels) {
-            let sum: i32 = chunk.chunks_exact(2).map(|c| i32::from(i16::from_le_bytes([c[0], c[1]]))).sum();
+            let sum: i32 = chunk.as_chunks::<2>().0.iter().map(|c| i32::from(i16::from_le_bytes([c[0], c[1]]))).sum();
             samples.push(sum as f32 / channels as f32 / i16::MAX as f32);
         }
     }
@@ -1295,7 +1298,7 @@ pub struct MoonshineStt {
     #[cfg(not(any(target_os = "android", target_family = "wasm")))]
     decoder: std::sync::Mutex<ort::session::Session>,
     #[cfg(not(any(target_os = "android", target_family = "wasm")))]
-    environment: ort::environment::Environment,
+    _environment: ort::environment::Environment,
 }
 
 impl MoonshineStt {
@@ -1334,7 +1337,7 @@ impl MoonshineStt {
                 vocab,
                 encoder: std::sync::Mutex::new(load("encoder_model_quantized.onnx")?),
                 decoder: std::sync::Mutex::new(load("decoder_model_merged_quantized.onnx")?),
-                environment,
+                _environment: environment,
             })
         }
     }
@@ -1434,7 +1437,8 @@ mod tests {
 
     #[test]
     fn word_alignment_states_each_difference_once() {
-        let cases: Vec<(&str, &str, &str, Vec<(usize, usize, &str)>)> = vec![
+        type EditCase = (&'static str, &'static str, &'static str, Vec<(usize, usize, &'static str)>);
+        let cases: Vec<EditCase> = vec![
             ("substitutions", "I has a apple.", "I have an apple.", vec![(2, 5, "have"), (6, 7, "an")]),
             ("deletion", "the cat sat", "cat sat", vec![(0, 4, "")]),
             ("insertion attaches to previous word", "go home", "go to home", vec![(0, 2, "go to")]),
@@ -1517,11 +1521,12 @@ mod tests {
         let wav = encode_wav(&[0.0, 1.0, -1.0, 0.5], 24_000);
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
-        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().expect("rate")), 24_000);
-        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().expect("len")), 8);
-        assert_eq!(i16::from_le_bytes(wav[44..46].try_into().expect("s0")), 0);
-        assert_eq!(i16::from_le_bytes(wav[46..48].try_into().expect("s1")), i16::MAX);
-        assert_eq!(i16::from_le_bytes(wav[48..50].try_into().expect("s2")), -i16::MAX);
+        assert_eq!(wav.len(), 52);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap_or_default()), 24_000);
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap_or_default()), 8);
+        assert_eq!(i16::from_le_bytes(wav[44..46].try_into().unwrap_or_default()), 0);
+        assert_eq!(i16::from_le_bytes(wav[46..48].try_into().unwrap_or_default()), i16::MAX);
+        assert_eq!(i16::from_le_bytes(wav[48..50].try_into().unwrap_or_default()), -i16::MAX);
     }
 
     #[test]
@@ -1536,7 +1541,7 @@ mod tests {
         assert_eq!(engine.tokenizer.encode("Hello from Phonon."), vec![3248, 744, 949, 1286, 697, 860, 663]);
         let wav = engine.synthesize_wav("Hello from Phonon. This is a test.")?;
         assert!(wav.len() > 44 + 24_000 * 2 / 2, "at least half a second of audio: {} bytes", wav.len());
-        let samples: Vec<i16> = wav[44..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+        let samples: Vec<i16> = wav[44..].as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
         let rms = (samples.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>() / samples.len() as f64).sqrt();
         assert!(rms > 300.0, "synthesized speech is not silence (rms {rms})");
         Ok(())
@@ -1590,46 +1595,51 @@ mod tests {
 
     #[test]
     #[ignore = "needs the downloaded pack files under models/ (and network to re-fetch a deleted one)"]
-    fn fetcher_verifies_and_refetches_a_pack() {
+    fn fetcher_verifies_and_refetches_a_pack() -> Result<(), Box<dyn std::error::Error>> {
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/grammar");
         if !source.exists() {
-            return;
+            return Ok(());
         }
         let spec = everyword_core::model_pack_spec(everyword_core::ModelPackId::Grammar);
-        let dir = tempfile::tempdir().expect("temp pack dir");
+        let dir = tempfile::tempdir()?;
         for file in spec.files {
             let dest = dir.path().join(file.path);
-            std::fs::create_dir_all(dest.parent().expect("pack parent")).expect("pack parent creates");
-            std::fs::copy(source.join(file.path), &dest).expect("pack file copies");
+            std::fs::create_dir_all(dest.parent().ok_or("pack parent")?)?;
+            std::fs::copy(source.join(file.path), &dest)?;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         download_pack(spec, dir.path(), &tx);
         let mut last_pct = 0u8;
         loop {
-            match rx.recv().expect("download messages arrive") {
+            match rx.recv()? {
                 DownloadMsg::Progress(pct) => last_pct = pct,
                 DownloadMsg::Done(result) => {
-                    result.expect("already-installed verified pack is kept");
+                    if let Err(reason) = result {
+                        return Err(reason.into());
+                    }
                     break;
                 }
             }
         }
         assert_eq!(last_pct, 100);
         // Delete one file: the fetcher re-downloads exactly it from the hub.
-        std::fs::remove_file(dir.path().join("labels.json")).expect("labels removed");
+        std::fs::remove_file(dir.path().join("labels.json"))?;
         let (tx, rx) = std::sync::mpsc::channel();
         download_pack(spec, dir.path(), &tx);
         loop {
-            match rx.recv().expect("download messages arrive") {
+            match rx.recv()? {
                 DownloadMsg::Progress(_) => {}
                 DownloadMsg::Done(result) => {
-                    result.expect("deleted file is re-fetched and verified");
+                    if let Err(reason) = result {
+                        return Err(reason.into());
+                    }
                     break;
                 }
             }
         }
         assert!(dir.path().join("labels.json").exists());
-        assert!(std::fs::read_dir(dir.path()).expect("pack dir").flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".part")), "no partial files remain");
+        assert!(std::fs::read_dir(dir.path())?.flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".part")), "no partial files remain");
+        Ok(())
     }
 
     #[test]

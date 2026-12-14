@@ -1894,8 +1894,7 @@ impl Document {
         if split_para
             && blocks.len() > 1
             && matches!(blocks.last().map(|b| &b.kind), Some(BlockKind::Paragraph { .. }))
-        {
-            if let Some(last) = blocks.pop() {
+            && let Some(last) = blocks.pop() {
                 if let BlockKind::Paragraph { runs, .. } = &last.kind {
                     last_merged_len = Some(runs.iter().map(|r| r.text.len()).sum());
                 }
@@ -1903,7 +1902,6 @@ impl Document {
                     self.prepend_runs_to_block(right_idx, runs);
                 }
             }
-        }
         for block in blocks {
             let id = self.insert_block_after(insert_after_idx, block.style, block.kind);
             insert_after_idx = self.index_of(id).unwrap_or(insert_after_idx + 1);
@@ -2686,7 +2684,9 @@ mod tests {
         let decomposed = "cafe\u{301} 😀\u{1f3fd} x";
         assert_eq!(prev_word_boundary(decomposed, 4 + "e\u{301}".len() - 1), 0, "accent rides with cafe");
         assert_eq!(next_word_boundary(decomposed, 0), 4 + "e\u{301}".len() - 1, "next stops after the mark");
-        let emoji_start = decomposed.find('\u{1f600}').expect("emoji present");
+        let emoji_start = decomposed.find('\u{1f600}');
+        assert!(emoji_start.is_some(), "emoji present");
+        let emoji_start = emoji_start.unwrap_or(0);
         let emoji_end = emoji_start + "😀\u{1f3fd}".len();
         assert_eq!(next_word_boundary(decomposed, emoji_start), emoji_end, "modifier rides with emoji");
     }
@@ -2756,8 +2756,11 @@ mod tests {
         assert_eq!(dst.blocks[0].plain_text(), "before | Title words");
         assert_eq!(dst.blocks[0].style.as_str(), "body", "host paragraph keeps its style");
         if let BlockKind::Paragraph { runs, .. } = &dst.blocks[0].kind {
-            let titled = runs.iter().find(|r| r.text.contains("Title")).expect("title run");
-            assert!(titled.format.bold && titled.format.text_rgb == Some(0xFF0000), "run formatting survives: {:?}", titled.format);
+            let titled = runs.iter().find(|r| r.text.contains("Title"));
+            assert!(titled.is_some(), "title run");
+            if let Some(titled) = titled {
+                assert!(titled.format.bold && titled.format.text_rgb == Some(0xFF0000), "run formatting survives: {:?}", titled.format);
+            }
         }
         assert!(matches!(dst.blocks[1].kind, BlockKind::Code(_)));
         assert!(matches!(dst.blocks[2].kind, BlockKind::Table(_)));

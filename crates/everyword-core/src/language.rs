@@ -461,7 +461,7 @@ pub fn apply_gec_edits(text: &str, edits: Vec<GecEdit>) -> (String, Vec<GecEdit>
             && edit.range.start <= edit.range.end
             && text.is_char_boundary(edit.range.start)
             && text.is_char_boundary(edit.range.end)
-            && &text[edit.range.clone()] != edit.replacement;
+            && text[edit.range.clone()] != edit.replacement;
         if valid {
             next_free = edit.range.end;
             kept.push(edit);
@@ -813,7 +813,8 @@ mod tests {
     #[test]
     fn rule_engine_cases() {
         // (name, text, expected [(kind, flagged, first suggestion)])
-        let cases: Vec<(&str, &str, Vec<(DiagnosticKind, &str, &str)>)> = vec![
+        type RuleCase = (&'static str, &'static str, Vec<(DiagnosticKind, &'static str, &'static str)>);
+        let cases: Vec<RuleCase> = vec![
             ("misspelling", "Teh cat sat.", vec![(DiagnosticKind::Spell, "Teh", "The")]),
             ("uppercase misspelling keeps case", "TEH CAT", vec![(DiagnosticKind::Spell, "TEH", "THE")]),
             ("user word is silent", "I saw xuckl today.", vec![]),

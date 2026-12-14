@@ -903,15 +903,21 @@ mod tests {
         let first = a_journal.blocks[0].id;
         a_journal.replace_range(first, 0..usize::MAX, "crashed a edits")?;
         vault.write_journal(&a_journal)?;
-        let resumed = vault.resume_document()?.expect("a resumable document");
-        assert_eq!(resumed.blocks[0].plain_text(), "crashed a edits", "journal copy of A resumes");
+        let resumed = vault.resume_document()?;
+        assert!(resumed.is_some(), "a resumable document");
+        if let Some(resumed) = resumed {
+            assert_eq!(resumed.blocks[0].plain_text(), "crashed a edits", "journal copy of A resumes");
+        }
 
         // A never-saved document exists only as a journal and must still resume.
         let mut fresh = Document::new("fresh", "Fresh", StyleSet::default_presets());
         fresh.push_paragraph("body", "never saved")?;
         vault.write_journal(&fresh)?;
-        let resumed = vault.resume_document()?.expect("a resumable document");
-        assert_eq!(resumed.id, "fresh", "journal-only document resumes");
+        let resumed = vault.resume_document()?;
+        assert!(resumed.is_some(), "a resumable document");
+        if let Some(resumed) = resumed {
+            assert_eq!(resumed.id, "fresh", "journal-only document resumes");
+        }
         Ok(())
     }
 
@@ -996,7 +1002,7 @@ mod tests {
         let spec = model_pack_spec(ModelPackId::Grammar);
         for file in spec.files {
             let path = vault.model_pack_path(ModelPackId::Grammar, file.path);
-            std::fs::create_dir_all(path.parent().expect("pack subdir"))?;
+            std::fs::create_dir_all(path.parent().ok_or("pack subdir")?)?;
             std::fs::File::create(&path)?.set_len(file.size)?;
         }
         assert!(vault.model_pack_ready(ModelPackId::Grammar));

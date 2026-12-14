@@ -2545,7 +2545,7 @@ fn paint_squiggle_segment(x1: Pixels, x2: Pixels, y: Pixels, color: Hsla, window
     let mut tooth = 0u32;
     while x < x2 {
         let w = px(3.).min(x2 - x);
-        let dy = if tooth % 2 == 0 { px(0.) } else { px(1.5) };
+        let dy = if tooth.is_multiple_of(2) { px(0.) } else { px(1.5) };
         window.paint_quad(fill(Bounds::new(point(x, y + dy), size(w, px(1.2))), color));
         x += w;
         tooth += 1;

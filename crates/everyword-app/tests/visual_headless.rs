@@ -139,7 +139,7 @@ fn oversized_figures_and_unbroken_tokens_stay_on_the_sheet() {
         });
 
         let mut doc = Document::new("wild", "Wild Paste", StyleSet::default_presets());
-        let _ = doc.push_paragraph("body", &"x".repeat(400));
+        let _ = doc.push_paragraph("body", "x".repeat(400));
         doc.insert_image_after(
             0,
             everyword_core::ImageBlock {
@@ -156,7 +156,7 @@ fn oversized_figures_and_unbroken_tokens_stay_on_the_sheet() {
                 asset_format: "png".into(),
             },
         );
-        let _ = doc.push_code_block("rust", &format!("let s = \"{}\";", "y".repeat(500)), true);
+        let _ = doc.push_code_block("rust", format!("let s = \"{}\";", "y".repeat(500)), true);
         doc.insert_table_after(2, 2, 8, true);
 
         let mut shell_slot = None;
@@ -278,12 +278,12 @@ fn pagination_is_window_and_scale_invariant() {
     let baseline = structure(&mut hcx, win, 1.0, 1600., 900.);
     assert!(baseline.0 >= 2, "fixture paginates, got {} page(s)", baseline.0);
     for (w, h) in [(390f32, 700f32), (100., 100.), (320., 200.)] {
-        let got = structure(&mut hcx, win.clone(), 1.0, w, h);
+        let got = structure(&mut hcx, win, 1.0, w, h);
         assert_eq!(got, baseline, "layout at {w}x{h} must match the desktop layout at 100%");
     }
     // Same window, different zooms: structure tracks the scale, never the window.
     for scale in [0.5f32, 0.25, 0.13] {
-        let got = structure(&mut hcx, win.clone(), scale, 390., 700.);
+        let got = structure(&mut hcx, win, scale, 390., 700.);
         assert_eq!(got, baseline, "layout at {scale} scale must match the 100% structure");
     }
 }

@@ -5751,11 +5751,10 @@ pub fn open_window(cx: &mut App) {
         Ok(Some(storage)) if scene.is_empty() => storage
             .resume_document()
             .map_err(|e| e.to_string())
-            .map(|document| {
+            .inspect(|document| {
                 recovered_from_journal = document.as_ref().is_some_and(|doc| {
                     storage.recoverable_document(&doc.id).ok().flatten().is_some()
                 });
-                document
             }),
         Err(error) => Err(error.to_string()),
         _ => Ok(None),

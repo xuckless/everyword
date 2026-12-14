@@ -82,7 +82,7 @@ mod web_speech {
 /// (with an `AVAudioEngine` input tap) for dictation. All ObjC calls are
 /// `unsafe` by construction of the bindings; each public fn states its reason
 /// on failure instead of returning empty results.
-#[cfg(any(target_os = "macos", check_macos))]
+#[cfg(target_os = "macos")]
 pub(crate) mod macos_native {
     use std::sync::{Arc, Mutex};
 
@@ -298,7 +298,7 @@ pub(crate) mod macos_native {
 /// bytes the OS player plays), and WinRT `SpeechRecognizer` continuous
 /// sessions for dictation. Every failure names its reason; nothing here
 ///pretends an engine answered when it did not.
-#[cfg(any(target_os = "windows", check_windows))]
+#[cfg(target_os = "windows")]
 pub(crate) mod windows_native {
     use std::sync::{Arc, Mutex};
 
@@ -623,7 +623,7 @@ impl GrammarEngine for AppGrammarEngine {
 /// (`checkString:options:` + `guessesForWord:`); Windows: `ISpellChecker` via COM
 /// (`SpellCheck`/`Suggest`); web has no canvas spellcheck. None are linked yet, so
 /// this returns nothing rather than borrowing another engine's answers.
-fn native_check_document(doc: &Document) -> Vec<TextDiagnostic> {
+fn native_check_document(_doc: &Document) -> Vec<TextDiagnostic> {
     #[cfg(target_os = "macos")]
     return macos_native::check_document(doc);
     #[cfg(target_os = "windows")]
@@ -814,10 +814,10 @@ impl TtsEngine for OsTts {
                     Err(error) => last_error = Some(error),
                 }
             }
-            return Err(LanguageError::Unavailable(format!(
+            Err(LanguageError::Unavailable(format!(
                 "No speech program found (install speech-dispatcher or espeak-ng): {}",
                 last_error.map_or_else(|| "unknown".to_string(), |e| e.to_string())
-            )));
+            )))
         }
         #[cfg(target_family = "wasm")]
         {
@@ -1565,14 +1565,14 @@ mod tests {
     }
 
     #[test]
-    fn pack_states_read_the_vault() {
-        let dir = tempfile::tempdir().expect("temp vault");
-        let vault = Vault::open(dir.path()).expect("vault opens");
+    fn pack_states_read_the_vault() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
         assert!(pack_states(Some(&vault)).iter().all(|s| *s == ModelPackState::NotInstalled));
         for file in everyword_core::model_pack_spec(ModelPackId::Grammar).files {
             let path = vault.model_pack_path(ModelPackId::Grammar, file.path);
-            std::fs::create_dir_all(path.parent().expect("pack dir")).expect("pack dir creates");
-            std::fs::File::create(&path).expect("pack file creates").set_len(file.size).expect("pack file sizes");
+            std::fs::create_dir_all(path.parent().ok_or("pack dir")?)?;
+            std::fs::File::create(&path)?.set_len(file.size)?;
         }
         let states = pack_states(Some(&vault));
         assert_eq!(states[0], ModelPackState::Ready);
@@ -1581,6 +1581,7 @@ mod tests {
             transition_model_pack(states[0].clone(), ModelPackEvent::Removed),
             ModelPackState::NotInstalled
         );
+        Ok(())
     }
 
     #[test]
