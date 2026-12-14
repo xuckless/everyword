@@ -1190,6 +1190,102 @@ fn toc_renders_entries_and_click_jumps(cx: &mut TestAppContext) {
     shell.read_with(vcx, |s, _| assert_eq!(s.caret().block_idx, 2, "second line jumps to Beta"));
 }
 
+/// Writing assistance wired live: diagnostics appear on open, a one-click fix in the
+/// inspector applies the suggestion through the mutation path, typing a new
+/// misspelling re-checks at once, and "Learn" teaches the checker the word.
+#[parallax::gpui::test]
+fn writing_diagnostics_fix_and_learn_live(cx: &mut TestAppContext) {
+    let mut doc = Document::new("writing", "Writing", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "Teh cat sat.");
+    let (shell, vcx) = setup_editor(cx, doc);
+    vcx.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.use_rules_engine_for_test(cx);
+            s.format_tab = FormatTab::More;
+        })
+    });
+    // The Writing disclosure starts folded (count in its header); expand it.
+    let at = a11y_center(vcx, "Writing");
+    vcx.simulate_click(at, Modifiers::none());
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.diagnostics().len(),
+            1,
+            "the misspelling is flagged on open"
+        );
+        assert_eq!(
+            s.diagnostics()[0].kind,
+            everyword_core::DiagnosticKind::Spell
+        );
+        assert_eq!(
+            s.diagnostics()[0].suggestions.first().map(String::as_str),
+            Some("The")
+        );
+    });
+
+    let at = a11y_center(vcx, "Spelling: Possible spelling mistake. Fix with The");
+    vcx.simulate_click(at, Modifiers::none());
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.document().blocks[0].plain_text(),
+            "The cat sat.",
+            "the fix was applied"
+        );
+        assert!(
+            s.diagnostics().is_empty(),
+            "re-check after the fix is clean"
+        );
+    });
+
+    // Typing a fresh misspelling re-checks live through the edit path. Clicking the
+    // paper row refocuses the document (the inspector button held focus) and parks
+    // the caret at the line's end.
+    let row = shell.read_with(vcx, |s, _| s.doc_layout().rows[0].row_bounds);
+    vcx.simulate_click(
+        point(row.right() - px(2.), row.origin.y + px(4.)),
+        Modifiers::none(),
+    );
+    vcx.simulate_input(" teh runs.");
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.diagnostics().len(),
+            2,
+            "spelling + sentence capital, flagged without reopening: {:?}",
+            s.diagnostics()
+        );
+    });
+
+    // "Learn" teaches the checker the word; the text is left alone and only the
+    // grammar finding remains, whose one-click fix capitalizes the sentence.
+    let at = a11y_center(vcx, "Add “teh” to your dictionary");
+    vcx.simulate_click(at, Modifiers::none());
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.document().blocks[0].plain_text(),
+            "The cat sat. teh runs."
+        );
+        assert_eq!(
+            s.diagnostics().len(),
+            1,
+            "a learned word is no longer flagged: {:?}",
+            s.diagnostics()
+        );
+        assert_eq!(
+            s.diagnostics()[0].kind,
+            everyword_core::DiagnosticKind::Grammar
+        );
+    });
+    let at = a11y_center(vcx, "Grammar: Capitalize the first letter. Fix with T");
+    vcx.simulate_click(at, Modifiers::none());
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.document().blocks[0].plain_text(),
+            "The cat sat. Teh runs."
+        );
+        assert!(s.diagnostics().is_empty(), "clean after both fixes");
+    });
+}
+
 const fn build_png_1x1() -> [u8; 70] {
     // Placeholder replaced below by a real encoder-free literal where possible.
     let mut out = [0u8; 70];

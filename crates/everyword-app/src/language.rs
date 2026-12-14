@@ -17,6 +17,7 @@ use everyword_core::{
     ModelPackState, Platform, RuleGrammarEngine, SttEngine, TextDiagnostic, TtsEngine, native_support,
 };
 use everyword_store::Vault;
+use parallax::gpui::Window;
 
 /// Which grammar engine the editor runs. One value, never scattered booleans.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -244,6 +245,263 @@ impl SttEngine for OsStt {
 /// tokens; this only chooses which row.)
 pub const fn squiggle_is_spelling(kind: DiagnosticKind) -> bool {
     matches!(kind, DiagnosticKind::Spell)
+}
+
+fn pack_index(id: ModelPackId) -> usize {
+    ModelPackId::ALL.iter().position(|p| *p == id).unwrap_or(0)
+}
+
+impl crate::EditorShell {
+    /// Recomputes the squiggles from the selected backend. Called from the single
+    /// mutation path (`EditorShell::edit`), after undo/redo, and once at open.
+    pub(crate) fn refresh_diagnostics(&mut self) {
+        let engine = match self.grammar_backend {
+            GrammarBackend::Rules => {
+                AppGrammarEngine::Rules(RuleGrammarEngine::new(self.user_words.iter().cloned()))
+            }
+            GrammarBackend::Native => AppGrammarEngine::Native,
+            GrammarBackend::Onnx => AppGrammarEngine::Onnx {
+                pack_ready: matches!(
+                    self.model_packs[pack_index(ModelPackId::Grammar)],
+                    ModelPackState::Ready
+                ),
+            },
+        };
+        self.diagnostics = engine.check_document(&self.document).into();
+    }
+
+    pub(crate) fn set_grammar_backend(
+        &mut self,
+        backend: GrammarBackend,
+        cx: &mut parallax::gpui::Context<Self>,
+    ) {
+        self.grammar_backend = backend;
+        if matches!(backend, GrammarBackend::Onnx)
+            && !matches!(
+                self.model_packs[pack_index(ModelPackId::Grammar)],
+                ModelPackState::Ready
+            )
+        {
+            self.note(
+                "The grammar pack is not installed yet — Built-in rules keep checking meanwhile",
+                cx,
+            );
+        }
+        self.refresh_diagnostics();
+        cx.notify();
+    }
+
+    /// Applies diagnostic `ix`'s first suggestion through the single mutation path.
+    pub(crate) fn apply_diagnostic_fix(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut parallax::gpui::Context<Self>,
+    ) {
+        let Some(diagnostic) = self.diagnostics.get(ix).cloned() else {
+            return;
+        };
+        let caret = self.edit(everyword_core::EditGroup::Discrete, cx, |doc| {
+            everyword_core::apply_diagnostic(doc, &diagnostic)
+        });
+        if let Some(caret) = caret {
+            self.set_caret(caret, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Teaches the checker a word: persists it in the vault dictionary and re-checks.
+    pub(crate) fn learn_diagnostic_word(
+        &mut self,
+        ix: usize,
+        cx: &mut parallax::gpui::Context<Self>,
+    ) {
+        let Some(diagnostic) = self.diagnostics.get(ix) else {
+            return;
+        };
+        let word = diagnostic.flagged_text(&self.document);
+        if word.is_empty()
+            || self
+                .user_words
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(&word))
+        {
+            return;
+        }
+        self.user_words.push(word.clone());
+        self.user_words.sort();
+        if let Some(vault) = &self.vault {
+            let _ = vault.save_user_words(&self.user_words);
+        }
+        self.refresh_diagnostics();
+        self.note(format!("“{word}” added to your dictionary"), cx);
+    }
+
+    /// Installs (or starts installing) one ONNX pack. There is no bundled fetcher and
+    /// no model URL is invented: the pack folder is created and the lifecycle lands in
+    /// `Failed` with the exact destination, ready for a real download to fill.
+    pub(crate) fn install_model_pack(
+        &mut self,
+        id: ModelPackId,
+        cx: &mut parallax::gpui::Context<Self>,
+    ) {
+        let ix = pack_index(id);
+        let Some(vault) = self.vault.clone() else {
+            self.model_packs[ix] = everyword_core::transition_model_pack(
+                std::mem::take(&mut self.model_packs[ix]),
+                everyword_core::ModelPackEvent::MarkedUnavailable {
+                    reason: "No local storage in this build".to_string(),
+                },
+            );
+            self.note(
+                "Model packs need a local vault, which this build does not have",
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        let spec = everyword_core::model_pack_spec(id);
+        let started = everyword_core::transition_model_pack(
+            std::mem::take(&mut self.model_packs[ix]),
+            everyword_core::ModelPackEvent::DownloadStarted,
+        );
+        let result = vault
+            .ensure_model_pack_dir(id)
+            .map(|dir| dir.join(spec.file_name));
+        self.model_packs[ix] = match result {
+            Ok(destination) => {
+                let reason = format!(
+                    "Place {} ({} MB) in {}",
+                    spec.file_name,
+                    spec.size_mb,
+                    destination.display()
+                );
+                self.note(
+                    format!(
+                        "Save the {} pack file to {}",
+                        spec.label,
+                        destination.display()
+                    ),
+                    cx,
+                );
+                everyword_core::transition_model_pack(
+                    started,
+                    everyword_core::ModelPackEvent::DownloadFailed { reason },
+                )
+            }
+            Err(error) => {
+                self.note(format!("Could not create the model folder: {error}"), cx);
+                everyword_core::transition_model_pack(
+                    started,
+                    everyword_core::ModelPackEvent::DownloadFailed {
+                        reason: error.to_string(),
+                    },
+                )
+            }
+        };
+        cx.notify();
+    }
+
+    /// Read aloud: the selection when there is one, else the caret's block. The OS
+    /// voice runs in the shell (`OsTts`); an unavailable voice becomes a `Failed`
+    /// speech state with the reason shown, never a silent no-op.
+    pub(crate) fn toggle_read_aloud(&mut self, cx: &mut parallax::gpui::Context<Self>) {
+        use everyword_core::{SpeechEvent, SpeechState, TtsEngine as _};
+        if matches!(self.speech_state, SpeechState::Speaking { .. }) {
+            self.tts.stop();
+            self.speech_state = everyword_core::transition_speech(
+                std::mem::take(&mut self.speech_state),
+                SpeechEvent::Stopped,
+            );
+            self.note("Stopped reading aloud", cx);
+            cx.notify();
+            return;
+        }
+        let (start, end) = self.ordered_selection();
+        let (text, range) = if start < end && start.block_idx == end.block_idx {
+            (self.document.extract_doc_range(start, end), (start, end))
+        } else {
+            let idx = self.sel_head.block_idx;
+            let cell = self.sel_head.cell_idx;
+            let text = self
+                .document
+                .blocks
+                .get(idx)
+                .map_or_else(String::new, |b| b.cell_text(cell));
+            let range = (
+                everyword_core::DocPos::cell(idx, cell, 0),
+                everyword_core::DocPos::cell(idx, cell, text.len()),
+            );
+            (text, range)
+        };
+        let (range_start, range_end) = range;
+        match self.tts.speak(&text) {
+            Ok(()) => {
+                self.speech_state = everyword_core::transition_speech(
+                    std::mem::take(&mut self.speech_state),
+                    SpeechEvent::SpeakStarted {
+                        start: range_start,
+                        end: range_end,
+                    },
+                );
+                self.note(
+                    if text.is_empty() {
+                        "Nothing to read aloud here"
+                    } else {
+                        "Reading aloud…"
+                    },
+                    cx,
+                );
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                self.speech_state = everyword_core::transition_speech(
+                    std::mem::take(&mut self.speech_state),
+                    SpeechEvent::Failed {
+                        reason: reason.clone(),
+                    },
+                );
+                self.note(reason, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Dictation on/off. Until a recognizer is linked this lands in `Failed` with the
+    /// adapter's reason; the transition still runs through the one speech machine.
+    pub(crate) fn toggle_dictation(&mut self, cx: &mut parallax::gpui::Context<Self>) {
+        use everyword_core::{SpeechEvent, SpeechState, SttEngine as _};
+        if matches!(self.speech_state, SpeechState::Listening { .. }) {
+            self.stt.stop();
+            self.speech_state = everyword_core::transition_speech(
+                std::mem::take(&mut self.speech_state),
+                SpeechEvent::Stopped,
+            );
+            self.note("Dictation stopped", cx);
+            cx.notify();
+            return;
+        }
+        match self.stt.start_listening() {
+            Ok(()) => {
+                self.speech_state = everyword_core::transition_speech(
+                    std::mem::take(&mut self.speech_state),
+                    SpeechEvent::ListenStarted,
+                );
+                self.note("Listening…", cx);
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                self.speech_state = everyword_core::transition_speech(
+                    std::mem::take(&mut self.speech_state),
+                    SpeechEvent::Failed {
+                        reason: reason.clone(),
+                    },
+                );
+                self.note(reason, cx);
+            }
+        }
+        cx.notify();
+    }
 }
 
 #[cfg(test)]

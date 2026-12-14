@@ -58,6 +58,10 @@ impl ChromeColors {
     pub const PAPER_WELL: u32 = 0xf3f3ef;
     /// Table grid, rules, accent bars.
     pub const PAPER_RULE: u32 = 0xe0e0da;
+    /// Spelling squiggle on paper (readable at 1px on the warm sheet).
+    pub const PAPER_SPELL: u32 = 0xb4232f;
+    /// Grammar squiggle on paper.
+    pub const PAPER_GRAMMAR: u32 = 0x2563eb;
     /// Every figure placeholder stroke.
     pub const GHOST: u32 = 0x9a9ba5;
 }

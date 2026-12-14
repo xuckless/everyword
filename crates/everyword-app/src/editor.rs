@@ -737,6 +737,10 @@ pub struct DocumentCanvas {
     pub caret_color: Hsla,
     /// Find & Replace matches in reading order, and the selected one.
     pub find_matches: (Rc<[everyword_core::FindMatch]>, Option<usize>),
+    /// Writing diagnostics: red spelling squiggles, blue grammar squiggles.
+    pub diagnostics: Rc<[everyword_core::TextDiagnostic]>,
+    /// The range currently being read aloud (karaoke highlight), when speaking.
+    pub speaking_range: Option<(DocPos, DocPos)>,
 }
 
 /// A retained GPUI paint boundary for the paper, independent of the surrounding controls.
@@ -762,6 +766,8 @@ impl DocumentCanvas {
             && self.selection_color == other.selection_color && self.caret_color == other.caret_color
             && Rc::ptr_eq(&self.find_matches.0, &other.find_matches.0)
             && self.find_matches.1 == other.find_matches.1
+            && Rc::ptr_eq(&self.diagnostics, &other.diagnostics)
+            && self.speaking_range == other.speaking_range
     }
 }
 
@@ -1063,6 +1069,20 @@ impl Element for DocumentCanvas {
                     self.selection_color,
                     window,
                 );
+            }
+            // Writing diagnostics: a wavy squiggle under each flagged range on this row.
+            for diagnostic in self.diagnostics.iter().filter(|d| d.start.block_idx == row.block_idx) {
+                let color: Hsla = rgb(if crate::language::squiggle_is_spelling(diagnostic.kind) {
+                    ChromeColors::PAPER_SPELL
+                } else {
+                    ChromeColors::PAPER_GRAMMAR
+                })
+                .into();
+                paint_row_squiggle(row, diagnostic.start, diagnostic.end, color, window);
+            }
+            // Read-aloud karaoke: the range the OS voice is currently speaking.
+            if let Some((start, end)) = self.speaking_range {
+                paint_row_selection(row, start, end, violet.opacity(0.22), window);
             }
 
             match &row.kind {
@@ -2495,6 +2515,117 @@ fn append_styled_runs_for_slice(
             }
         }
         cursor = run_end;
+    }
+}
+
+/// One zigzag squiggle segment from `x1` to `x2` at baseline `y` (3px teeth, alternating).
+fn paint_squiggle_segment(x1: Pixels, x2: Pixels, y: Pixels, color: Hsla, window: &mut Window) {
+    let mut x = x1;
+    let mut tooth = 0u32;
+    while x < x2 {
+        let w = px(3.).min(x2 - x);
+        let dy = if tooth % 2 == 0 { px(0.) } else { px(1.5) };
+        window.paint_quad(fill(Bounds::new(point(x, y + dy), size(w, px(1.2))), color));
+        x += w;
+        tooth += 1;
+    }
+}
+
+/// The squiggle under a diagnostic range on one row: same geometry as the selection
+/// highlight, painted as teeth along the baseline instead of a filled quad.
+fn paint_row_squiggle(
+    row: &VisualRow,
+    start: DocPos,
+    end: DocPos,
+    color: Hsla,
+    window: &mut Window,
+) {
+    match &row.kind {
+        VisualRowKind::Text {
+            text_origin,
+            text_width,
+            align,
+            text_start,
+            text_len,
+            shaped,
+            justified,
+            ..
+        } => {
+            let row_s = *text_start;
+            let row_e = *text_start + *text_len;
+            let s_off = if row.block_idx == start.block_idx {
+                start.offset
+            } else {
+                0
+            };
+            let e_off = if row.block_idx == end.block_idx {
+                end.offset
+            } else {
+                usize::MAX
+            };
+            if e_off <= row_s || s_off >= row_e {
+                return;
+            }
+            let local_s = s_off.saturating_sub(row_s).min(*text_len);
+            let local_e = e_off.saturating_sub(row_s).min(*text_len);
+            let (x1, x2) = if let Some(j) = justified {
+                (
+                    text_origin.x + j.x_for_local(shaped, local_s),
+                    text_origin.x + j.x_for_local(shaped, local_e),
+                )
+            } else {
+                let draw_x = aligned_x(text_origin.x, *text_width, shaped.width, *align);
+                (
+                    draw_x + shaped.x_for_index(local_s),
+                    draw_x + shaped.x_for_index(local_e),
+                )
+            };
+            paint_squiggle_segment(
+                x1,
+                x2,
+                text_origin.y + row.line_height * 0.82,
+                color,
+                window,
+            );
+        }
+        VisualRowKind::TableRow { cols, .. } => {
+            for cell in cols {
+                let ls = if start.block_idx == row.block_idx && start.cell_idx == cell.cell_idx {
+                    start.offset.min(cell.text_len)
+                } else if start.block_idx == row.block_idx && start.cell_idx > cell.cell_idx {
+                    continue;
+                } else if start.block_idx < row.block_idx {
+                    0
+                } else {
+                    continue;
+                };
+                let le = if end.block_idx == row.block_idx && end.cell_idx == cell.cell_idx {
+                    end.offset.min(cell.text_len)
+                } else if end.block_idx == row.block_idx && end.cell_idx < cell.cell_idx {
+                    continue;
+                } else if end.block_idx > row.block_idx {
+                    cell.text_len
+                } else {
+                    continue;
+                };
+                for (i, line) in cell.lines.iter().enumerate() {
+                    let span = cell.line_span(i);
+                    let (a, b) = (ls.max(span.start), le.min(span.end));
+                    if a < b {
+                        let x1 = line.origin.x + line.shaped.x_for_index(a - line.start);
+                        let x2 = line.origin.x + line.shaped.x_for_index(b - line.start);
+                        paint_squiggle_segment(
+                            x1,
+                            x2,
+                            line.origin.y + cell.line_height * 0.82,
+                            color,
+                            window,
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 
