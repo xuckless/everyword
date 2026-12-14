@@ -224,6 +224,15 @@ impl ModelPackId {
             Self::Dictation => Capability::SpeechToText,
         }
     }
+
+    /// The pack's directory name under the vault's `models/` area.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Grammar => "grammar",
+            Self::Voice => "voice",
+            Self::Dictation => "dictation",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
