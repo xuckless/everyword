@@ -31,16 +31,16 @@ const QUIT_COOLDOWN: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct AppActions {
     flow: FileFlow,
-    flow_since: Option<std::time::Instant>,
-    new_window_at: Option<std::time::Instant>,
-    quit_at: Option<std::time::Instant>,
-    reveal_at: Option<std::time::Instant>,
+    flow_since: Option<Instant>,
+    new_window_at: Option<Instant>,
+    quit_at: Option<Instant>,
+    reveal_at: Option<Instant>,
 }
 
 impl parallax::gpui::Global for AppActions {}
 
 /// Whether a flow may start: no other live flow is pending. Pure, so the expiry is testable.
-fn flow_accepts(pending: FileFlow, since: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+fn flow_accepts(pending: FileFlow, since: Option<Instant>, now: Instant) -> bool {
     pending == FileFlow::Idle || since.is_none_or(|at| now.duration_since(at) >= FLOW_STALE)
 }
 
@@ -62,7 +62,7 @@ fn end_flow(cx: &mut App) {
 }
 
 /// A cooldown keyed on the test-aware executor clock: whether an action may run now.
-fn cooldown_elapsed(last: Option<std::time::Instant>, now: std::time::Instant, wait: Duration) -> bool {
+fn cooldown_elapsed(last: Option<Instant>, now: Instant, wait: Duration) -> bool {
     last.is_none_or(|at| now.duration_since(at) >= wait)
 }
 
@@ -563,7 +563,7 @@ mod tests {
     /// of locking every file command forever.
     #[test]
     fn one_file_flow_at_a_time_with_expiry() {
-        use std::time::Instant;
+        use crate::Instant;
         let now = Instant::now();
         // (name, pending flow, pending since, may start a new flow?)
         let cases = [

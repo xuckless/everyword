@@ -19,6 +19,64 @@ use everyword_core::{
 use everyword_store::Vault;
 use parallax::gpui::Window;
 
+/// The browser's own speech engines (the web row of the native matrix):
+/// `speechSynthesis` for voices, `SpeechRecognition` for dictation, with the
+/// final transcript handed back on request.
+#[cfg(target_family = "wasm")]
+mod web_speech {
+    use wasm_bindgen::prelude::*;
+    #[wasm_bindgen(inline_js = r#"
+        export function ewSpeak(text) {
+            if (!('speechSynthesis' in window)) return false;
+            window.speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+            return true;
+        }
+        export function ewSpeakCancel() { if ('speechSynthesis' in window) window.speechSynthesis.cancel(); }
+        export function ewSpeaking() { return 'speechSynthesis' in window && window.speechSynthesis.speaking; }
+        export function ewRecAvailable() { return !!(window.SpeechRecognition || window.webkitSpeechRecognition); }
+        export function ewRecStart() {
+            const Ctor = window.SpeechRecognition || window.webkitSpeechRecognition;
+            if (!Ctor) return false;
+            window.__ewRec = new Ctor();
+            window.__ewRec.lang = 'en-US';
+            window.__ewRec.interimResults = false;
+            window.__ewRec.continuous = true;
+            window.__ewTranscript = '';
+            window.__ewRec.onresult = (event) => {
+                let text = '';
+                for (let i = event.resultIndex; i < event.results.length; i++) {
+                    if (event.results[i].isFinal) text += event.results[i][0].transcript;
+                }
+                if (text) window.__ewTranscript = (window.__ewTranscript + ' ' + text).trim();
+            };
+            window.__ewRec.onerror = () => { window.__ewRecActive = false; };
+            window.__ewRec.onend = () => { window.__ewRecActive = false; };
+            try { window.__ewRec.start(); window.__ewRecActive = true; return true; } catch (e) { return false; }
+        }
+        export function ewRecStop() { if (window.__ewRec) { try { window.__ewRec.stop(); } catch (e) {} } window.__ewRecActive = false; }
+        export function ewRecActive() { return !!window.__ewRecActive; }
+        export function ewTakeTranscript() { const t = window.__ewTranscript || ''; window.__ewTranscript = ''; return t; }
+    "#)]
+    extern "C" {
+        #[wasm_bindgen(js_name = ewSpeak)]
+        pub fn speak(text: &str) -> bool;
+        #[wasm_bindgen(js_name = ewSpeakCancel)]
+        pub fn cancel();
+        #[wasm_bindgen(js_name = ewSpeaking)]
+        pub fn speaking() -> bool;
+        #[wasm_bindgen(js_name = ewRecAvailable)]
+        pub fn recognition_available() -> bool;
+        #[wasm_bindgen(js_name = ewRecStart)]
+        pub fn recognition_start() -> bool;
+        #[wasm_bindgen(js_name = ewRecStop)]
+        pub fn recognition_stop();
+        #[wasm_bindgen(js_name = ewRecActive)]
+        pub fn recognition_active() -> bool;
+        #[wasm_bindgen(js_name = ewTakeTranscript)]
+        pub fn take_transcript() -> String;
+    }
+}
+
 /// Which grammar engine the editor runs. One value, never scattered booleans.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GrammarBackend {
@@ -269,7 +327,17 @@ impl TtsEngine for OsTts {
                 last_error.map_or_else(|| "unknown".to_string(), |e| e.to_string())
             )));
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_family = "wasm")]
+        {
+            return if web_speech::speak(text) {
+                Ok(())
+            } else {
+                Err(LanguageError::Unavailable(
+                    "This browser has no speech synthesis (Web Speech API unavailable)".to_string(),
+                ))
+            };
+        }
+        #[cfg(not(any(target_os = "linux", target_family = "wasm")))]
         {
             let _ = text;
             Err(LanguageError::Unavailable(
@@ -279,6 +347,8 @@ impl TtsEngine for OsTts {
     }
 
     fn stop(&mut self) {
+        #[cfg(target_family = "wasm")]
+        web_speech::cancel();
         if let Some(mut child) = self.take_child() {
             let _ = child.kill();
             let _ = child.wait();
@@ -286,6 +356,10 @@ impl TtsEngine for OsTts {
     }
 
     fn is_speaking(&self) -> bool {
+        #[cfg(target_family = "wasm")]
+        if web_speech::speaking() {
+            return true;
+        }
         let Ok(mut slot) = self.child.lock() else { return false };
         match slot.as_mut().and_then(|child| child.try_wait().ok().flatten().map(|_| ())) {
             Some(()) => false,
@@ -373,6 +447,17 @@ impl SttEngine for OsStt {
     }
 
     fn start_listening(&mut self) -> Result<(), LanguageError> {
+        #[cfg(target_family = "wasm")]
+        {
+            return if web_speech::recognition_available() && web_speech::recognition_start() {
+                Ok(())
+            } else {
+                Err(LanguageError::Unavailable(
+                    "This browser has no speech recognition (Web Speech API unavailable)".to_string(),
+                ))
+            };
+        }
+        #[cfg(not(target_family = "wasm"))]
         if self.moonshine.is_none() {
             return Err(LanguageError::Unavailable(
                 "Dictation needs the offline dictation pack (or a linked system recognizer)".to_string(),
@@ -402,6 +487,8 @@ impl SttEngine for OsStt {
     }
 
     fn stop(&mut self) {
+        #[cfg(target_family = "wasm")]
+        web_speech::recognition_stop();
         if let Ok(mut slot) = self.child.lock()
             && let Some(mut child) = slot.take()
         {
@@ -411,11 +498,25 @@ impl SttEngine for OsStt {
     }
 
     fn is_listening(&self) -> bool {
+        #[cfg(target_family = "wasm")]
+        if web_speech::recognition_active() {
+            return true;
+        }
         let Ok(mut slot) = self.child.lock() else { return false };
         match slot.as_mut().and_then(|child| child.try_wait().ok().flatten().map(|_| ())) {
             Some(()) => false,
             None => slot.is_some(),
         }
+    }
+
+    fn take_transcript(&mut self) -> Option<String> {
+        #[cfg(target_family = "wasm")]
+        {
+            let text = web_speech::take_transcript();
+            return (!text.trim().is_empty()).then_some(text);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        None
     }
 }
 

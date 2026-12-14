@@ -1765,6 +1765,7 @@ dependencies = [
  "ureq",
  "uuid",
  "wasm-bindgen",
+ "web-time",
 ]
 
 [[package]]

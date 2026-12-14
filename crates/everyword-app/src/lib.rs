@@ -19,6 +19,13 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
+/// The monotonic clock GPUI's executor reports: `std` time on native targets,
+/// `web-time` in the browser (where std time cannot measure).
+#[cfg(target_family = "wasm")]
+pub(crate) type Instant = web_time::Instant;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) type Instant = std::time::Instant;
+
 use everyword_core::{
     Block, BlockKind, CharacterStyle, ChecklistBlock, ChecklistItem, CodeBlock, DeleteUnit, DocPos, Document, EditGroup, EditHistory,
     ExportFormat, FindOptions, FitOutcome, FontWeight, FormatFlag, ImageBlock, ImageStagingEvent, ImageStagingState,
@@ -458,11 +465,11 @@ pub struct EditorShell {
     /// When the current dirty run began: autosave debounces 600ms from the last edit but never
     /// waits past 3s from here, so continuous typing still reaches disk (and a crash inside a
     /// long typing burst loses seconds, not minutes).
-    dirty_since: Option<std::time::Instant>,
+    dirty_since: Option<Instant>,
     /// When the crash journal was last written. The journal duplicates the whole document
     /// (imported image bytes included), so writing it on every keystroke serializes megabytes
     /// and fsyncs per character; a 250 ms cadence bounds a crash loss to that window instead.
-    last_journal: Option<std::time::Instant>,
+    last_journal: Option<Instant>,
     /// A failed-save retry timer is already pending, so failures don't stack timers.
     save_retry_pending: bool,
     /// The vault exists on this platform but failed to open (as opposed to the web's
@@ -470,9 +477,9 @@ pub struct EditorShell {
     vault_failed_open: bool,
     close_warned_without_vault: bool,
     /// The last snapshot save, so a burst of clicks writes one version instead of ten.
-    last_snapshot: Option<std::time::Instant>,
+    last_snapshot: Option<Instant>,
     /// The last custom style created, so a mashed button does not litter ten styles.
-    last_style_created: Option<std::time::Instant>,
+    last_style_created: Option<Instant>,
     pub(crate) saved_style_sets: Vec<String>,
     pub(crate) status_note: Option<String>,
     /// The timer that clears the transient HUD note (a newer note replaces it).
@@ -3383,7 +3390,7 @@ impl EditorShell {
     }
 
     pub(crate) fn mark_dirty(&mut self, cx: &mut Context<Self>) {
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         // Crash-recovery journal: the pre-autosave edits, written atomically at most every 250 ms
         // so a crash inside the 600 ms debounce still recovers nearly everything without
         // serializing and fsyncing the whole document on every keystroke. Cleared by the next
@@ -3460,10 +3467,10 @@ impl EditorShell {
             return;
         }
         let deadline = self.dirty_since.map(|since| since + Duration::from_secs(30));
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             return;
         }
-        self.dirty_since.get_or_insert_with(std::time::Instant::now);
+        self.dirty_since.get_or_insert_with(Instant::now);
         self.save_retry_pending = true;
         let timer = cx.background_executor().timer(Duration::from_secs(2));
         self.autosave = Some(cx.spawn(async move |this, cx| {
@@ -3612,7 +3619,7 @@ impl EditorShell {
             ),
         };
         if failed {
-            self.dirty_since.get_or_insert_with(std::time::Instant::now);
+            self.dirty_since.get_or_insert_with(Instant::now);
             self.schedule_save_retry(cx);
         }
         cx.notify();

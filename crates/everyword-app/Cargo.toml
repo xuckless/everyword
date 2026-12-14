@@ -31,6 +31,7 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 # The web's entry point (`start` in lib.rs) is wasm-bindgen's: Parallax has no macro for it.
 [target.'cfg(target_family = "wasm")'.dependencies]
 wasm-bindgen = "0.2"
+web-time = "1"
 
 [dev-dependencies]
 tempfile = "3"
