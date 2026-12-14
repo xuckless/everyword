@@ -29,6 +29,7 @@ A strictly-typed, local-first document editor built with Rust and `xuckless/para
 
 ## Phase 2 — Custom Style Studio & Templates
 - [x] Full Apple Pages-style right Inspector for editing any preset or custom style live (typography, spacing, numbering, borders, accent bars, next-block flow).
+- [x] Page setup in the Document panel: US Letter/A4 in portrait or landscape, with per-document top/bottom/side margins.
 - [x] "Create Style from Selection" & live style application workflows.
 - [x] Global **Style Sets** and **Document Templates** stored in the local vault (*Assignment Q&A*, *Technical Spec*, *Essay*, *Meeting Notes*).
 - [x] Live auto-numbering recomputation across sections (including scoped/resetting counters under `Heading 1`).
@@ -38,14 +39,14 @@ A strictly-typed, local-first document editor built with Rust and `xuckless/para
 - [x] Crash-recovery journal for edits made inside the auto-save debounce window (atomic journal write on every edit, cleared by the next good save; a newer journal wins on reopen).
 - [x] Persistent undo/redo log that survives closing and reopening `everyword` (serialized `EditHistory` in the vault, saved with each flush).
 - [x] Named snapshots & visual version history timeline per document (Document panel ▸ Version history: save/restore, newest first).
-- [x] Vault document browser (search, tags, recent documents, folders) in the Document panel; tags are stored on the document and editable there.
+- [x] Vault document browser (search over title/id/tags/folder, recent documents) in the Document panel; tags and the folder are stored on the document and editable there, and an already-open document is not opened twice.
 - [x] Single-file `.ewd.json` export and open-a-copy import (images are drawn figures today; a bundle with image assets comes with real image import).
 
 ## Phase 4 — In-House Rich Blocks & Predictable Media
 - [x] **Code Block** (in-house): language tag, monospace theme, line numbers, syntax highlighting, Tab inserts spaces, paste keeps one block.
 - [x] Code block copy button (inspector) and per-language highlighting: a declarative per-language table (rust, python, js/ts, java, c/c++, go, verilog, sql, lua, shell) replaces the shared keyword list.
 - [x] **Predictable Image Placement**: Image Staging & Sizing panel (resize, lock aspect ratio, alignment, caption) with an explicit `NotEnoughSpace` warning and "Shrink to fit".
-- [x] Image staging: crop (staging sheet disclosure + inspector sliders, fit math uses the cropped size), "Move to next page" (`page_break_before`, set by the staging overflow path or the inspector toggle), and importing real image files (PNG/JPEG/GIF/BMP/WebP sniffed and stored on the block; DOCX export embeds the bytes — the canvas still draws the figure-well placeholder for imported pixels).
+- [x] Image staging: crop (staging sheet disclosure + inspector sliders, fit math uses the cropped size), "Move to next page" (`page_break_before`, set by the staging overflow path or the inspector toggle), and importing real image files (PNG/JPEG/GIF/BMP/WebP sniffed and stored on the block). The canvas paints imported pixels clipped to the crop window (the figure well stands in for built-in drawings); DOCX, HTML and Markdown exports carry the bytes.
 - [x] Tables (header row, Tab traversal, add/remove rows and columns) and callout boxes.
 - [x] Checklists and math/equation blocks as typed `BlockKind` variants (Enter splits/ticks via Ctrl/Cmd+Enter or the inspector; math renders centred).
 
@@ -53,8 +54,8 @@ A strictly-typed, local-first document editor built with Rust and `xuckless/para
 - [x] Plain text, Markdown, and HTML (web page) export from **File ▸ Export**.
 - [x] **PDF**: Paginated PDF export matching 3-column headers/footers (`{page}`/`{total}` resolved per page, manual breaks honoured) and importing text-based PDFs into structured blocks (heading heuristic; skipping OCR for now).
 - **Inlays decision (0.9 audit):** the page area stays a GPUI canvas — there is no editable-text inlay kind, an inlay's pixels cannot be blurred by our docked glass (the canvas runs under it everywhere), Linux inlays need Wayland (X11 keeps the placeholder), and controls inlays are our own widgets on Linux anyway. The one earned inlay is `PdfView` (`parallax-inlay-pdf`) when PDF import/export lands: a read-only source preview beside the typed document. A `WebView` inlay for HTML-export preview is deferred until in-app preview is a requirement (open-in-browser via `parallax-system` covers it meanwhile).
-- [x] **Microsoft Word (`.docx`)**: Import and export `.docx` preserving styles, headings, headers/footers (PAGE/NUMPAGES fields), code blocks, tables, checklists, and embedded images.
-- [x] **Google Docs**: Opening/exporting via the `.docx` and web-page (HTML) routes Docs itself offers (HTML import builds typed blocks; export via Word/HTML above). Drive sync/import workflow is **not** included: it needs Google OAuth credentials this local-first app does not have.
+- [x] **Microsoft Word (`.docx`)**: Import and export `.docx` preserving styles, headings, headers/footers (PAGE/NUMPAGES fields), lists (real `numbering.xml` markers on import), code blocks, tables, checklists, and embedded images.
+- [x] **Google Docs**: Opening/exporting via the `.docx` and web-page (HTML) routes Docs itself offers (HTML import builds typed blocks, including bullet and numbered lists; export via Word/HTML above). Drive sync/import workflow is **not** included: it needs Google OAuth credentials this local-first app does not have.
 - [x] **Apple Pages (`.pages`)**: Best-effort text extraction from IWA/protobuf streams (Snappy-framed chunks decoded, readable strings recovered as Body blocks). Styles, headers/footers, and media are not reconstructed — the format is undocumented and version-shifting.
 - [x] Best-effort **Web** target via `cargo parallax run web`: the app compiles for `wasm32-unknown-unknown` with embedded fonts; the web has no filesystem, so documents live for the session (export to download) instead of a vault.
 - [x] Plugin API revisited (2026-12): **deferred by decision** — in-house typed blocks (code, checklist, math, image) keep proving the core pattern; a formal plugin API stays out until that architecture is stable for a release cycle.
