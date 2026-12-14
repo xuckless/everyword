@@ -19,7 +19,7 @@ use crate::document::{
     InlineRun,
 };
 use crate::image::{ImageDimensions, ImageVisualKind, sniff_image};
-use crate::style::{StyleId, StyleSet, TextAlign};
+use crate::style::{ListKind, StyleId, StyleSet, TextAlign};
 use crate::{CoreError, FormatFlag, TextFormat};
 
 type InteropResult<T> = Result<T, CoreError>;
@@ -1084,6 +1084,9 @@ struct DocxPara {
     mono: bool,
     embeds: Vec<String>,
     page_break_before: bool,
+    /// A Word list item's marker kind and indent level, from `w:numPr` + `numbering.xml`.
+    list: Option<ListKind>,
+    indent: u8,
 }
 
 /// Word writes colours as `RRGGBB` (sometimes `auto`); anything unparseable is left unset.
@@ -1120,7 +1123,70 @@ enum DocxBlock {
     Table(Vec<Vec<String>>),
 }
 
-fn docx_parse_blocks(xml: &str) -> Vec<DocxBlock> {
+/// `word/numbering.xml` → each `numId`'s level-0 marker kind. Word stores the marker format in
+/// an abstract definition referenced by the paragraph's `numId`; both indirections are read here.
+fn docx_list_map(xml: &str) -> BTreeMap<String, ListKind> {
+    let mut abstract_formats: BTreeMap<String, ListKind> = BTreeMap::new();
+    let mut num_abstract: BTreeMap<String, String> = BTreeMap::new();
+    let mut abstract_id: Option<String> = None;
+    let mut at_level_zero = false;
+    let mut num_id: Option<String> = None;
+    for piece in pieces(xml) {
+        match piece {
+            Piece::Open(inside, name) => match name {
+                "abstractNum" => {
+                    abstract_id = attr_value(inside, "w:abstractNumId").or_else(|| attr_value(inside, "abstractNumId"));
+                }
+                "lvl" => {
+                    at_level_zero = attr_value(inside, "w:ilvl")
+                        .or_else(|| attr_value(inside, "ilvl"))
+                        .is_none_or(|level| level == "0");
+                }
+                "numFmt" if at_level_zero => {
+                    if let Some(id) = &abstract_id {
+                        let format = attr_value(inside, "w:val")
+                            .or_else(|| attr_value(inside, "val"))
+                            .unwrap_or_default();
+                        let kind = match format.as_str() {
+                            "bullet" => ListKind::Bullet,
+                            "lowerLetter" | "lowerAlpha" => ListKind::LowerAlpha,
+                            _ => ListKind::Decimal,
+                        };
+                        abstract_formats.insert(id.clone(), kind);
+                    }
+                }
+                "num" => {
+                    num_id = attr_value(inside, "w:numId").or_else(|| attr_value(inside, "numId"));
+                }
+                "abstractNumId" => {
+                    if let (Some(num), Some(abstract_id)) = (
+                        &num_id,
+                        attr_value(inside, "w:val").or_else(|| attr_value(inside, "val")),
+                    ) {
+                        num_abstract.insert(num.clone(), abstract_id);
+                    }
+                }
+                _ => {}
+            },
+            Piece::Close(name) => match name {
+                "abstractNum" => abstract_id = None,
+                "lvl" => at_level_zero = false,
+                "num" => num_id = None,
+                _ => {}
+            },
+            Piece::Text(_) => {}
+        }
+    }
+    num_abstract
+        .into_iter()
+        .map(|(num, abstract_id)| {
+            let kind = abstract_formats.get(&abstract_id).copied().unwrap_or(ListKind::Bullet);
+            (num, kind)
+        })
+        .collect()
+}
+
+fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>) -> Vec<DocxBlock> {
     let mut blocks: Vec<DocxBlock> = Vec::new();
     let mut para: Option<DocxPara> = None;
     let mut run_fmt = TextFormat::default();
@@ -1139,8 +1205,30 @@ fn docx_parse_blocks(xml: &str) -> Vec<DocxBlock> {
                             mono: false,
                             embeds: Vec::new(),
                             page_break_before: false,
+                            list: None,
+                            indent: 0,
                         });
                         run_fmt = TextFormat::default();
+                    }
+                    "numId" => {
+                        if let Some(p) = &mut para {
+                            let id = attr_value(inside, "w:val").or_else(|| attr_value(inside, "val"));
+                            // `numId` 0 removes numbering at this level; otherwise the map names
+                            // the marker kind (an unknown id still reads as a bulleted list).
+                            p.list = match id.as_deref() {
+                                Some("0") | None => None,
+                                Some(id) => Some(lists.get(id).copied().unwrap_or(ListKind::Bullet)),
+                            };
+                        }
+                    }
+                    "ilvl" => {
+                        if let Some(p) = &mut para {
+                            p.indent = attr_value(inside, "w:val")
+                                .or_else(|| attr_value(inside, "val"))
+                                .and_then(|level| level.parse::<u8>().ok())
+                                .unwrap_or(0)
+                                .min(6);
+                        }
                     }
                     "pStyle" => {
                         if let Some(p) = &mut para {
@@ -1334,7 +1422,10 @@ pub fn import_docx(bytes: &[u8], id: impl Into<String>) -> InteropResult<Documen
         }
     };
     let header_footer = HeaderFooter { header: band("word/header1.xml"), footer: band("word/footer1.xml") };
-    let parsed = docx_parse_blocks(&document_xml);
+    let lists = zip_read(&entries, "word/numbering.xml")
+        .map(|bytes| docx_list_map(&String::from_utf8_lossy(bytes)))
+        .unwrap_or_default();
+    let parsed = docx_parse_blocks(&document_xml, &lists);
     let mut doc = Document::new(id.into(), "Imported Document".to_string(), StyleSet::default_presets());
     doc.header_footer = header_footer;
     let mut pending_code: Vec<String> = Vec::new();
@@ -1382,12 +1473,22 @@ pub fn import_docx(bytes: &[u8], id: impl Into<String>) -> InteropResult<Documen
                     continue;
                 }
                 flush(&mut doc, &mut pending_code, &mut pending_checklist);
+                let list = para.list;
+                let indent = para.indent;
                 let _ = doc.push_paragraph(style, "");
                 if let Some(last) = doc.blocks.last_mut()
-                    && let BlockKind::Paragraph { runs, page_break_before, .. } = &mut last.kind
+                    && let BlockKind::Paragraph {
+                        runs,
+                        page_break_before,
+                        list_override,
+                        indent_level,
+                        ..
+                    } = &mut last.kind
                 {
                     *runs = if para.runs.is_empty() { vec![InlineRun::plain("")] } else { para.runs.clone() };
                     *page_break_before = para.page_break_before;
+                    *list_override = list;
+                    *indent_level = indent;
                 }
                 for rid in &para.embeds {
                     if let Some(target) = rels.get(rid) {
@@ -1446,6 +1547,8 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
     let mut table: Option<Vec<Vec<String>>> = None;
     let mut row: Option<Vec<String>> = None;
     let mut cell_text = String::new();
+    // Enclosing `<ul>`/`<ol>` elements, innermost last: an `<li>` takes its marker from the top.
+    let mut lists: Vec<ListKind> = Vec::new();
     let heading_style = |name: &str| match name {
         "h1" => Some("title"),
         "h2" => Some("heading-1"),
@@ -1470,9 +1573,20 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
                         flush_current(&mut current, &mut blocks);
                         current = Some((heading_style(name).unwrap_or("body").to_string(), Vec::new()));
                     }
-                    "p" | "li" | "div" => {
+                    "p" | "div" => {
                         flush_current(&mut current, &mut blocks);
                         current = Some(("body".to_string(), Vec::new()));
+                    }
+                    "ul" => lists.push(ListKind::Bullet),
+                    "ol" => lists.push(ListKind::Decimal),
+                    "li" => {
+                        flush_current(&mut current, &mut blocks);
+                        // A list item's marker survives as a sentinel style until the rebuild.
+                        let style = match lists.last() {
+                            Some(ListKind::Decimal) => "ew-numbered",
+                            _ => "ew-bullet",
+                        };
+                        current = Some((style.to_string(), Vec::new()));
                     }
                     "b" | "strong" => fmt_stack.push(FormatFlag::Bold),
                     "i" | "em" => fmt_stack.push(FormatFlag::Italic),
@@ -1497,6 +1611,10 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
             Piece::Close(name) => {
                 match name {
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre" | "p" | "li" | "div" => {
+                        flush_current(&mut current, &mut blocks);
+                    }
+                    "ul" | "ol" => {
+                        lists.pop();
                         flush_current(&mut current, &mut blocks);
                     }
                     "b" | "strong" => fmt_stack.retain(|f| *f != FormatFlag::Bold),
@@ -1578,11 +1696,20 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
                 BlockKind::Code(CodeBlock { language: "text".to_string(), source: runs_text(runs), show_line_numbers: false }),
             );
         } else {
-            let _ = ordered.push_paragraph(style.clone(), "");
+            let list = match style.as_str() {
+                "ew-bullet" => Some(ListKind::Bullet),
+                "ew-numbered" => Some(ListKind::Decimal),
+                _ => None,
+            };
+            let para_style = if list.is_some() { "body" } else { style.as_str() };
+            let _ = ordered.push_paragraph(para_style, "");
             if let Some(last) = ordered.blocks.last_mut()
-                && let BlockKind::Paragraph { runs: slot, .. } = &mut last.kind
+                && let BlockKind::Paragraph { runs: slot, list_override, .. } = &mut last.kind
             {
                 *slot = if runs.is_empty() { vec![InlineRun::plain("")] } else { runs.clone() };
+                if let Some(kind) = list {
+                    *list_override = Some(kind);
+                }
             }
         }
     }
@@ -1933,7 +2060,8 @@ mod tests {
     #[test]
     fn html_import_builds_typed_blocks() -> Result<(), crate::CoreError> {
         let html = "<h1>Report</h1><p>one <strong>two</strong></p><pre>fn x() {}</pre>\
-                    <ul><li>first</li></ul><table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>";
+                    <ul><li>first</li><li>second</li></ul><ol><li>alpha</li></ol>\
+                    <table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>";
         let doc = import_html(html, "imp")?;
         let kinds: Vec<&str> = doc.blocks.iter().map(|b| match &b.kind {
             BlockKind::Code(_) => "code",
@@ -1948,6 +2076,42 @@ mod tests {
             _ => false,
         });
         assert!(bold);
+        // Google Docs' web-page export uses real list elements: their markers survive as typed lists.
+        let list_of = |text: &str| {
+            doc.blocks
+                .iter()
+                .position(|b| b.plain_text() == text)
+                .map(|idx| doc.effective_list_kind(idx))
+        };
+        assert_eq!(list_of("first"), Some(ListKind::Bullet));
+        assert_eq!(list_of("second"), Some(ListKind::Bullet));
+        assert_eq!(list_of("alpha"), Some(ListKind::Decimal));
+        Ok(())
+    }
+
+    #[test]
+    fn docx_import_reads_word_numbering_into_typed_lists() -> Result<(), crate::CoreError> {
+        let numbering = r#"<?xml version="1.0"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/></w:lvl></w:abstractNum>
+            <w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum>
+            <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+            <w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>
+        </w:numbering>"#;
+        let document = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+            <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>bullet item</w:t></w:r></w:p>
+            <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>numbered item</w:t></w:r></w:p>
+        </w:body></w:document>"#;
+        let bytes = zip_store(&[
+            ("word/document.xml", document.as_bytes()),
+            ("word/numbering.xml", numbering.as_bytes()),
+        ]);
+        let doc = import_docx(&bytes, "imp")?;
+        assert_eq!(doc.effective_list_kind(0), ListKind::Bullet);
+        assert_eq!(doc.effective_list_kind(1), ListKind::Decimal);
+        assert!(
+            matches!(&doc.blocks[1].kind, BlockKind::Paragraph { indent_level: 1, .. }),
+            "a level-1 item keeps its indent"
+        );
         Ok(())
     }
 
