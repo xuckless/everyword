@@ -20,7 +20,7 @@ use std::time::Duration;
 use everyword_core::{
     Block, BlockKind, CharacterStyle, ChecklistBlock, ChecklistItem, CodeBlock, DeleteUnit, DocPos, Document, EditGroup, EditHistory,
     ExportFormat, FindOptions, FitOutcome, FontWeight, FormatFlag, ImageBlock, ImageStagingEvent, ImageStagingState,
-    ImageVisualKind, ListKind, MathBlock, SpaceBudget, StyleDef, StyleId, TableBlock, TemplateKind, TextAlign, TextFormat,
+    ImageVisualKind, ListKind, MathBlock, SpaceBudget, StyleDef, StyleId, TableBlock, TemplateKind, TextAlign, TextFormat, TocBlock,
     check_image_fit, next_char_boundary, next_word_boundary, prev_char_boundary,
     prev_word_boundary, sniff_image, transition_image_staging,
 };
@@ -1784,6 +1784,14 @@ impl EditorShell {
             cx.open_url(&url);
             return;
         }
+        // Clicking a contents line jumps to its heading, like the Navigator outline.
+        if let Some(BlockKind::TableOfContents(toc)) = self.document.blocks.get(pos.block_idx).map(|b| b.kind.clone())
+            && let Some(target) = self.toc_entry_block_at(&toc, pos.offset)
+        {
+            self.set_caret(DocPos::at(target, 0), window, cx);
+            self.caret_reveal = CaretReveal::Pending;
+            return;
+        }
         self.pending_format = None;
         self.preferred_x = None;
 
@@ -2558,6 +2566,10 @@ impl EditorShell {
         self.insert_block_here("body", math, 0, window, cx);
     }
 
+    fn insert_toc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_block_here("body", BlockKind::TableOfContents(Default::default()), 0, window, cx);
+    }
+
     /// Ticks/unticks the checklist item holding the caret (Ctrl/Cmd+Enter and the inspector).
     pub(crate) fn toggle_checklist_at_caret(&mut self, cx: &mut Context<Self>) {
         let head = self.sel_head;
@@ -2988,6 +3000,23 @@ impl EditorShell {
             self.set_caret(caret, window, cx);
             self.caret_reveal = CaretReveal::Pending;
         }
+    }
+
+    /// Which heading a click at `offset` in the derived ToC text lands on: the entry
+    /// whose rendered line contains that byte offset.
+    fn toc_entry_block_at(&self, toc: &TocBlock, offset: usize) -> Option<usize> {
+        let entries = self.document.toc_entries(toc, &|idx| {
+            self.doc_layout.rows.iter().find(|r| r.block_idx == idx).map(|r| r.page_idx)
+        });
+        let mut cursor = 0usize;
+        for entry in &entries {
+            let line_len = entry.line(toc.show_page_numbers).len();
+            if offset < cursor + line_len {
+                return Some(entry.block_idx);
+            }
+            cursor += line_len + 1;
+        }
+        entries.last().map(|e| e.block_idx)
     }
 
     /// The link under the selection start (or caret), for Open/Copy/Remove.
@@ -3778,7 +3807,7 @@ impl Render for Bar {
 type Insert = (&'static str, &'static str, &'static str, IconGlyph, fn(&mut EditorShell, &mut Window, &mut Context<EditorShell>));
 
 /// `.bar-mid`: the bar's insert buttons, in order. The figure sheet's button sits after Table.
-const INSERTS: [Insert; 8] = [
+const INSERTS: [Insert; 9] = [
     ("bar-text", "Text", "Insert paragraph", IconGlyph::Text, |s, w, cx| {
         s.insert_block_here("body", BlockKind::paragraph(""), 0, w, cx)
     }),
@@ -3789,6 +3818,7 @@ const INSERTS: [Insert; 8] = [
     ("bar-checklist", "Checklist", "Insert checklist", IconGlyph::Checklist, |s, w, cx| s.insert_checklist(w, cx)),
     ("bar-math", "Math", "Insert equation", IconGlyph::Math, |s, w, cx| s.insert_math(w, cx)),
     ("bar-break", "Break", "Insert page break", IconGlyph::PageBreak, |s, w, cx| s.insert_page_break(w, cx)),
+    ("bar-toc", "Contents", "Insert table of contents", IconGlyph::Toc, |s, w, cx| s.insert_toc(w, cx)),
 ];
 
 /// An export menu row: its label and what it exports.
@@ -4212,13 +4242,26 @@ impl EditorShell {
         })
         .build(true);
         let layout = self.doc_layout.clone();
-        let outline: Vec<(usize, String, StyleId)> = self
+        let outline_styles = self.document.styles.clone();
+        let outline: Vec<(usize, String, StyleId, inspector::OutlineLevel)> = self
             .document
             .blocks
             .iter()
             .enumerate()
-            .filter(|(_, b)| matches!(b.kind, BlockKind::Paragraph { .. }) && inspector::OUTLINE_STYLES.iter().any(|(id, _)| b.style.as_str() == *id))
-            .map(|(ix, b)| (ix, b.plain_text(), b.style.clone()))
+            .filter(|(_, b)| {
+                matches!(b.kind, BlockKind::Paragraph { .. })
+                    && (b.style.as_str() == "title" || outline_styles.outline_level_of(&b.style).is_some())
+            })
+            .map(|(ix, b)| {
+                let level = if b.style.as_str() == "title"
+                    || outline_styles.outline_level_of(&b.style) == Some(1)
+                {
+                    inspector::OutlineLevel::Top
+                } else {
+                    inspector::OutlineLevel::Nested
+                };
+                (ix, b.plain_text(), b.style.clone(), level)
+            })
             .collect();
         let caret_block = self.sel_head.block_idx;
         let body = ui::swap("navigator-swap", format!("nav-{tab:?}"), move |window, cx| {
@@ -4385,7 +4428,7 @@ fn page_thumb(
 /// An outline row: headings in ink, questions and second-level headings indented.
 fn outline_row(
     index: usize,
-    (block, text, style): &(usize, String, StyleId),
+    (block, text, style, level): &(usize, String, StyleId, inspector::OutlineLevel),
     on: bool,
     view: Entity<EditorShell>,
     window: &mut Window,
@@ -4394,9 +4437,8 @@ fn outline_row(
     let (block, text) = (*block, text.clone());
     let id = SharedString::from(format!("nav-outline-{block}"));
     let (over, on_hover) = ui::hovered(&id, window, cx);
-    let level = inspector::OUTLINE_STYLES.iter().find(|(id, _)| style.as_str() == *id).map(|(_, level)| *level);
-    let (strong, indented) =
-        (level == Some(inspector::OutlineLevel::Top), level == Some(inspector::OutlineLevel::Nested));
+    let _ = style;
+    let (strong, indented) = (*level == inspector::OutlineLevel::Top, *level == inspector::OutlineLevel::Nested);
     let (v_ctx, heading_text) = (view.clone(), text.clone());
     let row = div()
         .id(id)

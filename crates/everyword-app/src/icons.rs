@@ -41,6 +41,7 @@ pub enum IconGlyph {
     Checklist,
     Math,
     Copy,
+    Toc,
 }
 
 impl IconGlyph {
@@ -78,6 +79,7 @@ impl IconGlyph {
             Self::Checklist => "list-checks",
             Self::Math => "sigma",
             Self::Copy => "copy",
+            Self::Toc => "list-tree",
         }
     }
 }

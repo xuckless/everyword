@@ -14,7 +14,7 @@ pub mod syntax;
 pub use document::{
     Block, BlockId, BlockKind, ChecklistBlock, ChecklistItem, CodeBlock, DocPos, Document, FormatFlag,
     HeaderFooter, ImageBlock, BAND_FIELDS, InlineRun, Margins, MathBlock, PageSetup, TableBlock,
-    TemplateKind, TextFormat, ThreeColumnBand, UrlSpan, find_urls, looks_like_url, next_word_boundary,
+    TemplateKind, TextFormat, ThreeColumnBand, TocBlock, TocEntry, UrlSpan, find_urls, looks_like_url, next_word_boundary,
     prev_word_boundary,
 };
 pub use editing::{DeleteUnit, next_char_boundary, prev_char_boundary};

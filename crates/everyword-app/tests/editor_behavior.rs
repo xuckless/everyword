@@ -1161,6 +1161,35 @@ fn pasted_urls_linkify(cx: &mut TestAppContext) {
     });
 }
 
+/// A generated contents block renders one line per heading (with page numbers), and
+/// clicking a line jumps the caret to that heading.
+#[parallax::gpui::test]
+fn toc_renders_entries_and_click_jumps(cx: &mut TestAppContext) {
+    let mut doc = Document::new("toc", "Contents", StyleSet::default_presets());
+    let _ = doc.push_paragraph("heading-1", "Alpha");
+    let _ = doc.push_paragraph("body", "filler text");
+    let _ = doc.push_paragraph("heading-2", "Beta");
+    doc.insert_toc_after(2, Default::default());
+    let toc_idx = 3;
+    let (shell, vcx) = setup_editor(cx, doc);
+
+    let toc_rows: Vec<parallax::gpui::Bounds<parallax::gpui::Pixels>> = shell.read_with(vcx, |s, _| {
+        s.doc_layout()
+            .rows
+            .iter()
+            .filter(|r| r.block_idx == toc_idx)
+            .map(|r| r.row_bounds)
+            .collect()
+    });
+    assert!(toc_rows.len() >= 2, "one row per entry, got {}", toc_rows.len());
+    let on_toc_row = |i: usize| point(toc_rows[i].origin.x + px(12.), toc_rows[i].origin.y + px(4.));
+
+    vcx.simulate_click(on_toc_row(0), Modifiers::none());
+    shell.read_with(vcx, |s, _| assert_eq!(s.caret().block_idx, 0, "first line jumps to Alpha"));
+    vcx.simulate_click(on_toc_row(1), Modifiers::none());
+    shell.read_with(vcx, |s, _| assert_eq!(s.caret().block_idx, 2, "second line jumps to Beta"));
+}
+
 const fn build_png_1x1() -> [u8; 70] {
     // Placeholder replaced below by a real encoder-free literal where possible.
     let mut out = [0u8; 70];

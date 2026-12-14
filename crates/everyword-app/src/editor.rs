@@ -4,6 +4,7 @@
 //! every page, mid-paragraph line-level page breaks, character-level inline formatting, bulleted
 //! & numbered lists, inline-editable tables, syntax-highlighted code blocks, and predictable images.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1486,6 +1487,37 @@ pub fn build_document_layout(
     bounds: Bounds<Pixels>,
     window: &mut Window,
 ) -> DocumentLayout {
+    // A table of contents needs finished pagination for its page numbers, but its own
+    // height feeds that pagination: iterate to a fixed point (bounded — entry count is
+    // page-independent, only digit width can rewrap, and it converges in practice).
+    if !doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::TableOfContents(_))) {
+        return build_document_layout_once(doc, fonts, scale, insets, bounds, window, &BTreeMap::new());
+    }
+    let mut toc_pages: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut layout = build_document_layout_once(doc, fonts, scale, insets, bounds, window, &toc_pages);
+    for _ in 0..2 {
+        let mut next: BTreeMap<usize, usize> = BTreeMap::new();
+        for row in &layout.rows {
+            next.entry(row.block_idx).or_insert(row.page_idx);
+        }
+        if next == toc_pages {
+            break;
+        }
+        toc_pages = next;
+        layout = build_document_layout_once(doc, fonts, scale, insets, bounds, window, &toc_pages);
+    }
+    layout
+}
+
+fn build_document_layout_once(
+    doc: &Document,
+    fonts: &FontCatalog,
+    scale: f32,
+    insets: (Pixels, Pixels),
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    toc_pages: &BTreeMap<usize, usize>,
+) -> DocumentLayout {
     let top_pad = px(Grid::CANVAS_TOP_PAD);
     let page_gap = px(Grid::PAGE_GAP);
     let page_w = px(doc.page_setup.width_pt * scale);
@@ -1594,6 +1626,7 @@ pub fn build_document_layout(
                     &mut rows,
                     &mut decorations,
                     forced_break,
+                    toc_pages,
                     window,
                 );
             }
@@ -1614,10 +1647,11 @@ pub fn build_document_layout(
                     &mut rows,
                     &mut decorations,
                     None,
+                    toc_pages,
                     window,
                 );
             }
-            BlockKind::Checklist(_) | BlockKind::Math(_) => {
+            BlockKind::Checklist(_) | BlockKind::Math(_) | BlockKind::TableOfContents(_) => {
                 layout_paragraph_or_code(
                     doc,
                     block_idx,
@@ -1634,6 +1668,7 @@ pub fn build_document_layout(
                     &mut rows,
                     &mut decorations,
                     None,
+                    toc_pages,
                     window,
                 );
             }
@@ -1904,6 +1939,7 @@ fn layout_paragraph_or_code(
     rows: &mut Vec<VisualRow>,
     decorations: &mut Vec<BlockSliceDecoration>,
     forced_break: Option<usize>,
+    toc_pages: &BTreeMap<usize, usize>,
     window: &mut Window,
 ) {
     let is_code = matches!(block.kind, BlockKind::Code(_));
@@ -2009,7 +2045,17 @@ fn layout_paragraph_or_code(
         || style.decoration.left_accent_rgb.is_some()
         || style.decoration.border_rgb.is_some();
 
-    let full_text = block.plain_text();
+    let full_text = match &block.kind {
+        BlockKind::TableOfContents(toc) => {
+            let entries = doc.toc_entries(toc, &|idx| toc_pages.get(&idx).copied());
+            if entries.is_empty() {
+                "No headings yet".to_string()
+            } else {
+                entries.iter().map(|e| e.line(toc.show_page_numbers)).collect::<Vec<_>>().join("\n")
+            }
+        }
+        _ => block.plain_text(),
+    };
     let raw_lines: Vec<&str> = if full_text.is_empty() {
         vec![""]
     } else {

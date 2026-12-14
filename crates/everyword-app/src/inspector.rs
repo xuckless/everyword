@@ -60,12 +60,6 @@ pub(crate) enum OutlineLevel {
     Nested,
 }
 
-pub(crate) const OUTLINE_STYLES: [(&str, OutlineLevel); 4] = [
-    ("title", OutlineLevel::Top),
-    ("heading-1", OutlineLevel::Top),
-    ("heading-2", OutlineLevel::Nested),
-    ("question", OutlineLevel::Nested),
-];
 
 const ALIGNS: [(TextAlign, IconGlyph, &str); 4] = [
     (TextAlign::Left, IconGlyph::AlignLeft, "Align left"),
@@ -233,6 +227,49 @@ fn format_panel(view: Entity<EditorShell>, window: &mut Window, cx: &mut App) ->
                 }))
                 .into_any_element()],
         ),
+        Some(BlockKind::TableOfContents(ref toc)) => {
+            let toc_view = view.clone();
+            let toc_block_idx = shell.sel_head.block_idx;
+            sections(
+                "toc",
+                vec![section(cx, "Table of Contents")
+                    .child(
+                        Seg::new(
+                            "toc-depth",
+                            "Heading levels",
+                            ["1", "2", "3"].map(|label| (label, None)),
+                            Some(usize::from(toc.max_level.clamp(1, 3) - 1)),
+                        )
+                        .on_change(move |ix, _, cx| {
+                            toc_view.update(cx, |this, cx| {
+                                this.edit(EditGroup::Discrete, cx, |d| {
+                                    if let Some(BlockKind::TableOfContents(t)) =
+                                        d.blocks.get_mut(toc_block_idx).map(|b| &mut b.kind)
+                                    {
+                                        t.max_level = (ix as u8 + 1).min(3);
+                                    }
+                                });
+                            })
+                        })
+                        .build(true),
+                    )
+                    .child(toggle("toc-pages", toc.show_page_numbers, "Page numbers", {
+                        let view = view.clone();
+                        move |on, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit(EditGroup::Discrete, cx, |d| {
+                                    if let Some(BlockKind::TableOfContents(t)) =
+                                        d.blocks.get_mut(toc_block_idx).map(|b| &mut b.kind)
+                                    {
+                                        t.show_page_numbers = on;
+                                    }
+                                });
+                            })
+                        }
+                    }))
+                    .into_any_element()],
+            )
+        }
         Some(BlockKind::Paragraph { .. }) => paragraph_panel(view, window, cx),
         Some(BlockKind::Divider) | None => empty(cx, "Select a paragraph to edit its style.").into_any_element(),
     }

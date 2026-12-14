@@ -497,6 +497,11 @@ pub fn export_pdf(doc: &Document) -> Vec<u8> {
                 .map(|item| format!("{} {}", if item.done { "[x]" } else { "[ ]" }, item.text))
                 .collect(),
             BlockKind::Math(math) => vec![math.source.clone()],
+            BlockKind::TableOfContents(toc) => doc
+                .toc_entries(toc, &|_| None)
+                .iter()
+                .map(|e| format!("{}{}", "  ".repeat(usize::from(e.level.saturating_sub(1))), e.text))
+                .collect(),
             BlockKind::Table(table) => (0..table.rows)
                 .map(|r| (0..table.cols).map(|c| table.cell_text(r * table.cols + c).replace('\n', " ")).collect::<Vec<_>>().join("  "))
                 .collect(),
@@ -1103,6 +1108,26 @@ pub fn export_docx(doc: &Document) -> Vec<u8> {
             BlockKind::Math(math) => {
                 body.push_str(&docx_paragraph(None, Some("center"), false, docx_run(&math.source, &TextFormat { italic: math.display, ..Default::default() }, false, &links)));
             }
+            BlockKind::TableOfContents(toc) => {
+                // A real TOC field (Word refreshes it); the cached paragraphs carry the
+                // entries as they stand, styled TOC1-3.
+                let cached: String = doc
+                    .toc_entries(toc, &|_| None)
+                    .iter()
+                    .map(|e| {
+                        let style = match e.level {
+                            1 => "TOC1",
+                            2 => "TOC2",
+                            _ => "TOC3",
+                        };
+                        docx_paragraph(Some(style), None, false, docx_run(&e.text, &TextFormat::default(), false, &links))
+                    })
+                    .collect();
+                body.push_str(&format!(
+                    "<w:p><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> TOC \\o \"1-{}\" \\h \\z </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>{cached}<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+                    toc.max_level.clamp(1, 3)
+                ));
+            }
         }
     }
     // Bands keep their tokens: {page}/{total} become fields, {title} resolves now.
@@ -1129,6 +1154,9 @@ pub fn export_docx(doc: &Document) -> Vec<u8> {
          <w:style w:type=\"paragraph\" w:styleId=\"Heading3\"><w:name w:val=\"heading 3\"/><w:rPr><w:b/><w:sz w:val=\"22\"/></w:rPr></w:style>\
          <w:style w:type=\"paragraph\" w:styleId=\"Quote\"><w:name w:val=\"Quote\"/><w:rPr><w:i/></w:rPr></w:style>\
          <w:style w:type=\"paragraph\" w:styleId=\"Code\"><w:name w:val=\"Code\"/><w:rPr><w:rFonts w:ascii=\"Courier New\" w:hAnsi=\"Courier New\"/></w:rPr></w:style>\
+         <w:style w:type=\"paragraph\" w:styleId=\"TOC1\"><w:name w:val=\"toc 1\"/></w:style>\
+         <w:style w:type=\"paragraph\" w:styleId=\"TOC2\"><w:name w:val=\"toc 2\"/><w:pPr><w:ind w:left=\"360\"/></w:pPr></w:style>\
+         <w:style w:type=\"paragraph\" w:styleId=\"TOC3\"><w:name w:val=\"toc 3\"/><w:pPr><w:ind w:left=\"720\"/></w:pPr></w:style>\
          </w:styles>"
     );
     let mut rels = String::from(
@@ -2776,6 +2804,20 @@ mod tests {
         let doc = import_html("<p><a href=\"https://a.b/c\">A</a> <a>nohref</a></p>", "imp")?;
         assert_eq!(doc.link_at(crate::DocPos::at(0, 0)).as_deref(), Some("https://a.b/c"));
         assert_eq!(doc.link_at(crate::DocPos::at(0, 3)), None);
+        Ok(())
+    }
+
+    #[test]
+    fn docx_exports_a_real_toc_field() -> Result<(), crate::CoreError> {
+        let mut doc = rich_doc()?;
+        doc.insert_toc_after(1, crate::TocBlock { max_level: 2, show_page_numbers: true });
+        let xml = String::from_utf8_lossy(&export_docx(&doc)).into_owned();
+        assert!(xml.contains("TOC \\o \"1-2\""), "TOC field instruction:\n{xml}");
+        assert!(xml.contains("w:styleId=\"TOC1\""), "TOC1 style defined");
+        assert!(xml.contains("Overview"), "cached entries present");
+        // Import degrades gracefully: the instruction is suppressed, entries become body/TOC paras.
+        let back = import_docx(&export_docx(&doc), "imp")?;
+        assert!(!back.blocks.iter().map(|b| b.plain_text()).collect::<Vec<_>>().join("\n").contains("TOC \\o"), "instruction never imports as text");
         Ok(())
     }
 

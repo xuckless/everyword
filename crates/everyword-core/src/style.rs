@@ -234,6 +234,11 @@ pub struct StyleDef {
     /// Style automatically applied to the next block created when pressing Enter.
     /// `None` keeps the same style.
     pub next_style: Option<StyleId>,
+    /// Outline depth for heading styles (1 = Heading 1): drives the Navigator outline and
+    /// table-of-contents entries. `None` means the style never appears in either. Custom
+    /// styles cloned from a heading inherit it.
+    #[serde(default)]
+    pub outline_level: Option<u8>,
     pub numbering: Option<AutoNumbering>,
     pub decoration: BlockDecoration,
 }
@@ -300,6 +305,12 @@ impl PresetRow {
             drop_cap: false,
             keep_with_next: self.keep_with_next,
             next_style: self.next_style.map(StyleId::new),
+            outline_level: match self.id {
+                "heading-1" => Some(1),
+                "heading-2" => Some(2),
+                "heading-3" => Some(3),
+                _ => None,
+            },
             numbering: None,
             decoration: self.decoration.clone(),
         }
@@ -484,6 +495,7 @@ impl StyleSet {
                 format: NumberingFormat::Decimal,
                 reset_on: Some(StyleId::new("heading-1")),
             }),
+            outline_level: None,
             decoration: BlockDecoration::default(),
         });
 
@@ -506,6 +518,7 @@ impl StyleSet {
             keep_with_next: false,
             next_style: Some(StyleId::new("question")),
             numbering: None,
+            outline_level: None,
             decoration: BlockDecoration::default(),
         });
 
@@ -543,6 +556,7 @@ impl StyleSet {
                 format: NumberingFormat::Decimal,
                 reset_on: Some(StyleId::new("heading-1")),
             }),
+            outline_level: None,
             decoration: BlockDecoration::default(),
         });
 
@@ -565,6 +579,7 @@ impl StyleSet {
             keep_with_next: false,
             next_style: Some(StyleId::new("body")),
             numbering: None,
+            outline_level: None,
             decoration: BlockDecoration {
                 background_rgb: Some(0xf5f3ff),
                 left_accent_rgb: Some(0x7c3aed),
@@ -608,6 +623,7 @@ impl StyleSet {
                 format: NumberingFormat::Decimal,
                 reset_on: Some(StyleId::new("heading-1")),
             }),
+            outline_level: None,
             decoration: BlockDecoration::default(),
         });
 
@@ -620,6 +636,20 @@ impl StyleSet {
 
     pub fn get(&self, id: &StyleId) -> Option<&StyleDef> {
         self.styles.get(id)
+    }
+
+    /// The outline depth of a style: its declared level, falling back to the built-in
+    /// heading ids so documents saved before the field existed still outline correctly.
+    pub fn outline_level_of(&self, id: &StyleId) -> Option<u8> {
+        if let Some(level) = self.styles.get(id).and_then(|def| def.outline_level) {
+            return Some(level);
+        }
+        match id.as_str() {
+            "heading-1" => Some(1),
+            "heading-2" => Some(2),
+            "heading-3" => Some(3),
+            _ => None,
+        }
     }
 
     pub fn get_mut(&mut self, id: &StyleId) -> Option<&mut StyleDef> {

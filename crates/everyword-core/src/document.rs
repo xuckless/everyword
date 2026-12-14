@@ -394,6 +394,56 @@ pub struct MathBlock {
     pub display: bool,
 }
 
+/// A generated table of contents: stores only its options, never its entries — they are
+/// derived from the document's headings on every render (like auto-numbering prefixes),
+/// so it can never go stale.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TocBlock {
+    /// Deepest outline level to include (1 = Heading 1 only).
+    #[serde(default = "default_toc_max_level")]
+    pub max_level: u8,
+    /// Show each entry's page number (renderers without pagination omit it).
+    #[serde(default = "default_toc_pages")]
+    pub show_page_numbers: bool,
+}
+
+fn default_toc_max_level() -> u8 {
+    3
+}
+
+fn default_toc_pages() -> bool {
+    true
+}
+
+impl Default for TocBlock {
+    fn default() -> Self {
+        Self { max_level: default_toc_max_level(), show_page_numbers: true }
+    }
+}
+
+/// One derived table-of-contents line: a heading's text and where it landed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TocEntry {
+    pub block_idx: usize,
+    pub block_id: BlockId,
+    pub level: u8,
+    pub text: String,
+    /// 0-based page index when the renderer paginates, else `None`.
+    pub page: Option<usize>,
+}
+
+impl TocEntry {
+    /// The rendered line: level indent, heading text, and the 1-based page number when
+    /// the ToC shows numbers and this renderer paginates.
+    pub fn line(&self, show_page_numbers: bool) -> String {
+        let indent = "   ".repeat(usize::from(self.level.saturating_sub(1)));
+        match (show_page_numbers, self.page) {
+            (true, Some(page)) => format!("{indent}{} {}", self.text, page + 1),
+            _ => format!("{indent}{}", self.text),
+        }
+    }
+}
+
 /// Explicitly sized image block placed only after passing fit validation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageBlock {
@@ -439,6 +489,7 @@ pub enum BlockKind {
     Divider,
     Checklist(ChecklistBlock),
     Math(MathBlock),
+    TableOfContents(TocBlock),
 }
 
 impl BlockKind {
@@ -476,6 +527,8 @@ impl Block {
             BlockKind::Divider => String::new(),
             BlockKind::Checklist(list) => ChecklistBlock::joined_text(&list.items),
             BlockKind::Math(math) => math.source.clone(),
+            // Entries are derived at the document level (`toc_entries`); a lone block has none.
+            BlockKind::TableOfContents(_) => String::new(),
         }
     }
 
@@ -816,6 +869,11 @@ impl Document {
         )
     }
 
+    /// Inserts a generated table-of-contents block after `index`.
+    pub fn insert_toc_after(&mut self, index: usize, toc: TocBlock) -> BlockId {
+        self.insert_block_after(index, StyleId::new("body"), BlockKind::TableOfContents(toc))
+    }
+
     /// Ticks or unticks one checklist item; returns its new done state.
     pub fn toggle_checklist_item(&mut self, block_id: BlockId, item_idx: usize) -> Result<bool, CoreError> {
         let block = self.block_mut(block_id)?;
@@ -1021,7 +1079,7 @@ impl Document {
             BlockKind::Math(math) => {
                 math.source = text;
             }
-            BlockKind::Table(_) | BlockKind::Divider => {}
+            BlockKind::Table(_) | BlockKind::Divider | BlockKind::TableOfContents(_) => {}
         }
         Ok(())
     }
@@ -1435,7 +1493,7 @@ impl Document {
                 math.source.replace_range(start..end, replacement);
                 Ok(start + replacement.len())
             }
-            BlockKind::Table(_) | BlockKind::Divider => Ok(0),
+            BlockKind::Table(_) | BlockKind::Divider | BlockKind::TableOfContents(_) => Ok(0),
         }
     }
 
@@ -1741,7 +1799,7 @@ impl Document {
                         kind: BlockKind::Math(MathBlock { source: math.source[lo..hi].to_string(), display: math.display }),
                     });
                 }
-                BlockKind::Image(_) | BlockKind::Divider => {
+                BlockKind::Image(_) | BlockKind::Divider | BlockKind::TableOfContents(_) => {
                     // No editable unit of their own: included when the selection fully covers
                     // them (strictly inside, or the whole selection is this block).
                     if (s_idx < idx && idx < e_idx) || (first && last) {
@@ -2038,6 +2096,39 @@ impl Document {
     pub fn toggle_format_doc_range(&mut self, a: DocPos, b: DocPos, flag: FormatFlag) {
         let target = !self.range_has_flag(a, b, flag);
         self.mutate_format_doc_range(a, b, |fmt| fmt.set(flag, target));
+    }
+
+    /// The entries a table-of-contents block lists: every paragraph whose style has an
+    /// outline level within `toc.max_level`, in document order, with its auto-numbering
+    /// prefix folded into the text. Page numbers come from the caller's pagination
+    /// (`page_of` maps a block index to its 0-based page, when the renderer has pages).
+    pub fn toc_entries(&self, toc: &TocBlock, page_of: &dyn Fn(usize) -> Option<usize>) -> Vec<TocEntry> {
+        let prefixes = self.resolved_prefixes();
+        let mut out = Vec::new();
+        for (idx, block) in self.blocks.iter().enumerate() {
+            if !matches!(block.kind, BlockKind::Paragraph { .. }) {
+                continue;
+            }
+            let Some(level) = self.styles.outline_level_of(&block.style) else {
+                continue;
+            };
+            if level > toc.max_level.max(1) {
+                continue;
+            }
+            let text = format!("{}{}", prefixes[idx].clone().unwrap_or_default(), block.plain_text());
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            out.push(TocEntry {
+                block_idx: idx,
+                block_id: block.id,
+                level,
+                text: text.to_string(),
+                page: page_of(idx),
+            });
+        }
+        out
     }
 
     /// Computes formatted markers/prefixes (`"•  "`, `"1.  "`, `"Q1. "`) for every block in order,
@@ -2743,6 +2834,48 @@ mod tests {
         assert_eq!(d.link_at(DocPos::at(0, 24)).as_deref(), Some("https://www.a.b"));
         d.set_link_doc_range(DocPos::at(0, 22), DocPos::at(0, 29), None);
         assert_eq!(d.link_at(DocPos::at(0, 24)), None, "removed");
+        Ok(())
+    }
+
+    #[test]
+    fn toc_entries_derive_from_outline_levels() -> Result<(), CoreError> {
+        let mut d = Document::new("toc", "T", StyleSet::default_presets());
+        d.push_paragraph("title", "My Report")?;
+        d.push_paragraph("heading-1", "Alpha")?;
+        d.push_paragraph("body", "intro text")?;
+        d.push_paragraph("heading-2", "Beta section")?;
+        d.push_paragraph("heading-3", "Gamma detail")?;
+        // A custom style cloned from heading-2 outlines at level 2 with no extra wiring.
+        let custom = d.styles.create_custom("Section Head", &StyleId::new("heading-2"))?;
+        d.push_paragraph(custom.as_str(), "Delta custom")?;
+
+        // Presets carry levels; body/title do not appear.
+        assert_eq!(d.styles.outline_level_of(&StyleId::new("heading-1")), Some(1));
+        assert_eq!(d.styles.outline_level_of(&custom), Some(2));
+        assert_eq!(d.styles.outline_level_of(&StyleId::new("body")), None);
+        assert_eq!(d.styles.outline_level_of(&StyleId::new("title")), None);
+
+        let toc = TocBlock { max_level: 2, show_page_numbers: true };
+        let pages: std::collections::BTreeMap<usize, usize> = [(1, 0), (3, 2), (5, 4)].into_iter().collect();
+        let entries = d.toc_entries(&toc, &|idx| pages.get(&idx).copied());
+        let got: Vec<(u8, &str, Option<usize>)> = entries.iter().map(|e| (e.level, e.text.as_str(), e.page)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, "Alpha", Some(0)),
+                (2, "Beta section", Some(2)),
+                (2, "Delta custom", Some(4)),
+            ],
+            "level 3 filtered by max_level=2, custom heading included"
+        );
+        assert_eq!(entries[0].line(true), "Alpha 1");
+        assert_eq!(entries[1].line(true), "   Beta section 3");
+        assert_eq!(entries[1].line(false), "   Beta section");
+
+        // The block stores no entries: legends stay live as headings change.
+        d.set_block_style(d.blocks[1].id, StyleId::new("body"))?;
+        let entries = d.toc_entries(&toc, &|_| None);
+        assert_eq!(entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), vec!["Beta section", "Delta custom"]);
         Ok(())
     }
 

@@ -142,7 +142,9 @@ impl Grid {
     /// `.menu-list`: tallest a menu grows before it scrolls (`65u`).
     pub const MENU_MAX_H: f32 = 260.0;
     /// `@container (max-width: …)`: below this window width the bar shows icons without labels.
-    pub const BAR_LABELS_MIN_W: f32 = 1120.0;
+    /// Sized for the full labelled cluster (nine insert buttons plus undo/redo/export):
+    /// at 1360px the labelled bar overlapped itself, which the headless overlap test caught.
+    pub const BAR_LABELS_MIN_W: f32 = 1440.0;
     /// Below this window width the chrome is compact: both docked panels start shut (their bar
     /// buttons still open them) and the bar's overflow menu replaces the insert cluster.
     pub const COMPACT_MAX_W: f32 = 760.0;
@@ -920,7 +922,9 @@ mod tests {
             (759., LayoutMode::Compact, false, true, false),
             (760., LayoutMode::Medium, false, false, true),
             (1119., LayoutMode::Medium, false, false, true),
-            (1120., LayoutMode::Wide, true, false, true),
+            (1120., LayoutMode::Medium, false, false, true),
+            (1439., LayoutMode::Medium, false, false, true),
+            (1440., LayoutMode::Wide, true, false, true),
             (1920., LayoutMode::Wide, true, false, true),
         ] {
             let got = LayoutMode::from_width(width);

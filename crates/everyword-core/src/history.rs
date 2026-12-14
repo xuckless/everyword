@@ -70,7 +70,7 @@ fn document_estimate(doc: &Document) -> usize {
                 }
                 crate::BlockKind::Checklist(list) => list.items.iter().map(|item| text(&item.text)).sum(),
                 crate::BlockKind::Math(math) => text(&math.source),
-                crate::BlockKind::Divider => 0,
+                crate::BlockKind::Divider | crate::BlockKind::TableOfContents(_) => 0,
             };
             payload + 128
         })

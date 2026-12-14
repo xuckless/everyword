@@ -67,6 +67,12 @@ fn plain_text(doc: &Document) -> String {
                     .map(|(i, item)| format!("{}{}", crate::document::ChecklistBlock::marker(&list.items, i), item.text))
                     .collect::<Vec<_>>()
                     .join("\n"),
+                BlockKind::TableOfContents(toc) => doc
+                    .toc_entries(toc, &|_| None)
+                    .iter()
+                    .map(|e| e.text.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 _ => block.plain_text(),
             };
             format!("{}{text}", prefix.unwrap_or_default())
@@ -281,6 +287,12 @@ fn markdown(doc: &Document) -> String {
                     format!("${source}$")
                 }
             }
+            BlockKind::TableOfContents(toc) => doc
+                .toc_entries(toc, &|_| None)
+                .iter()
+                .map(|e| format!("{}- {}", "  ".repeat(usize::from(e.level.saturating_sub(1))), md_escape(&e.text)))
+                .collect::<Vec<_>>()
+                .join("\n"),
         };
         out.push(text);
     }
@@ -483,6 +495,20 @@ fn html(doc: &Document) -> String {
             BlockKind::Math(math) => {
                 format!("<p class=\"ew-math\">{}</p>", html_escape(&math.source))
             }
+            BlockKind::TableOfContents(toc) => {
+                let items: String = doc
+                    .toc_entries(toc, &|_| None)
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "<li style=\"margin-left:{}pt\">{}</li>",
+                            usize::from(e.level.saturating_sub(1)) * 18,
+                            html_escape(&e.text)
+                        )
+                    })
+                    .collect();
+                format!("<nav class=\"ew-toc\"><ul>{items}</ul></nav>")
+            }
         };
         body.push_str(&html_block);
         body.push('\n');
@@ -678,6 +704,23 @@ mod tests {
         assert!(md.contains("1\\. numbered"), "ordered marker escaped:\n{md}");
         assert!(md.contains("plain 1.5 here"), "mid-line digits untouched:\n{md}");
         assert!(md.contains("\n    \\- injected"), "checklist newline cannot inject an item:\n{md}");
+        Ok(())
+    }
+
+    #[test]
+    fn exports_render_generated_toc() -> Result<(), crate::CoreError> {
+        let mut d = Document::new("x", "T", StyleSet::default_presets());
+        d.push_paragraph("heading-1", "Alpha")?;
+        d.push_paragraph("heading-2", "Beta")?;
+        d.insert_toc_after(1, crate::TocBlock::default());
+
+        let plain = ExportFormat::PlainText.render(&d);
+        assert!(plain.contains("Alpha\n\nBeta\n\nAlpha\nBeta"), "plain text lists entries:\n{plain}");
+        let md = ExportFormat::Markdown.render(&d);
+        assert!(md.contains("- Alpha\n  - Beta"), "markdown nested list:\n{md}");
+        let html = ExportFormat::Html.render(&d);
+        assert!(html.contains("<nav class=\"ew-toc\">"), "html nav:\n{html}");
+        assert!(html.contains("margin-left:18pt"), "level indent:\n{html}");
         Ok(())
     }
 
