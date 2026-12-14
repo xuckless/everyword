@@ -416,6 +416,8 @@ pub struct EditorShell {
     last_journal: Option<std::time::Instant>,
     /// A failed-save retry timer is already pending, so failures don't stack timers.
     save_retry_pending: bool,
+    /// The last snapshot save, so a burst of clicks writes one version instead of ten.
+    last_snapshot: Option<std::time::Instant>,
     pub(crate) saved_style_sets: Vec<String>,
     pub(crate) status_note: Option<String>,
     /// The timer that clears the transient HUD note (a newer note replaces it).
@@ -1060,6 +1062,7 @@ impl EditorShell {
             dirty_since: None,
             last_journal: None,
             save_retry_pending: false,
+            last_snapshot: None,
             saved_style_sets,
             status_note: None,
             status_note_task: None,
@@ -2526,13 +2529,19 @@ impl EditorShell {
         });
     }
 
-    /// One named version-history entry for the current document (Document panel button).
-    pub(crate) fn save_snapshot_now(&mut self, cx: &mut Context<Self>) {
+    /// One named version-history entry for the current document (Document panel button). Rapid
+    /// repeats within a second write one snapshot, not a timeline of identical versions.
+    pub fn save_snapshot_now(&mut self, cx: &mut Context<Self>) {
         let Some(vault) = &self.vault else {
             self.note("Local vault unavailable", cx);
             cx.notify();
             return;
         };
+        let now = cx.background_executor().now();
+        if self.last_snapshot.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1)) {
+            return;
+        }
+        self.last_snapshot = Some(now);
         let count = vault.list_snapshots(&self.document.id).map(|v| v.len()).unwrap_or(0);
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2568,11 +2577,26 @@ impl EditorShell {
         cx.notify();
     }
 
-    /// Opens a vault document in its own window (the Document panel browser's rows).
-    pub(crate) fn open_vault_document(&self, doc_id: &str, cx: &mut Context<Self>) {
+    /// Opens a vault document in its own window (the Document panel browser's rows). A document
+    /// already open in another window is not opened again: a burst of row clicks cannot stack
+    /// ten windows of the same document (and ten autosavers racing one vault file).
+    pub(crate) fn open_vault_document(&mut self, doc_id: &str, cx: &mut Context<Self>) {
         let Some(vault) = self.vault.clone() else { return };
-        if let Ok(doc) = vault.load_document(doc_id) {
-            open_document_window(doc, Some(vault), None, |_, _, _| {}, cx);
+        let this = cx.entity();
+        let already_open = cx
+            .try_global::<ShellRegistry>()
+            .is_some_and(|registry| {
+                registry.0.iter().filter_map(parallax::gpui::WeakEntity::upgrade).any(|shell| {
+                    shell != this && shell.read(cx).document.id == doc_id
+                })
+            });
+        if already_open {
+            self.note("That document is already open", cx);
+            return;
+        }
+        match vault.load_document(doc_id) {
+            Ok(doc) => open_document_window(doc, Some(vault), None, |_, _, _| {}, cx),
+            Err(error) => self.note(format!("Could not open document: {error}"), cx),
         }
     }
 
@@ -2653,7 +2677,15 @@ impl EditorShell {
     }
 
     /// Opens the figure sheet on `visual`, checked against the space left on the caret's page.
+    /// Choosing the figure already staged is a no-op, so a repeated click never resets a size or
+    /// crop the user has just adjusted.
     pub(crate) fn stage_figure(&mut self, visual: ImageVisualKind, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.image_staging,
+            ImageStagingState::Staging { visual: staged, .. } if staged == visual
+        ) {
+            return;
+        }
         let budget = self.doc_layout.remaining_page_space_pt(self.sel_head, &self.document);
         let caption = ImageVisualKind::ALL
             .iter()
@@ -3702,9 +3734,8 @@ impl EditorShell {
                     .when(labels, |b| b.label("Figure"))
                     .on(state.staging_open)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        if matches!(this.image_staging, ImageStagingState::Staging { .. }) {
-                            this.dispatch_image_staging(ImageStagingEvent::Cancel, window, cx);
-                        } else {
+                        // Idempotent: a burst of clicks keeps one sheet open on the same figure.
+                        if !matches!(this.image_staging, ImageStagingState::Staging { .. }) {
                             this.stage_figure(ImageVisualKind::CircuitSchematic, window, cx);
                         }
                     })),
@@ -3755,9 +3786,7 @@ impl EditorShell {
             let v = view.clone();
             items.push(MenuItem::new("Stage a figure").on_select(move |window, cx| {
                 v.update(cx, |this, cx| {
-                    if matches!(this.image_staging, ImageStagingState::Staging { .. }) {
-                        this.dispatch_image_staging(ImageStagingEvent::Cancel, window, cx);
-                    } else {
+                    if !matches!(this.image_staging, ImageStagingState::Staging { .. }) {
                         this.stage_figure(ImageVisualKind::CircuitSchematic, window, cx);
                     }
                 });
@@ -5147,6 +5176,7 @@ pub fn launch(cx: &mut App) {
         KeyBinding::new("cmd-alt-2", ApplyHeading2, None),
         KeyBinding::new("cmd-alt-3", ApplyHeading3, None),
         KeyBinding::new("cmd-alt-0", ApplyBody, None),
+        KeyBinding::new("cmd-q", QuitEditor, None),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
@@ -5175,6 +5205,7 @@ pub fn launch(cx: &mut App) {
         KeyBinding::new("ctrl-alt-2", ApplyHeading2, None),
         KeyBinding::new("ctrl-alt-3", ApplyHeading3, None),
         KeyBinding::new("ctrl-alt-0", ApplyBody, None),
+        KeyBinding::new("ctrl-q", QuitEditor, None),
     ]);
 
     // Bind Editor navigation keys at depth `"Editor"` so they win over outer `ScrollView`'s scroll keys!

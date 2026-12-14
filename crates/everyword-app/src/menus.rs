@@ -1,31 +1,118 @@
 //! Desktop commands and the Parallax file chooser workflow.
+use std::time::Duration;
+
 use super::*;
 use parallax::gpui::{Menu, MenuItem, PathFilter};
 use parallax_system as native;
 
+/// One async file flow at a time, app-wide: a native file dialog is modal, so a repeated
+/// Export/Import/Open command while one is up must be ignored, never stacked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum FileFlow {
+    #[default]
+    Idle,
+    Open,
+    Import,
+    Export,
+}
+
+/// A flow older than this is treated as abandoned (its window closed while the dialog was up),
+/// so one lost task can never lock file commands forever.
+// Long enough for someone to browse a big folder, short enough that a dialog lost with its
+// window cannot lock file commands for minutes.
+const FLOW_STALE: Duration = Duration::from_secs(30);
+/// Bursts of New Document (key repeat, an excited double click) open one window.
+const NEW_WINDOW_COOLDOWN: Duration = Duration::from_millis(400);
+/// A held Quit keystroke must not show one failure alert per repeat.
+const QUIT_COOLDOWN: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct AppActions {
+    flow: FileFlow,
+    flow_since: Option<std::time::Instant>,
+    new_window_at: Option<std::time::Instant>,
+    quit_at: Option<std::time::Instant>,
+}
+
+impl parallax::gpui::Global for AppActions {}
+
+/// Whether a flow may start: no other live flow is pending. Pure, so the expiry is testable.
+fn flow_accepts(pending: FileFlow, since: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    pending == FileFlow::Idle || since.is_none_or(|at| now.duration_since(at) >= FLOW_STALE)
+}
+
+fn begin_flow(cx: &mut App, flow: FileFlow) -> bool {
+    let now = cx.background_executor().now();
+    let slot = cx.default_global::<AppActions>();
+    if !flow_accepts(slot.flow, slot.flow_since, now) {
+        return false;
+    }
+    slot.flow = flow;
+    slot.flow_since = Some(now);
+    true
+}
+
+fn end_flow(cx: &mut App) {
+    let slot = cx.default_global::<AppActions>();
+    slot.flow = FileFlow::Idle;
+    slot.flow_since = None;
+}
+
+/// A cooldown keyed on the test-aware executor clock: whether an action may run now.
+fn cooldown_elapsed(last: Option<std::time::Instant>, now: std::time::Instant, wait: Duration) -> bool {
+    last.is_none_or(|at| now.duration_since(at) >= wait)
+}
+
+fn new_window_allowed(cx: &mut App) -> bool {
+    let now = cx.background_executor().now();
+    let slot = cx.default_global::<AppActions>();
+    if !cooldown_elapsed(slot.new_window_at, now, NEW_WINDOW_COOLDOWN) {
+        return false;
+    }
+    slot.new_window_at = Some(now);
+    true
+}
+
+fn quit_allowed(cx: &mut App) -> bool {
+    let now = cx.background_executor().now();
+    let slot = cx.default_global::<AppActions>();
+    if !cooldown_elapsed(slot.quit_at, now, QUIT_COOLDOWN) {
+        return false;
+    }
+    slot.quit_at = Some(now);
+    true
+}
+
+
 pub(super) fn install(cx: &mut App) {
     use MenuItem::Separator;
     native::init(cx);
+    let mut file_items = vec![
+        MenuItem::action("New Document", NewDocument),
+        MenuItem::action("Open a Copy…", OpenDocumentCopy),
+        Separator,
+        MenuItem::action("Save to Vault", SaveDocument),
+        MenuItem::action("Export Document…", ExportDocument),
+        MenuItem::action("Export Plain Text…", ExportText),
+        MenuItem::action("Export Markdown…", ExportMarkdown),
+        MenuItem::action("Export Web Page…", ExportHtml),
+        MenuItem::action("Export PDF…", ExportPdf),
+        MenuItem::action("Export Word Document…", ExportDocx),
+        Separator,
+        MenuItem::action("Import PDF…", ImportPdf),
+        MenuItem::action("Import Word Document…", ImportDocx),
+        MenuItem::action("Import Pages Document…", ImportPages),
+        MenuItem::action("Import Web Page (HTML)…", ImportHtml),
+        MenuItem::action("Insert Image from File…", ImportImageFile),
+        MenuItem::action("Show Document Vault", ShowVault),
+    ];
+    // macOS keeps Quit in the app menu; elsewhere it belongs at the end of File.
+    if !cfg!(target_os = "macos") {
+        file_items.push(Separator);
+        file_items.push(MenuItem::action("Quit everyword", QuitEditor));
+    }
     let mut menus = vec![
-        Menu::new("File").items([
-            MenuItem::action("New Document", NewDocument),
-            MenuItem::action("Open a Copy…", OpenDocumentCopy),
-            Separator,
-            MenuItem::action("Save to Vault", SaveDocument),
-            MenuItem::action("Export Document…", ExportDocument),
-            MenuItem::action("Export Plain Text…", ExportText),
-            MenuItem::action("Export Markdown…", ExportMarkdown),
-            MenuItem::action("Export Web Page…", ExportHtml),
-            MenuItem::action("Export PDF…", ExportPdf),
-            MenuItem::action("Export Word Document…", ExportDocx),
-            Separator,
-            MenuItem::action("Import PDF…", ImportPdf),
-            MenuItem::action("Import Word Document…", ImportDocx),
-            MenuItem::action("Import Pages Document…", ImportPages),
-            MenuItem::action("Import Web Page (HTML)…", ImportHtml),
-            MenuItem::action("Insert Image from File…", ImportImageFile),
-            MenuItem::action("Show Document Vault", ShowVault),
-        ]),
+        Menu::new("File").items(file_items),
         Menu::new("Edit").items([
             MenuItem::action("Undo", Undo),
             MenuItem::action("Redo", Redo),
@@ -68,6 +155,10 @@ pub(super) fn install(cx: &mut App) {
     }
     native::set_app_menus(cx, menus);
     cx.on_action(|_: &NewDocument, cx| {
+        // A held Ctrl/Cmd+N or an excited burst is one new document, not ten windows.
+        if !new_window_allowed(cx) {
+            return;
+        }
         let mut doc = Document::new(
             "",
             "Untitled Document",
@@ -78,6 +169,10 @@ pub(super) fn install(cx: &mut App) {
         }
     });
     cx.on_action(|_: &QuitEditor, cx| {
+        // Held quit: one flush and at most one alert, never one dialog per key repeat.
+        if !quit_allowed(cx) {
+            return;
+        }
         // Quit flushes every open document first; a failed save blocks the quit with the same
         // explanation window close gives, instead of vanishing into a log line.
         let shells: Vec<_> = cx
@@ -141,6 +236,10 @@ fn open_working_copy(mut document: Document, vault: Option<Vault>, cx: &mut App)
 }
 
 pub(super) fn pick_document(vault: Option<Vault>, window: &mut Window, cx: &mut App) {
+    // One file dialog at a time: repeated Open presses while it is up are ignored.
+    if !begin_flow(cx, FileFlow::Open) {
+        return;
+    }
     let dialog = native::pick_files(
         window,
         cx,
@@ -164,10 +263,13 @@ pub(super) fn pick_document(vault: Option<Vault>, window: &mut Window, cx: &mut 
                 Ok(Some(doc))
             }
             .await;
-            let _ = cx.update(|window, cx| match result {
-                Ok(Some(doc)) => open_working_copy(doc, vault, cx),
-                Ok(None) => {}
-                Err(error) => show_error("Couldn’t open document", error, window, cx),
+            let _ = cx.update(|window, cx| {
+                end_flow(cx);
+                match result {
+                    Ok(Some(doc)) => open_working_copy(doc, vault, cx),
+                    Ok(None) => {}
+                    Err(error) => show_error("Couldn’t open document", error, window, cx),
+                }
             });
         })
         .detach();
@@ -243,6 +345,9 @@ impl ImportKind {
 
 /// File ▸ Import…: pick a file, decode it off the UI thread, open it as a working copy.
 pub(super) fn pick_import(vault: Option<Vault>, kind: ImportKind, window: &mut Window, cx: &mut App) {
+    if !begin_flow(cx, FileFlow::Import) {
+        return;
+    }
     let dialog = native::pick_files(window, cx, native::FilePick::new().filter(kind.filter()));
     window
         .spawn(cx, async move |cx| {
@@ -260,10 +365,13 @@ pub(super) fn pick_import(vault: Option<Vault>, kind: ImportKind, window: &mut W
                     .map(Some)
             }
             .await;
-            let _ = cx.update(|window, cx| match result {
-                Ok(Some(doc)) => open_working_copy(doc, vault, cx),
-                Ok(None) => {}
-                Err(error) => show_error("Couldn’t import document", error, window, cx),
+            let _ = cx.update(|window, cx| {
+                end_flow(cx);
+                match result {
+                    Ok(Some(doc)) => open_working_copy(doc, vault, cx),
+                    Ok(None) => {}
+                    Err(error) => show_error("Couldn’t import document", error, window, cx),
+                }
             });
         })
         .detach();
@@ -273,6 +381,9 @@ impl EditorShell {
     /// File ▸ Insert Image from File…: pick a real image, sniff its size, stage it in the
     /// figure sheet (crop / fit / next-page rules apply exactly as to built-in figures).
     pub(super) fn pick_image_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !begin_flow(cx, FileFlow::Import) {
+            return;
+        }
         let dialog = native::pick_files(
             window,
             cx,
@@ -298,7 +409,9 @@ impl EditorShell {
                     }
                 }
                 .await;
-                let _ = cx.update(|window, cx| match result {
+                let _ = cx.update(|window, cx| {
+                    end_flow(cx);
+                    match result {
                     Ok(Some((bytes, intrinsic, format, asset_id))) => {
                         if let Some(shell) = weak.upgrade() {
                             shell.update(cx, |this, cx| {
@@ -321,6 +434,7 @@ impl EditorShell {
                     }
                     Ok(None) => {}
                     Err(error) => show_error("Couldn’t insert image", error, window, cx),
+                    }
                 });
             })
             .detach();
@@ -329,12 +443,17 @@ impl EditorShell {
 
 impl EditorShell {
     pub(super) fn export(&self, export: Export, window: &mut Window, cx: &mut Context<Self>) {
+        // A repeated Export command while the save dialog is up opens no second dialog.
+        if !begin_flow(cx, FileFlow::Export) {
+            return;
+        }
         let title = export_stem(&self.document.title);
         let file = match export {
             Export::Document => match Vault::document_bytes(&self.document) {
                 Ok(bytes) => native::SaveFile::new(format!("{title}.ewd.json"), bytes)
                     .filter(document_filter()),
                 Err(error) => {
+                    end_flow(cx);
                     return show_error("Couldn’t export document", error.to_string(), window, cx);
                 }
             },
@@ -352,11 +471,13 @@ impl EditorShell {
         let dialog = native::save_file(window, cx, file);
         window
             .spawn(cx, async move |cx| {
-                if let Err(error) = dialog.await {
-                    let _ = cx.update(|window, cx| {
-                        show_error("Couldn’t export document", error.to_string(), window, cx)
-                    });
-                }
+                let result = dialog.await;
+                let _ = cx.update(|window, cx| {
+                    end_flow(cx);
+                    if let Err(error) = result {
+                        show_error("Couldn’t export document", error.to_string(), window, cx);
+                    }
+                });
             })
             .detach();
     }
@@ -385,7 +506,7 @@ fn export_stem(title: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::export_stem;
+    use super::{FLOW_STALE, NEW_WINDOW_COOLDOWN, export_stem, flow_accepts, FileFlow};
 
     #[test]
     fn export_stems_are_filesystem_safe() {
@@ -403,5 +524,36 @@ mod tests {
         for (title, expected) in cases {
             assert_eq!(export_stem(title), expected, "stem: {title:?}");
         }
+    }
+
+    /// One file flow at a time; a flow whose window died while its dialog was up expires instead
+    /// of locking every file command forever.
+    #[test]
+    fn one_file_flow_at_a_time_with_expiry() {
+        use std::time::Instant;
+        let now = Instant::now();
+        // (name, pending flow, pending since, may start a new flow?)
+        let cases = [
+            ("idle", FileFlow::Idle, None, true),
+            ("busy", FileFlow::Export, Some(now), false),
+            ("busy import", FileFlow::Import, Some(now), false),
+            ("stale", FileFlow::Export, Some(now - FLOW_STALE), true),
+            ("pending without a stamp", FileFlow::Open, None, true),
+        ];
+        for (name, flow, since, allowed) in cases {
+            assert_eq!(flow_accepts(flow, since, now), allowed, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn new_window_cooldown_is_short_and_expires() {
+        use super::cooldown_elapsed;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        assert!(cooldown_elapsed(None, now, NEW_WINDOW_COOLDOWN));
+        assert!(!cooldown_elapsed(Some(now), now, NEW_WINDOW_COOLDOWN));
+        assert!(!cooldown_elapsed(Some(now - NEW_WINDOW_COOLDOWN / 2), now, NEW_WINDOW_COOLDOWN));
+        assert!(cooldown_elapsed(Some(now - NEW_WINDOW_COOLDOWN), now, NEW_WINDOW_COOLDOWN));
+        assert!(cooldown_elapsed(Some(now - Duration::from_secs(1)), now, NEW_WINDOW_COOLDOWN));
     }
 }

@@ -21,7 +21,7 @@ use everyword_core::{
     BlockKind, ChecklistItem, DocPos, Document, ExportFormat, FitOutcome, ImageStagingEvent, ImageStagingState,
     ImageVisualKind, ListKind, StyleSet, TemplateKind,
 };
-use parallax::gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, point, px, size};
+use parallax::gpui::{AppContext as _, Entity, Modifiers, Pixels, Point, TestAppContext, VisualTestContext, point, px, size};
 use parallax::widgets::Root;
 
 fn setup_editor(
@@ -50,6 +50,35 @@ fn setup_editor_with_vault(
     vcx.run_until_parked();
     let shell = shell_slot.expect("EditorShell initialized");
     (shell, vcx)
+}
+
+/// The bounds of the topmost accessible node with `label`, in physical pixels.
+fn a11y_top_bounds(vcx: &mut VisualTestContext, label: &str) -> (f64, f64, f64, f64) {
+    vcx.simulate_accessibility_activation();
+    for _ in 0..2 {
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+    }
+    vcx.a11y_tree_updates()
+        .iter()
+        .flat_map(|update| update.nodes.iter())
+        .filter(|(_, node)| node.label() == Some(label))
+        .filter_map(|(_, node)| {
+            node.bounds().map(|bounds| (bounds.x0, bounds.x1, bounds.y0, bounds.y1))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .expect("accessible control")
+}
+
+/// The logical-pixel centre of an accessible control, ready for `simulate_click`.
+fn a11y_center(vcx: &mut VisualTestContext, label: &str) -> Point<Pixels> {
+    let (x0, x1, y0, y1) = a11y_top_bounds(vcx, label);
+    let scale = f64::from(vcx.update(|window, _| window.scale_factor()));
+    #[allow(clippy::cast_possible_truncation)]
+    point(px(((x0 + x1) / 2. / scale) as f32), px(((y0 + y1) / 2. / scale) as f32))
 }
 
 #[parallax::gpui::test]
@@ -687,35 +716,11 @@ fn title_field_starts_with_a_leading_caret(cx: &mut TestAppContext) {
 fn bar_title_does_not_overlap_the_navigator_button(cx: &mut TestAppContext) {
     let (_shell, vcx) = setup_editor(cx, showcase_document());
     vcx.dispatch_action(everyword_app::Find);
-    vcx.simulate_accessibility_activation();
-    for _ in 0..2 {
-        vcx.update(|window, cx| {
-            window.refresh();
-            let _ = window.draw(cx);
-        });
-        vcx.run_until_parked();
-    }
-    let nodes: Vec<(String, f64, f64, f64)> = vcx
-        .a11y_tree_updates()
-        .iter()
-        .flat_map(|update| update.nodes.iter())
-        .filter_map(|(_, node)| {
-            let bounds = node.bounds()?;
-            Some((node.label().unwrap_or_default().to_string(), bounds.x0, bounds.x1, bounds.y0))
-        })
-        .collect();
-    let bar_node = |label: &str| {
-        nodes
-            .iter()
-            .filter(|(text, ..)| text == label)
-            .min_by(|a, b| a.3.total_cmp(&b.3))
-            .map(|(_, x0, x1, _)| (*x0, *x1))
-    };
-    let title = bar_node("Document title").expect("title field node");
-    let navigator = bar_node("Pages and outline").expect("navigator button node");
+    let (title_x0, _, _, _) = a11y_top_bounds(vcx, "Document title");
+    let (_, navigator_x1, _, _) = a11y_top_bounds(vcx, "Pages and outline");
     assert!(
-        title.0 >= navigator.1 - 1.0,
-        "the title field ({title:?}) starts left of the navigator button's end ({navigator:?})"
+        title_x0 >= navigator_x1 - 1.0,
+        "the title field (starts {title_x0}) overlaps the navigator button (ends {navigator_x1})"
     );
 }
 
@@ -727,6 +732,81 @@ fn an_untitled_document_uses_the_app_window_title(cx: &mut TestAppContext) {
     let _ = doc.push_paragraph("body", "");
     let (_, vcx) = setup_editor(cx, doc);
     assert_eq!(vcx.window_title().as_deref(), Some("everyword"));
+}
+
+/// A burst of Export clicks opens one save dialog and nothing is queued behind it: once that one
+/// completes, the next Export works normally.
+#[parallax::gpui::test]
+fn export_spam_opens_one_dialog_and_stays_usable(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("temporary export directory");
+    let (_shell, vcx) = setup_editor(cx, Document::sample_assignment());
+    let first = dir.path().join("burst.pdf");
+    for _ in 0..10 {
+        vcx.dispatch_action(everyword_app::ExportPdf);
+    }
+    vcx.simulate_new_path_selection(|_| Some(first.clone()));
+    vcx.run_until_parked();
+    assert!(first.exists(), "the one dialog wrote its file");
+
+    // The flow guard released: a later export opens its own dialog instead of being stuck.
+    let second = dir.path().join("again.pdf");
+    vcx.dispatch_action(everyword_app::ExportPdf);
+    vcx.simulate_new_path_selection(|_| Some(second.clone()));
+    vcx.run_until_parked();
+    assert!(second.exists());
+}
+
+/// Clicking Save snapshot ten times quickly writes one version; after the cooldown a click writes
+/// the next one.
+#[parallax::gpui::test]
+fn snapshot_click_burst_writes_one_version(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("temporary vault");
+    let vault = everyword_store::Vault::open(dir.path()).expect("vault opens");
+    let doc = Document::sample_assignment();
+    let id = doc.id.clone();
+    let (shell, vcx) = setup_editor_with_vault(cx, doc, Some(vault.clone()));
+    vcx.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            for _ in 0..10 {
+                s.save_snapshot_now(cx);
+            }
+        });
+    });
+    assert_eq!(vault.list_snapshots(&id).expect("snapshots").len(), 1);
+
+    vcx.executor().advance_clock(std::time::Duration::from_secs(2));
+    vcx.update(|_, cx| shell.update(cx, |s, cx| s.save_snapshot_now(cx)));
+    assert_eq!(vault.list_snapshots(&id).expect("snapshots").len(), 2);
+}
+
+/// The bar's Figure button is idempotent: a burst while the sheet is open neither cancels it nor
+/// resets a size the user just adjusted.
+#[parallax::gpui::test]
+fn figure_button_burst_keeps_one_staged_sheet(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup_editor(cx, showcase_document());
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.open_image_staging_for_test(ImageVisualKind::CircuitSchematic, window, cx);
+            s.dispatch_image_staging(ImageStagingEvent::ShrinkToFit, window, cx);
+        });
+    });
+    let staged_width = |vcx: &mut VisualTestContext| {
+        shell.read_with(vcx, |s, _| match s.image_staging() {
+            ImageStagingState::Staging { width_pt, .. } => *width_pt,
+            ImageStagingState::Closed => 0.0,
+        })
+    };
+    let fitted = staged_width(vcx);
+    assert!(fitted > 0.0);
+
+    let at = a11y_center(vcx, "Stage a figure");
+    for _ in 0..5 {
+        vcx.simulate_click(at, Modifiers::none());
+    }
+    shell.read_with(vcx, |s, _| {
+        assert!(matches!(s.image_staging(), ImageStagingState::Staging { .. }), "the sheet stays open");
+    });
+    assert_eq!(staged_width(vcx), fitted, "the adjusted size is untouched");
 }
 
 /// Clipboard actions while editing a header/footer cell must target the band (paste) or be inert
