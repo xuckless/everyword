@@ -612,7 +612,10 @@ fn document_panel(view: Entity<EditorShell>, cx: &mut App) -> AnyElement {
         .on_change(move |ix, window, cx| {
             set_paper.update(cx, |this, cx| {
                 if let Some(&(setup, _)) = PAPERS.get(ix) {
-                    this.edit(EditGroup::Discrete, cx, |d| d.page_setup = setup);
+                    // Changing paper keeps the orientation the document is in.
+                    this.edit(EditGroup::Discrete, cx, |d| {
+                        d.page_setup = setup.oriented(d.page_setup.is_landscape());
+                    });
                     // The new paper brings its own margins; keep the margin fields in step.
                     this.sync_inspector_widgets(window, cx);
                 }
