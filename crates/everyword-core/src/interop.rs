@@ -1377,6 +1377,8 @@ fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>, rels: &BTree
     let mut suppress = 0usize;
     // Open w:hyperlink elements, innermost last: resolved target or None.
     let mut link_stack: Vec<Option<String>> = Vec::new();
+    // A <w:br w:type="page"/> ends its paragraph: the break is owed to the next one.
+    let mut break_before_next = false;
     for piece in pieces(xml) {
         match piece {
             Piece::Open(inside, name) => {
@@ -1387,7 +1389,7 @@ fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>, rels: &BTree
                             runs: Vec::new(),
                             embeds: Vec::new(),
                             alt: None,
-                            page_break_before: false,
+                            page_break_before: std::mem::take(&mut break_before_next),
                             list: None,
                             indent: 0,
                         });
@@ -1471,7 +1473,8 @@ fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>, rels: &BTree
                             if name == "br"
                                 && attr_value(inside, "w:type").or_else(|| attr_value(inside, "type")).as_deref() == Some("page")
                             {
-                                p.page_break_before = true;
+                                // The break follows this paragraph; the next one owes it.
+                                break_before_next = true;
                             } else {
                                 let text = if name == "br" { "\n" } else { "\t" };
                                 push_run(p, text.to_string(), run_fmt.clone());
@@ -1841,7 +1844,7 @@ pub fn import_docx(bytes: &[u8], id: impl Into<String>) -> InteropResult<Documen
                                     visual: ImageVisualKind::External,
                                     align: TextAlign::Left,
                                     crop: Default::default(),
-                                    page_break_before: false,
+                                    page_break_before: para.page_break_before,
                                     asset_bytes: data.to_vec(),
                                     asset_format: format.to_string(),
                                 },
@@ -3069,6 +3072,40 @@ mod tests {
         assert_eq!(doc.header_footer.footer.left, "L");
         assert_eq!(doc.header_footer.footer.center, "{page} of {total}");
         assert_eq!(doc.header_footer.footer.right, "R");
+        Ok(())
+    }
+
+    #[test]
+    fn docx_page_breaks_land_before_the_following_block() -> Result<(), crate::CoreError> {
+        // <w:br w:type="page"/> ends the current paragraph: the break belongs before the
+        // NEXT paragraph, and a picture paragraph's pageBreakBefore travels to the figure.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&10u32.to_be_bytes());
+        png.extend_from_slice(&10u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let document = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body><w:p><w:r><w:t>End</w:t><w:br w:type="page"/></w:r></w:p><w:p><w:r><w:t>Next</w:t></w:r></w:p><w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:drawing><pic:pic><pic:blipFill><a:blip r:embed="rId5"/></pic:blipFill></pic:pic></w:drawing></w:r></w:p></w:body></w:document>"#;
+        let rels = r#"<Relationships><Relationship Id="rId5" Target="media/image1.png"/></Relationships>"#;
+        let bytes = zip_store(&[
+            ("word/document.xml", document.as_bytes()),
+            ("word/_rels/document.xml.rels", rels.as_bytes()),
+            ("word/media/image1.png", &png),
+        ]);
+        let doc = import_docx(&bytes, "imp")?;
+        let para_break = |text: &str| {
+            doc.blocks.iter().find(|b| b.plain_text() == text).and_then(|b| match &b.kind {
+                BlockKind::Paragraph { page_break_before, .. } => Some(*page_break_before),
+                _ => None,
+            })
+        };
+        assert_eq!(para_break("End"), Some(false), "the break ends End, it does not precede it");
+        assert_eq!(para_break("Next"), Some(true), "the break precedes Next");
+        let image = doc.blocks.iter().find_map(|b| match &b.kind {
+            BlockKind::Image(img) => Some(img.clone()),
+            _ => None,
+        });
+        assert!(matches!(image, Some(ref img) if img.page_break_before), "the figure keeps its pageBreakBefore: {image:?}");
         Ok(())
     }
 
