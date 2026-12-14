@@ -49,6 +49,38 @@ fn download_pack_inner(spec: &ModelPackSpec, dir: &Path, tx: &Sender<DownloadMsg
     Ok(())
 }
 
+/// Streams a download body to `out`, hashing as it goes, and aborts the moment the body
+/// passes the catalogue `limit`: a wrong or hostile stream must stop at its declared size,
+/// not fill the disk before the after-the-fact size check ever runs.
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
+fn stream_bounded(
+    reader: &mut dyn std::io::Read,
+    out: &mut impl std::io::Write,
+    hasher: &mut sha2::Sha256,
+    limit: u64,
+    done_before: u64,
+    total: u64,
+    tx: &Sender<DownloadMsg>,
+) -> Result<u64, String> {
+    use sha2::Digest as _;
+    let mut written: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buf).map_err(|e| format!("read: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        written += read as u64;
+        if written > limit {
+            return Err(format!("stream exceeded the catalogue size ({written} > {limit} bytes)"));
+        }
+        out.write_all(&buf[..read]).map_err(|e| format!("write: {e}"))?;
+        hasher.update(&buf[..read]);
+        report(&(done_before + written), total, tx);
+    }
+    Ok(written)
+}
+
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn download_file(
     spec: &ModelPackSpec,
@@ -58,7 +90,6 @@ fn download_file(
     total: u64,
     tx: &Sender<DownloadMsg>,
 ) -> Result<(), String> {
-    use std::io::{Read, Write};
     use sha2::{Digest, Sha256};
 
     let dest = dir.join(file.path);
@@ -71,7 +102,15 @@ fn download_file(
         return Ok(());
     }
     let url = format!("https://huggingface.co/{}/resolve/main/{}", spec.repo, file.path);
-    let mut request = ureq::get(&url);
+    // Bounded waits: a stalled connection fails instead of wedging the pack in
+    // Downloading forever (per-read budget, so a slow-but-alive transfer still finishes).
+    let agent = ureq::Agent::new_with_config(
+        ureq::config::Config::builder()
+            .timeout_connect(Some(std::time::Duration::from_secs(15)))
+            .timeout_per_read(Some(std::time::Duration::from_secs(30)))
+            .build(),
+    );
+    let mut request = agent.get(&url);
     if let Some(token) = hf_token() {
         request = request.header("Authorization", format!("Bearer {token}"));
     }
@@ -83,18 +122,22 @@ fn download_file(
     };
     let mut out = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
     let mut hasher = Sha256::new();
-    let mut written: u64 = 0;
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let read = response.body_mut().as_reader().read(&mut buf).map_err(|e| format!("{url}: {e}"))?;
-        if read == 0 {
-            break;
+    let written = match stream_bounded(
+        &mut response.body_mut().as_reader(),
+        &mut out,
+        &mut hasher,
+        file.size,
+        *done_bytes,
+        total,
+        tx,
+    ) {
+        Ok(written) => written,
+        Err(e) => {
+            drop(out);
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("{}: {e}", file.path));
         }
-        out.write_all(&buf[..read]).map_err(|e| format!("{}: {e}", part.display()))?;
-        hasher.update(&buf[..read]);
-        written += read as u64;
-        report(&(*done_bytes + written), total, tx);
-    }
+    };
     drop(out);
     let digest = format!("{:x}", hasher.finalize());
     if written != file.size || digest != file.sha256 {
@@ -1420,6 +1463,28 @@ mod tests {
         for (name, (text, expected)) in cases.iter().enumerate() {
             let got: Vec<&str> = bpe_chunks(text).into_iter().map(|r| &text[r]).collect();
             assert_eq!(got, *expected, "case: {name} {text:?}");
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_family = "wasm")))]
+    #[test]
+    fn download_stream_stops_at_the_catalogue_size() {
+        use sha2::Digest as _;
+        use std::io::Cursor;
+        let (tx, _rx) = std::sync::mpsc::channel::<DownloadMsg>();
+        let cases: [(u64, bool); 2] = [(50, false), (100, true)];
+        for (limit, fits) in cases {
+            let input = vec![7u8; 100];
+            let mut reader = Cursor::new(input.clone());
+            let mut out: Vec<u8> = Vec::new();
+            let mut hasher = sha2::Sha256::new();
+            let got = stream_bounded(&mut reader, &mut out, &mut hasher, limit, 0, 100, &tx);
+            assert_eq!(got.is_ok(), fits, "limit {limit}");
+            if fits {
+                assert_eq!(out, input, "an exact-size stream lands intact");
+            } else {
+                assert!(out.len() < input.len(), "an oversized stream stops early, wrote {} of {}", out.len(), input.len());
+            }
         }
     }
 
