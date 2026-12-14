@@ -1138,6 +1138,29 @@ fn rich_clipboard_paste_survives_and_fills(cx: &mut TestAppContext) {
     });
 }
 
+/// A pasted URL becomes a real link (autoformat), and Cmd/Ctrl+click leaves the caret put
+/// while opening it (the test platform records the open instead of launching a browser).
+#[parallax::gpui::test]
+fn pasted_urls_linkify(cx: &mut TestAppContext) {
+    let mut doc = Document::new("lk", "Links", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "see  end");
+    let (shell, vcx) = setup_editor(cx, doc);
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.set_caret_for_test(DocPos::at(0, 4), window, cx));
+    });
+    vcx.write_to_clipboard(parallax::gpui::ClipboardItem::new_string("https://example.com/path".to_string()));
+    vcx.dispatch_action(PasteClipboard);
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.document().blocks[0].plain_text(), "see https://example.com/path end");
+        assert_eq!(
+            s.document().link_at(DocPos::at(0, 10)).as_deref(),
+            Some("https://example.com/path"),
+            "pasted URL is a link"
+        );
+        assert_eq!(s.document().link_at(DocPos::at(0, 1)), None, "plain text is not");
+    });
+}
+
 const fn build_png_1x1() -> [u8; 70] {
     // Placeholder replaced below by a real encoder-free literal where possible.
     let mut out = [0u8; 70];

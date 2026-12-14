@@ -882,7 +882,7 @@ const DOCX_NS: &str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessin
     xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
     xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"";
 
-fn docx_run(text: &str, format: &TextFormat, mono: bool) -> String {
+fn docx_run(text: &str, format: &TextFormat, mono: bool, links: &BTreeMap<String, String>) -> String {
     let mut props = String::new();
     let family = format.font_family.as_deref().filter(|f| !f.is_empty());
     if mono || format.has(FormatFlag::InlineCode) {
@@ -919,11 +919,15 @@ fn docx_run(text: &str, format: &TextFormat, mono: bool) -> String {
         props.push_str(&format!("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{rgb:06X}\"/>"));
     }
     let preserved = if text.starts_with(' ') || text.ends_with(' ') { " xml:space=\"preserve\"" } else { "" };
-    format!(
+    let run = format!(
         "<w:r>{}<w:t{preserved}>{}</w:t></w:r>",
         if props.is_empty() { String::new() } else { format!("<w:rPr>{props}</w:rPr>") },
         xml_escape(text)
-    )
+    );
+    match format.link.as_ref().and_then(|href| links.get(href)) {
+        Some(rid) => format!("<w:hyperlink r:id=\"{rid}\">{run}</w:hyperlink>"),
+        None => run,
+    }
 }
 
 fn docx_paragraph(style_id: Option<&str>, jc: Option<&str>, break_before: bool, body: String) -> String {
@@ -955,6 +959,7 @@ fn docx_style_for(block_style: &str) -> Option<&'static str> {
 fn docx_band_cells_xml(cells: &[String; 3]) -> String {
     // `{page}`/`{total}` become real PAGE/NUMPAGES fields inside the cell paragraph;
     // surrounding text stays literal runs in the same paragraph.
+    let no_links: BTreeMap<String, String> = BTreeMap::new();
     let cell = |text: &str| {
         let mut runs = String::new();
         let mut rest = text;
@@ -967,13 +972,13 @@ fn docx_band_cells_xml(cells: &[String; 3]) -> String {
                 (None, Some(b)) => (b, "{total}", " NUMPAGES "),
                 (Some(a), Some(_)) => (a, "{page}", " PAGE "),
                 (None, None) => {
-                    runs.push_str(&docx_run(rest, &TextFormat::default(), false));
+                    runs.push_str(&docx_run(rest, &TextFormat::default(), false, &no_links));
                     break;
                 }
             };
             let _ = instr;
             let instr_text = if token == "{page}" { " PAGE " } else { " NUMPAGES " };
-            runs.push_str(&docx_run(&rest[..at], &TextFormat::default(), false));
+            runs.push_str(&docx_run(&rest[..at], &TextFormat::default(), false, &no_links));
             runs.push_str(&format!(
                 "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\">{instr_text}</w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
             ));
@@ -991,6 +996,18 @@ fn docx_band_cells_xml(cells: &[String; 3]) -> String {
 /// Word `.docx` export: styles, headings, header/footer bands (real PAGE fields), code
 /// blocks (monospace, shaded), tables, checklists, and embedded real images.
 pub fn export_docx(doc: &Document) -> Vec<u8> {
+    // Hyperlink targets get relationship ids in first-use order (media owns rId10+).
+    let mut links: BTreeMap<String, String> = BTreeMap::new();
+    for block in &doc.blocks {
+        if let BlockKind::Paragraph { runs, .. } = &block.kind {
+            for run in runs {
+                if let Some(href) = &run.format.link {
+                    let n = links.len() + 1;
+                    links.entry(href.clone()).or_insert_with(|| format!("rIdL{n}"));
+                }
+            }
+        }
+    }
     let mut media: Vec<(String, String, Vec<u8>)> = Vec::new(); // (rel id, part name, bytes)
     let mut body = String::new();
     let prefixes = doc.resolved_prefixes();
@@ -1007,9 +1024,9 @@ pub fn export_docx(doc: &Document) -> Vec<u8> {
                 // definitions: bake the marker into the paragraph so `Q1.`/`1.` survive export.
                 let number_is_bold = doc.styles.get(&block.style).is_some_and(|s| s.numbering.is_some());
                 let marker = prefixes[idx].as_ref().map_or_else(String::new, |prefix| {
-                    docx_run(prefix, &TextFormat { bold: number_is_bold, ..Default::default() }, false)
+                    docx_run(prefix, &TextFormat { bold: number_is_bold, ..Default::default() }, false, &links)
                 });
-                let runs_xml: String = runs.iter().map(|r| docx_run(&r.text, &r.format, false)).collect();
+                let runs_xml: String = runs.iter().map(|r| docx_run(&r.text, &r.format, false, &links)).collect();
                 let break_before = matches!(block.kind, BlockKind::Paragraph { page_break_before: true, .. });
                 body.push_str(&docx_paragraph(
                     docx_style_for(block.style.as_str()),
@@ -1020,7 +1037,7 @@ pub fn export_docx(doc: &Document) -> Vec<u8> {
             }
             BlockKind::Code(code) => {
                 for line in code.source.split('\n') {
-                    body.push_str(&docx_paragraph(Some("Code"), None, false, docx_run(line, &TextFormat::default(), true)));
+                    body.push_str(&docx_paragraph(Some("Code"), None, false, docx_run(line, &TextFormat::default(), true, &links)));
                 }
                 if code.source.is_empty() {
                     body.push_str(&docx_paragraph(Some("Code"), None, false, String::new()));
@@ -1036,7 +1053,7 @@ pub fn export_docx(doc: &Document) -> Vec<u8> {
                         let format = TextFormat { bold: is_header, ..Default::default() };
                         let paras: String = text
                             .split('\n')
-                            .map(|l| docx_paragraph(None, None, false, docx_run(l, &format, false)))
+                            .map(|l| docx_paragraph(None, None, false, docx_run(l, &format, false, &links)))
                             .collect();
                         cells.push_str(&format!("<w:tc>{paras}</w:tc>"));
                     }
@@ -1070,7 +1087,7 @@ pub fn export_docx(doc: &Document) -> Vec<u8> {
                     );
                     body.push_str(&docx_paragraph(None, None, img.page_break_before, drawing));
                 } else {
-                    body.push_str(&docx_paragraph(None, None, img.page_break_before, docx_run(&img.alt_text, &TextFormat { italic: true, ..Default::default() }, false)));
+                    body.push_str(&docx_paragraph(None, None, img.page_break_before, docx_run(&img.alt_text, &TextFormat { italic: true, ..Default::default() }, false, &links)));
                 }
             }
             BlockKind::Divider => {
@@ -1080,11 +1097,11 @@ pub fn export_docx(doc: &Document) -> Vec<u8> {
                 for item in &list.items {
                     let text = format!("{} {}", if item.done { "☑" } else { "☐" }, item.text);
                     let format = TextFormat { strikethrough: item.done, ..Default::default() };
-                    body.push_str(&docx_paragraph(None, None, false, docx_run(&text, &format, false)));
+                    body.push_str(&docx_paragraph(None, None, false, docx_run(&text, &format, false, &links)));
                 }
             }
             BlockKind::Math(math) => {
-                body.push_str(&docx_paragraph(None, Some("center"), false, docx_run(&math.source, &TextFormat { italic: math.display, ..Default::default() }, false)));
+                body.push_str(&docx_paragraph(None, Some("center"), false, docx_run(&math.source, &TextFormat { italic: math.display, ..Default::default() }, false, &links)));
             }
         }
     }
@@ -1144,6 +1161,12 @@ pub fn export_docx(doc: &Document) -> Vec<u8> {
         rels.push_str(&format!(
             "<Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"{}\"/>",
             part.strip_prefix("word/").unwrap_or(part)
+        ));
+    }
+    for (href, rid) in &links {
+        rels.push_str(&format!(
+            "<Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{}\" TargetMode=\"External\"/>",
+            xml_escape(href)
         ));
     }
     let core_xml = format!(
@@ -1279,7 +1302,7 @@ fn docx_list_map(xml: &str) -> BTreeMap<String, ListKind> {
         .collect()
 }
 
-fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>) -> Vec<DocxBlock> {
+fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>, rels: &BTreeMap<String, String>) -> Vec<DocxBlock> {
     let mut blocks: Vec<DocxBlock> = Vec::new();
     let mut para: Option<DocxPara> = None;
     let mut run_fmt = TextFormat::default();
@@ -1293,6 +1316,8 @@ fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>) -> Vec<DocxB
     // Depth inside w:instrText / w:delText: field instructions and tracked deletions are not
     // document text and must never import as literal runs.
     let mut suppress = 0usize;
+    // Open w:hyperlink elements, innermost last: resolved target or None.
+    let mut link_stack: Vec<Option<String>> = Vec::new();
     for piece in pieces(xml) {
         match piece {
             Piece::Open(inside, name) => {
@@ -1407,6 +1432,13 @@ fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>) -> Vec<DocxB
                         }
                     }
                     "instrText" | "delText" => suppress += 1,
+                    "hyperlink" => {
+                        let target = attr_value(inside, "r:id")
+                            .or_else(|| attr_value(inside, "id"))
+                            .and_then(|rid| rels.get(&rid).cloned())
+                            .or_else(|| attr_value(inside, "w:anchor").map(|anchor| format!("#{anchor}")));
+                        link_stack.push(target);
+                    }
                     "tblHeader" => {
                         // Marks the innermost table's first row as a repeating header.
                         if tables.last().is_some_and(|t| t.is_empty())
@@ -1437,6 +1469,9 @@ fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>) -> Vec<DocxB
                         }
                     }
                     "instrText" | "delText" => suppress = suppress.saturating_sub(1),
+                    "hyperlink" => {
+                        link_stack.pop();
+                    }
                     "rPr" => in_rpr = false,
                     "tc" => {
                         if let (Some(r), Some(c)) = (rows.last_mut(), cells.pop()) {
@@ -1473,7 +1508,9 @@ fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>) -> Vec<DocxB
                 {
                     let text = xml_unescape(text);
                     if !text.is_empty() {
-                        push_run(p, text, run_fmt.clone());
+                        let mut fmt = run_fmt.clone();
+                        fmt.link = link_stack.last().cloned().flatten();
+                        push_run(p, text, fmt);
                     }
                 }
             }
@@ -1564,7 +1601,7 @@ pub fn import_docx(bytes: &[u8], id: impl Into<String>) -> InteropResult<Documen
     let lists = zip_read(&entries, "word/numbering.xml")
         .map(|bytes| docx_list_map(&String::from_utf8_lossy(bytes)))
         .unwrap_or_default();
-    let parsed = docx_parse_blocks(&document_xml, &lists);
+    let parsed = docx_parse_blocks(&document_xml, &lists, &rels);
     let mut doc = Document::new(id.into(), "Imported Document".to_string(), StyleSet::default_presets());
     doc.header_footer = header_footer;
     // One pending buffer, flushed in encounter order: code and checklist paragraphs keep
@@ -1956,6 +1993,7 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
     let mut current: Option<(String, Vec<InlineRun>)> = None;
     let mut fmt_stack: Vec<FormatFlag> = Vec::new();
     let mut span_stack: Vec<TextFormat> = Vec::new();
+    let mut link_stack: Vec<Option<String>> = Vec::new();
     let mut table: Option<Vec<Vec<String>>> = None;
     let mut table_header = false;
     let mut row: Option<Vec<String>> = None;
@@ -1978,7 +2016,7 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
             blocks.push(HtmlPiece::Para(style, runs));
         }
     }
-    let current_format = |fmt_stack: &[FormatFlag], span_stack: &[TextFormat]| {
+    let current_format = |fmt_stack: &[FormatFlag], span_stack: &[TextFormat], link_stack: &[Option<String>]| {
         let mut format = TextFormat::default();
         for flag in fmt_stack {
             format.set(*flag, true);
@@ -1986,6 +2024,7 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
         for delta in span_stack {
             apply_delta(&mut format, delta);
         }
+        format.link = link_stack.last().cloned().flatten();
         format
     };
     for piece in pieces(text) {
@@ -2032,9 +2071,10 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
                     "s" | "strike" => fmt_stack.push(FormatFlag::Strikethrough),
                     "code" => fmt_stack.push(FormatFlag::InlineCode),
                     "span" => span_stack.push(span_delta(inside)),
+                    "a" => link_stack.push(attr_value(inside, "href").filter(|h| !h.is_empty())),
                     "br" => {
                         if let Some((_, runs)) = &mut current {
-                            let format = current_format(&fmt_stack, &span_stack);
+                            let format = current_format(&fmt_stack, &span_stack, &link_stack);
                             runs.push(InlineRun { text: "\n".to_string(), format });
                         }
                     }
@@ -2122,6 +2162,9 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
                     "span" => {
                         span_stack.pop();
                     }
+                    "a" => {
+                        link_stack.pop();
+                    }
                     "td" | "th" => {
                         if let Some(r) = &mut row {
                             r.push(std::mem::take(&mut cell_text));
@@ -2148,7 +2191,7 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
                 if row.is_some() {
                     cell_text.push_str(&text);
                 } else if let Some((style, runs)) = &mut current {
-                    let mut format = current_format(&fmt_stack, &span_stack);
+                    let mut format = current_format(&fmt_stack, &span_stack, &link_stack);
                     if style == "code" {
                         format.inline_code = false;
                     }
@@ -2698,6 +2741,41 @@ mod tests {
         }
         // Nested table: the outer cell kept its text.
         assert!(all.contains("outer"), "outer table survives nesting: {all}");
+        Ok(())
+    }
+
+    #[test]
+    fn hyperlinks_round_trip_through_every_format() -> Result<(), crate::CoreError> {
+        let mut doc = rich_doc()?;
+        let _ = doc.push_paragraph("body", "see the site and quote")?;
+        let blk = doc.blocks.len() - 1;
+        doc.mutate_format_doc_range(crate::DocPos::at(blk, 8), crate::DocPos::at(blk, 12), |f| {
+            f.bold = true;
+            f.link = Some("https://example.com/x".to_string());
+        });
+        doc.mutate_format_doc_range(crate::DocPos::at(blk, 17), crate::DocPos::at(blk, 22), |f| {
+            f.link = Some("https://example.com/?a=\"b\"".to_string());
+        });
+
+        let md = crate::ExportFormat::Markdown.render(&doc);
+        assert!(md.contains("[**site**](<https://example.com/x>)"), "markdown link:\n{md}");
+        let html = crate::ExportFormat::Html.render(&doc);
+        assert!(html.contains("<a href=\"https://example.com/x\">"), "html link:\n{html}");
+        assert!(html.contains("&quot;"), "href quote escaped:\n{html}");
+
+        let bytes = export_docx(&doc);
+        let xml = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(xml.contains("<w:hyperlink"), "docx hyperlink element:\n{xml}");
+        assert!(xml.contains("TargetMode=\"External\""), "docx hyperlink rel:\n{xml}");
+        let back = import_docx(&bytes, "imp")?;
+        let idx = back.blocks.iter().position(|b| b.plain_text().starts_with("see the site")).expect("linked para");
+        assert_eq!(back.link_at(crate::DocPos::at(idx, 9)).as_deref(), Some("https://example.com/x"), "docx link round-trips");
+        assert_eq!(back.link_at(crate::DocPos::at(idx, 18)).as_deref(), Some("https://example.com/?a=\"b\""));
+
+        // HTML import keeps <a> destinations (and drops href-less anchors to plain text).
+        let doc = import_html("<p><a href=\"https://a.b/c\">A</a> <a>nohref</a></p>", "imp")?;
+        assert_eq!(doc.link_at(crate::DocPos::at(0, 0)).as_deref(), Some("https://a.b/c"));
+        assert_eq!(doc.link_at(crate::DocPos::at(0, 3)), None);
         Ok(())
     }
 

@@ -201,7 +201,11 @@ impl Document {
                             caret = DocPos::at(idx, 0);
                         }
                     }
+                    let line_start = caret.offset;
                     caret = self.replace_in_unit(caret, caret.offset..caret.offset, line, None);
+                    // Paste autoformat: URLs in the pasted line become real links.
+                    let block_id = self.blocks[caret.block_idx].id;
+                    self.linkify_block_range(block_id, line_start..caret.offset);
                 }
                 caret
             }

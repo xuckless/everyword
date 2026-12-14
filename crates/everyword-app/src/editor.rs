@@ -2370,6 +2370,9 @@ fn append_styled_runs_for_slice(
                 .map(|hex| rgb(hex).into());
             let color: Hsla = if let Some(hex) = fmt.text_rgb {
                 rgb(hex).into()
+            } else if fmt.link.is_some() {
+                // Links wear the brand violet unless the run carries its own colour.
+                rgb(ChromeColors::VIOLET_BTN).into()
             } else if fmt.char_style == CharacterStyle::Accent {
                 rgb(ChromeColors::VIOLET_BTN).into()
             } else {
@@ -2407,7 +2410,7 @@ fn append_styled_runs_for_slice(
                         },
                         color,
                         background_color,
-                        underline: fmt.underline.then(|| UnderlineStyle {
+                        underline: (fmt.underline || fmt.link.is_some()).then(|| UnderlineStyle {
                             color: Some(color),
                             thickness: px(1.),
                             wavy: false,
@@ -2433,7 +2436,7 @@ fn append_styled_runs_for_slice(
                     },
                     color,
                     background_color,
-                    underline: fmt.underline.then(|| UnderlineStyle {
+                    underline: (fmt.underline || fmt.link.is_some()).then(|| UnderlineStyle {
                         color: Some(color),
                         thickness: px(1.),
                         wavy: false,

@@ -156,6 +156,10 @@ pub struct TextFormat {
     /// Optional 0xRRGGBB marker highlight painted behind the glyphs.
     #[serde(default)]
     pub highlight_rgb: Option<u32>,
+    /// Hyperlink target (`https://…`, `mailto:…`) when this span is a link; the display
+    /// text stays the run text, exactly like Pages/Docs.
+    #[serde(default)]
+    pub link: Option<String>,
     #[serde(default)]
     pub char_style: CharacterStyle,
 }
@@ -1478,6 +1482,85 @@ impl Document {
         runs.last().map(|r| r.format.clone()).unwrap_or_default()
     }
 
+    /// The hyperlink target under `pos`, if the caret sits in a linked run.
+    pub fn link_at(&self, pos: DocPos) -> Option<String> {
+        let block = self.blocks.get(pos.block_idx)?;
+        if !matches!(block.kind, BlockKind::Paragraph { .. }) {
+            return None;
+        }
+        self.format_at(block.id, pos.offset).link
+    }
+
+    /// Turns URL-looking spans inside `range` of a paragraph into links (the paste
+    /// autoformat Pages/Docs apply): each detected span keeps its run formatting and gains
+    /// the target. Spans already linked are left alone.
+    pub fn linkify_block_range(&mut self, block_id: BlockId, range: std::ops::Range<usize>) {
+        let Some(idx) = self.blocks.iter().position(|b| b.id == block_id) else {
+            return;
+        };
+        let BlockKind::Paragraph { runs, .. } = &self.blocks[idx].kind else {
+            return;
+        };
+        let text: String = runs.iter().map(|r| r.text.as_str()).collect();
+        let urls = find_urls(&text)
+            .into_iter()
+            .filter(|url| range.start <= url.start && url.end <= range.end.max(range.start))
+            .collect::<Vec<_>>();
+        if urls.is_empty() {
+            return;
+        }
+        // Split at every span edge, then tag the runs that are exactly a span.
+        let mut edges: Vec<usize> = Vec::new();
+        for url in &urls {
+            edges.push(url.start);
+            edges.push(url.end);
+        }
+        // Slice at every edge without normalizing between cuts (split_runs_at would merge
+        // same-format neighbours back across the first edge).
+        let mut split: Vec<InlineRun> = Vec::new();
+        let mut cursor = 0usize;
+        for run in runs.iter() {
+            let run_end = cursor + run.text.len();
+            let mut cuts: Vec<usize> = edges
+                .iter()
+                .filter(|&&e| e > cursor && e < run_end)
+                .map(|&e| e - cursor)
+                .collect();
+            cuts.sort_unstable();
+            let mut prev = 0usize;
+            for cut in cuts.into_iter().chain(std::iter::once(run.text.len())) {
+                if cut > prev {
+                    split.push(InlineRun {
+                        text: run.text[prev..cut].to_string(),
+                        format: run.format.clone(),
+                    });
+                }
+                prev = cut;
+            }
+            cursor = run_end;
+        }
+        let mut cursor = 0usize;
+        for run in &mut split {
+            let start = cursor;
+            let end = cursor + run.text.len();
+            cursor = end;
+            if run.format.link.is_none()
+                && let Some(url) = urls.iter().find(|u| u.start == start && u.end == end)
+            {
+                run.format.link = Some(url.href.clone());
+            }
+        }
+        if let BlockKind::Paragraph { runs: slot, .. } = &mut self.blocks[idx].kind {
+            *slot = normalize_runs(split);
+        }
+    }
+
+    /// Sets or clears (`None`) the hyperlink target across a document range.
+    pub fn set_link_doc_range(&mut self, a: DocPos, b: DocPos, link: Option<String>) {
+        let target = link.clone();
+        self.mutate_format_doc_range(a, b, |fmt| fmt.link = target.clone());
+    }
+
     /// Returns `(word_count, char_count)` across all text, code, and table blocks in the document.
     pub fn word_and_char_count(&self) -> (usize, usize) {
         let mut words = 0usize;
@@ -1570,8 +1653,7 @@ impl Document {
             (lo, hi.max(lo))
         };
         let mut out: Vec<Block> = Vec::new();
-        for idx in s_idx..=e_idx {
-            let block = &self.blocks[idx];
+        for (idx, block) in self.blocks.iter().enumerate().take(e_idx + 1).skip(s_idx) {
             let first = idx == s_idx;
             let last = idx == e_idx;
             match &block.kind {
@@ -1755,12 +1837,13 @@ impl Document {
             && blocks.len() > 1
             && matches!(blocks.last().map(|b| &b.kind), Some(BlockKind::Paragraph { .. }))
         {
-            let last = blocks.pop().expect("len checked");
-            if let BlockKind::Paragraph { runs, .. } = &last.kind {
-                last_merged_len = Some(runs.iter().map(|r| r.text.len()).sum());
-            }
-            if let BlockKind::Paragraph { runs, .. } = last.kind {
-                self.prepend_runs_to_block(right_idx, runs);
+            if let Some(last) = blocks.pop() {
+                if let BlockKind::Paragraph { runs, .. } = &last.kind {
+                    last_merged_len = Some(runs.iter().map(|r| r.text.len()).sum());
+                }
+                if let BlockKind::Paragraph { runs, .. } = last.kind {
+                    self.prepend_runs_to_block(right_idx, runs);
+                }
             }
         }
         for block in blocks {
@@ -2062,6 +2145,92 @@ fn word_flags(text: &str) -> Vec<bool> {
                 || chars.get(i + 1).is_some_and(|&next| is_joiner(next))
         })
         .collect()
+}
+
+/// One URL-looking span in plain text: byte range plus the href to store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlSpan {
+    pub start: usize,
+    pub end: usize,
+    pub href: String,
+}
+
+/// Whether `text` (trimmed) reads as a bare URL — the Add-Link href check.
+pub fn looks_like_url(text: &str) -> bool {
+    let t = text.trim();
+    (t.starts_with("http://") && t.len() > 7)
+        || (t.starts_with("https://") && t.len() > 8)
+        || (t.starts_with("www.") && t.len() > 4 && t[4..].contains('.'))
+}
+
+/// Finds URL spans (`http://…`, `https://…`, `www.…`) in `text` for paste autoformat.
+/// Trailing sentence punctuation and unbalanced closers are trimmed, the way browsers do.
+pub fn find_urls(text: &str) -> Vec<UrlSpan> {
+    let mut starts: Vec<usize> = Vec::new();
+    for prefix in ["http://", "https://", "www."] {
+        starts.extend(text.match_indices(prefix).map(|(i, _)| i));
+    }
+    starts.sort_unstable();
+    let mut out: Vec<UrlSpan> = Vec::new();
+    for start in starts {
+        // Must begin a token: not glued to a preceding word/path character.
+        let before = text[..start].chars().next_back();
+        if before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '/' | '@')) {
+            continue;
+        }
+        if out.last().is_some_and(|prev: &UrlSpan| start < prev.end) {
+            continue;
+        }
+        let rest = &text[start..];
+        let mut end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+            .unwrap_or(rest.len());
+        // Trim trailing punctuation and closers the span never opened.
+        loop {
+            let candidate = &rest[..end];
+            let last = candidate.chars().next_back();
+            let trimmed = match last {
+                Some(c) if ".,;:!?".contains(c) => end - c.len_utf8(),
+                Some(closer @ (')' | ']' | '}')) => {
+                    let opener = match closer {
+                        ')' => '(',
+                        ']' => '[',
+                        _ => '{',
+                    };
+                    if candidate.matches(closer).count() > candidate.matches(opener).count() {
+                        end - 1
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            };
+            end = trimmed;
+            if end == 0 {
+                break;
+            }
+        }
+        let span = &rest[..end];
+        let bare_ok = if let Some(stripped) = span.strip_prefix("www.") {
+            stripped.contains('.')
+        } else if span.starts_with("https://") {
+            span.len() > 8
+        } else if span.starts_with("http://") {
+            span.len() > 7
+        } else {
+            false
+        };
+        if !bare_ok || span.is_empty() {
+            continue;
+        }
+        let href = if span.starts_with("www.") {
+            format!("https://{span}")
+        } else {
+            span.to_string()
+        };
+        out.push(UrlSpan { start, end: start + end, href });
+    }
+    out
 }
 
 /// Finds the previous UTF-8 word boundary before `offset` (for `Ctrl/Alt+Left` and `Ctrl/Alt+Backspace`).
@@ -2536,6 +2705,44 @@ mod tests {
         plain.push_paragraph("body", "one")?;
         plain.insert_paste_text(DocPos::at(0, 3), "a\tb\nc");
         assert!(plain.blocks.iter().any(|b| b.plain_text().contains("a\tb")), "tabs stay literal in paragraphs: {:?}", plain.blocks.iter().map(|b| b.plain_text()).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn url_detection_and_linkify_table() -> Result<(), CoreError> {
+        let cases: &[(&str, Vec<(&str, &str)>)] = &[
+            ("see https://example.com/a?b=1 end", vec![("https://example.com/a?b=1", "https://example.com/a?b=1")]),
+            ("visit www.docs.org now", vec![("www.docs.org", "https://www.docs.org")]),
+            ("(https://x.io/p)", vec![("https://x.io/p", "https://x.io/p")]),
+            ("go to https://x.io/p.", vec![("https://x.io/p", "https://x.io/p")]),
+            ("mail me@www.example.com or http://a.b", vec![("http://a.b", "http://a.b")]),
+            ("no links here", vec![]),
+            ("bare http:// and www. die", vec![]),
+            ("two www.a.b and https://c.d/e,", vec![("www.a.b", "https://www.a.b"), ("https://c.d/e", "https://c.d/e")]),
+        ];
+        for (text, expected) in cases {
+            let found = find_urls(text);
+            let got: Vec<(&str, &str)> = found
+                .iter()
+                .map(|u| (&text[u.start..u.end], u.href.as_str()))
+                .collect();
+            assert_eq!(got, *expected, "find_urls({text:?})");
+        }
+        assert!(looks_like_url(" https://x.io "));
+        assert!(looks_like_url("www.a.b"));
+        assert!(!looks_like_url("www.example"));
+        assert!(!looks_like_url("just words"));
+
+        // Linkify tags only the pasted range; set_link/link_at round-trip the target.
+        let mut d = Document::new("l", "L", StyleSet::default_presets());
+        let p = d.push_paragraph("body", "go https://x.io/p see www.a.b end")?;
+        d.linkify_block_range(p, 3..17);
+        assert_eq!(d.link_at(DocPos::at(0, 5)).as_deref(), Some("https://x.io/p"));
+        assert_eq!(d.link_at(DocPos::at(0, 24)), None, "outside the linkified range");
+        d.set_link_doc_range(DocPos::at(0, 22), DocPos::at(0, 29), Some("https://www.a.b".to_string()));
+        assert_eq!(d.link_at(DocPos::at(0, 24)).as_deref(), Some("https://www.a.b"));
+        d.set_link_doc_range(DocPos::at(0, 22), DocPos::at(0, 29), None);
+        assert_eq!(d.link_at(DocPos::at(0, 24)), None, "removed");
         Ok(())
     }
 

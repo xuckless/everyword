@@ -1740,13 +1740,14 @@ impl EditorShell {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
-        self.handle_canvas_point_down(event.position, event.click_count, event.modifiers.shift, window, cx);
+        let open_link = event.modifiers.platform || event.modifiers.control;
+        self.handle_canvas_point_down(event.position, event.click_count, event.modifiers.shift, open_link, window, cx);
     }
 
     /// A touch tap places the caret exactly where a click does (one click, no shift), but does
     /// not stop propagation: the finger's drag must still scroll the canvas.
     fn handle_canvas_touch_down(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        self.handle_canvas_point_down(position, 1, false, window, cx);
+        self.handle_canvas_point_down(position, 1, false, false, window, cx);
     }
 
     fn handle_canvas_point_down(
@@ -1754,6 +1755,7 @@ impl EditorShell {
         position: Point<Pixels>,
         click_count: usize,
         extend_selection: bool,
+        open_link: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1775,6 +1777,13 @@ impl EditorShell {
         // 2. Otherwise map seamlessly onto the continuous body layout
         self.edit_target = EditTarget::Body;
         let pos = self.doc_layout.pos_for_point(position);
+        // Cmd/Ctrl+click on a link opens it in the browser; the caret stays where it was.
+        if open_link
+            && let Some(url) = self.document.link_at(pos)
+        {
+            cx.open_url(&url);
+            return;
+        }
         self.pending_format = None;
         self.preferred_x = None;
 
@@ -2981,6 +2990,73 @@ impl EditorShell {
         }
     }
 
+    /// The link under the selection start (or caret), for Open/Copy/Remove.
+    fn active_link(&self) -> Option<String> {
+        let (start, _) = self.ordered_selection();
+        self.document.link_at(start).or_else(|| self.document.link_at(self.sel_head))
+    }
+
+    fn open_link_at_caret(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(url) = self.active_link() {
+            cx.open_url(&url);
+        }
+    }
+
+    fn copy_link_address(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(url) = self.active_link() {
+            cx.write_to_clipboard(ClipboardItem::new_string(url));
+            self.note("Link address copied", cx);
+        }
+    }
+
+    fn remove_link(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let (mut start, mut end) = self.ordered_selection();
+        if start == end {
+            let text = self
+                .document
+                .blocks
+                .get(start.block_idx)
+                .map(|b| b.cell_text(start.cell_idx))
+                .unwrap_or_default();
+            let range = word_range_at(&text, start.offset);
+            start.offset = range.start;
+            end.offset = range.end;
+        }
+        self.edit(EditGroup::Discrete, cx, |d| d.set_link_doc_range(start, end, None));
+    }
+
+    /// Add Link: the href is the selection itself when it reads as a URL, otherwise the
+    /// clipboard's URL — copied first, per the note when neither is available.
+    fn add_link(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let (start, end) = self.ordered_selection();
+        if start == end {
+            return;
+        }
+        let normalize = |text: &str| {
+            let t = text.trim();
+            if let Some(rest) = t.strip_prefix("www.") {
+                format!("https://www.{rest}")
+            } else {
+                t.to_string()
+            }
+        };
+        let selected = self.document.extract_doc_range(start, end);
+        let from_clipboard = cx.read_from_clipboard().and_then(|i| i.text()).unwrap_or_default();
+        let href = if everyword_core::looks_like_url(&selected) {
+            Some(normalize(&selected))
+        } else if everyword_core::looks_like_url(&from_clipboard) {
+            Some(normalize(&from_clipboard))
+        } else {
+            None
+        };
+        match href {
+            Some(href) => {
+                self.edit(EditGroup::Discrete, cx, |d| d.set_link_doc_range(start, end, Some(href)));
+            }
+            None => self.note("Copy a URL first, then choose Add Link", cx),
+        }
+    }
+
     // ── Context menus (right-click / long-press everywhere) ───────────────────
 
     fn select_all_body(&mut self, cx: &mut Context<Self>) {
@@ -3015,6 +3091,13 @@ impl EditorShell {
                 MenuItem::separator(),
             ];
             items.extend(format_context_items(&view, &self.effective_typing_format()));
+            if self.active_link().is_some() {
+                items.push(item("Open Link", false, |s, w, cx| s.open_link_at_caret(w, cx)));
+                items.push(item("Copy Link Address", false, |s, w, cx| s.copy_link_address(w, cx)));
+                items.push(item("Remove Link", false, |s, w, cx| s.remove_link(w, cx)));
+            } else {
+                items.push(item("Add Link…", false, |s, w, cx| s.add_link(w, cx)));
+            }
             items.push(MenuItem::separator());
             items.push(item("Select All", false, |s, _, cx| s.select_all_body(cx)));
             return items;
@@ -3033,13 +3116,21 @@ impl EditorShell {
         with_figure.push(MenuItem::new("Figure").on_select(move |window, cx| {
             v.update(cx, |this, cx| this.stage_figure(ImageVisualKind::CircuitSchematic, window, cx));
         }));
-        vec![
+        let mut bare = Vec::new();
+        if self.active_link().is_some() {
+            bare.push(item("Open Link", false, |s, w, cx| s.open_link_at_caret(w, cx)));
+            bare.push(item("Copy Link Address", false, |s, w, cx| s.copy_link_address(w, cx)));
+            bare.push(item("Remove Link", false, |s, w, cx| s.remove_link(w, cx)));
+            bare.push(MenuItem::separator());
+        }
+        bare.extend([
             item("Paste", paste, |s, w, cx| s.paste_clipboard(w, cx)),
             MenuItem::separator(),
             MenuItem::submenu("Insert", with_figure),
             MenuItem::separator(),
             item("Select All", false, |s, _, cx| s.select_all_body(cx)),
-        ]
+        ]);
+        bare
     }
 
     /// Cut/Copy/Paste/Select All for one text field, by kind: the title and the find query sync
@@ -5035,7 +5126,7 @@ impl Render for EditorShell {
                                             this.history.seal();
                                             window.focus(&this.doc_focus, cx);
                                         } else {
-                                            this.handle_canvas_point_down(event.position, 1, false, window, cx);
+                                            this.handle_canvas_point_down(event.position, 1, false, false, window, cx);
                                             this.is_dragging = false;
                                         }
                                         cx.notify();

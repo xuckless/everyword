@@ -137,16 +137,21 @@ fn md_runs(runs: &[InlineRun]) -> String {
     runs.iter()
         .filter(|r| !r.text.is_empty())
         .map(|r| {
+            // A link wraps the span's markup: [`code`](dest), [**bold**](dest).
+            let wrap_link = |inner: String| match &r.format.link {
+                Some(href) => format!("[{inner}]({})", md_destination(href)),
+                None => inner,
+            };
             if r.format.has(FormatFlag::InlineCode) {
                 // The fence outlasts every backtick run in the text (never rewrite the text
                 // itself), padded when the text itself starts or ends with a backtick.
                 let longest = r.text.split(|c: char| c != '`').map(str::len).max().unwrap_or(0);
                 let fence = "`".repeat(longest + 1);
-                return if r.text.starts_with('`') || r.text.ends_with('`') {
+                return wrap_link(if r.text.starts_with('`') || r.text.ends_with('`') {
                     format!("{fence} {} {fence}", r.text)
                 } else {
                     format!("{fence}{}{fence}", r.text)
-                };
+                });
             }
             // Delimiters must hug the text, so surrounding whitespace stays outside them.
             let body = r.text.trim();
@@ -161,7 +166,8 @@ fn md_runs(runs: &[InlineRun]) -> String {
                 .map(|(_, m)| *m)
                 .collect();
             let closing: String = marks.chars().rev().collect();
-            format!("{lead}{marks}{}{closing}{trail}", md_escape(body).replace('\n', "  \n"))
+            let inner = wrap_link(format!("{marks}{}{closing}", md_escape(body).replace('\n', "  \n")));
+            format!("{lead}{inner}{trail}")
         })
         .collect()
 }
@@ -378,10 +384,14 @@ fn html_runs(runs: &[InlineRun]) -> String {
             .into_iter()
             .flatten()
             .collect();
-            if css.is_empty() {
+            let styled = if css.is_empty() {
                 inner
             } else {
                 format!("<span style=\"{}\">{inner}</span>", css.join(";"))
+            };
+            match &r.format.link {
+                Some(href) => format!("<a href=\"{}\">{styled}</a>", html_escape(href)),
+                None => styled,
             }
         })
         .collect()
