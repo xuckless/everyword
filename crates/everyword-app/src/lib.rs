@@ -2672,14 +2672,18 @@ impl EditorShell {
     pub fn commit_staged_image(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let ImageStagingState::Staging {
             visual, ref caption, intrinsic, width_pt, height_pt, align, ref fit,
-            crop, ref asset_bytes, ref asset_format, ..
+            crop, ref asset_bytes, ref asset_format, ref asset_id, ..
         } = self.image_staging
         else {
             return false;
         };
         let to_next_page = matches!(fit, FitOutcome::NotEnoughSpace { .. });
         let figure = BlockKind::Image(ImageBlock {
-            asset_id: format!("fig-{visual:?}").to_lowercase(),
+            asset_id: if asset_id.is_empty() {
+                format!("fig-{visual:?}").to_lowercase()
+            } else {
+                asset_id.clone()
+            },
             alt_text: caption.clone(),
             intrinsic,
             display_width_pt: width_pt,

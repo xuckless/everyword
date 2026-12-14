@@ -278,6 +278,8 @@ pub enum ImageStagingState {
         /// Real imported image bytes for `ImageVisualKind::External`, empty for built-in figures.
         asset_bytes: Vec<u8>,
         asset_format: String,
+        /// The imported file's name, kept as the placed block's asset id (built-in figures empty).
+        asset_id: String,
     },
 }
 
@@ -295,6 +297,8 @@ pub enum ImageStagingEvent {
         budget: SpaceBudget,
         asset_bytes: Vec<u8>,
         asset_format: String,
+        /// The file's name, used as the placed block's asset id.
+        asset_id: String,
     },
     SetWidth(f32),
     SetHeight(f32),
@@ -341,16 +345,17 @@ pub fn transition_image_staging(
                 visual, caption, intrinsic, width_pt, height_pt,
                 lock_aspect: true, align: TextAlign::Left, budget, fit,
                 crop: ImageCrop::default(), asset_bytes: Vec::new(), asset_format: String::new(),
+                asset_id: String::new(),
             }
         }
-        (_, ImageStagingEvent::OpenExternal { caption, intrinsic, budget, asset_bytes, asset_format }) => {
+        (_, ImageStagingEvent::OpenExternal { caption, intrinsic, budget, asset_bytes, asset_format, asset_id }) => {
             let width_pt = intrinsic.width_px as f32;
             let height_pt = intrinsic.height_px as f32;
             let fit = check_image_fit(intrinsic, width_pt, height_pt, budget);
             ImageStagingState::Staging {
                 visual: ImageVisualKind::External, caption, intrinsic, width_pt, height_pt,
                 lock_aspect: true, align: TextAlign::Left, budget, fit,
-                crop: ImageCrop::default(), asset_bytes, asset_format,
+                crop: ImageCrop::default(), asset_bytes, asset_format, asset_id,
             }
         }
         (ImageStagingState::Closed, _) => ImageStagingState::Closed,

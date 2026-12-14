@@ -286,19 +286,20 @@ impl EditorShell {
                     let Some(file) = dialog.await.map_err(|e| e.to_string())?.into_iter().next() else {
                         return Ok(None);
                     };
+                    let asset_id = file.name.clone();
                     let bytes = cx
                         .update(|_, cx| file.read(cx))
                         .map_err(|e| e.to_string())?
                         .await
                         .map_err(|e| e.to_string())?;
                     match everyword_core::sniff_image(&bytes) {
-                        Some((intrinsic, format)) => Ok(Some((bytes, intrinsic, format))),
+                        Some((intrinsic, format)) => Ok(Some((bytes, intrinsic, format, asset_id))),
                         None => Err("That file is not a recognised image (PNG, JPEG, GIF, BMP, or WebP)".to_string()),
                     }
                 }
                 .await;
                 let _ = cx.update(|window, cx| match result {
-                    Ok(Some((bytes, intrinsic, format))) => {
+                    Ok(Some((bytes, intrinsic, format, asset_id))) => {
                         if let Some(shell) = weak.upgrade() {
                             shell.update(cx, |this, cx| {
                                 let budget = this.doc_layout.remaining_page_space_pt(this.sel_head, &this.document);
@@ -310,6 +311,7 @@ impl EditorShell {
                                         budget,
                                         asset_bytes: bytes,
                                         asset_format: format.to_string(),
+                                        asset_id,
                                     },
                                     window,
                                     cx,

@@ -209,7 +209,20 @@ fn markdown(doc: &Document) -> String {
                     .collect::<Vec<_>>()
                     .join("\n")
             }
-            BlockKind::Image(img) => format!("![{}]({})", md_escape(&img.alt_text), md_destination(&img.asset_id)),
+            BlockKind::Image(img) => {
+                // Imported bytes travel with the Markdown as a self-contained data URL; a
+                // built-in drawing keeps its asset id (the figure well stands in for it).
+                let destination = if img.asset_bytes.is_empty() {
+                    img.asset_id.clone()
+                } else {
+                    format!(
+                        "data:{};base64,{}",
+                        image_mime(&img.asset_format),
+                        base64(&img.asset_bytes)
+                    )
+                };
+                format!("![{}]({})", md_escape(&img.alt_text), md_destination(&destination))
+            }
             BlockKind::Divider => "---".to_string(),
             BlockKind::Checklist(list) => list
                 .items
@@ -544,6 +557,12 @@ mod tests {
         ] {
             assert!(html.contains(needle), "missing {needle:?} in:\n{html}");
         }
+        // Markdown carries the same bytes as a self-contained data URL.
+        let md = ExportFormat::Markdown.render(&d);
+        assert!(
+            md.contains("![A \\<photo\\>](<data:image/png;base64,AQID>)"),
+            "markdown image data URL missing:\n{md}"
+        );
         // A built-in drawing has no bytes, so it keeps the paper well's placeholder.
         let mut figure = d.clone();
         if let BlockKind::Image(img) = &mut figure.blocks[1].kind {
