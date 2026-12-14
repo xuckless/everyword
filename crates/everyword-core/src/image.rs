@@ -131,7 +131,13 @@ pub fn sniff_image(bytes: &[u8]) -> Option<(ImageDimensions, &'static str)> {
         return dims(u32::from(le16(6)?), u32::from(le16(8)?), "gif");
     }
     if bytes.starts_with(b"BM") {
-        return dims(le32(18)?, (le32(22)? as i32).unsigned_abs(), "bmp");
+        // The 12-byte OS/2 core header carries u16 width/height at 18/20; the 40-byte
+        // header carries i32s at 18/22 (negative height = top-down).
+        return if le32(14) == Some(12) {
+            dims(u32::from(le16(18)?), u32::from(le16(20)?), "bmp")
+        } else {
+            dims(le32(18)?, (le32(22)? as i32).unsigned_abs(), "bmp")
+        };
     }
     if bytes.starts_with(b"\xff\xd8") {
         // Walk JPEG markers to a start-of-frame: FF Cn (except C4/C8/CC) carries H then W.
@@ -621,6 +627,15 @@ mod tests {
         let mut tiny = vp8x.clone();
         tiny[24] = 0; tiny[25] = 0; tiny[27] = 0; tiny[28] = 0;
         assert_eq!(sniff_image(&tiny), Some((ImageDimensions { width_px: 1, height_px: 1 }, "webp")));
+
+        // BMP with the 12-byte OS/2 core header: width/height are u16 at 18/20, not the
+        // u32 pair the 40-byte header carries — read as u32 they invent a huge picture.
+        let mut core = vec![0u8; 26];
+        core[0..2].copy_from_slice(b"BM");
+        core[14..18].copy_from_slice(&12u32.to_le_bytes());
+        core[18..20].copy_from_slice(&2u16.to_le_bytes());
+        core[20..22].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(sniff_image(&core), Some((ImageDimensions { width_px: 2, height_px: 3 }, "bmp")));
 
         // Extreme aspect: the suggestion never has a zero side its budget could hold.
         let banner = ImageDimensions { width_px: 10000, height_px: 1 };
