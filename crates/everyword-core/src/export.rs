@@ -117,6 +117,8 @@ fn md_destination(dest: &str) -> String {
             ' ' => out.push_str("%20"),
             '(' => out.push_str("%28"),
             ')' => out.push_str("%29"),
+            // A trailing backslash would escape the closing `>` of the angle destination.
+            '\\' => out.push_str("%5C"),
             _ => out.push(c),
         }
         out
@@ -136,7 +138,15 @@ fn md_runs(runs: &[InlineRun]) -> String {
         .filter(|r| !r.text.is_empty())
         .map(|r| {
             if r.format.has(FormatFlag::InlineCode) {
-                return format!("`{}`", r.text.replace('`', "'"));
+                // The fence outlasts every backtick run in the text (never rewrite the text
+                // itself), padded when the text itself starts or ends with a backtick.
+                let longest = r.text.split(|c: char| c != '`').map(str::len).max().unwrap_or(0);
+                let fence = "`".repeat(longest + 1);
+                return if r.text.starts_with('`') || r.text.ends_with('`') {
+                    format!("{fence} {} {fence}", r.text)
+                } else {
+                    format!("{fence}{}{fence}", r.text)
+                };
             }
             // Delimiters must hug the text, so surrounding whitespace stays outside them.
             let body = r.text.trim();
@@ -214,10 +224,11 @@ fn markdown(doc: &Document) -> String {
                     format!("| {} |", padded.join(" | "))
                 };
                 let empty: Vec<String> = Vec::new();
-                let (head, body): (&[String], &[Vec<String>]) = if table.header_row {
-                    (table.cells.first().unwrap_or(&empty), table.cells.get(1..).unwrap_or(&[]))
-                } else {
-                    (&empty, &table.cells[..])
+                // GitHub tables require a header row; a headerless table's first row serves
+                // as it instead of inventing a phantom empty header above the data.
+                let (head, body): (&[String], &[Vec<String>]) = match table.cells.split_first() {
+                    Some((first, rest)) => (first, rest),
+                    None => (&empty, &[]),
                 };
                 let rule = format!("|{}", " --- |".repeat(table.cols));
                 std::iter::once(row(head))
@@ -256,10 +267,12 @@ fn markdown(doc: &Document) -> String {
                 .collect::<Vec<_>>()
                 .join("\n"),
             BlockKind::Math(math) => {
+                // A literal $ inside the source must not terminate the math span early.
+                let source = math.source.replace('$', "\\$");
                 if math.display {
-                    format!("$$\n{}\n$$", math.source)
+                    format!("$$\n{source}\n$$")
                 } else {
-                    format!("${}$", math.source)
+                    format!("${source}$")
                 }
             }
         };
@@ -655,6 +668,40 @@ mod tests {
         assert!(md.contains("1\\. numbered"), "ordered marker escaped:\n{md}");
         assert!(md.contains("plain 1.5 here"), "mid-line digits untouched:\n{md}");
         assert!(md.contains("\n    \\- injected"), "checklist newline cannot inject an item:\n{md}");
+        Ok(())
+    }
+
+    #[test]
+    fn markdown_tables_code_and_math_keep_their_text() -> Result<(), crate::CoreError> {
+        let mut d = Document::new("x", "T", StyleSet::default_presets());
+        let _ = d.push_paragraph("body", "intro")?;
+        let t = d.insert_table_after(0, 2, 2, false);
+        d.replace_table_cell_range(t, 0, 0..0, "H1")?;
+        d.replace_table_cell_range(t, 1, 0..0, "H2")?;
+        d.replace_table_cell_range(t, 2, 0..0, "a")?;
+        d.replace_table_cell_range(t, 3, 0..0, "b")?;
+        let _ = d.push_paragraph("body", "x a`b y")?;
+        d.mutate_format_doc_range(DocPos::at(2, 2), DocPos::at(2, 5), |f| f.set(FormatFlag::InlineCode, true));
+        d.insert_math_after(3, "cost = $5 and $x$", false);
+        d.insert_image_after(4, crate::ImageBlock {
+            asset_id: "trailing\\".into(),
+            alt_text: "cap".into(),
+            intrinsic: crate::ImageDimensions { width_px: 10, height_px: 10 },
+            display_width_pt: 10.0,
+            display_height_pt: 10.0,
+            visual: Default::default(),
+            align: Default::default(),
+            crop: Default::default(),
+            page_break_before: false,
+            asset_bytes: Vec::new(),
+            asset_format: String::new(),
+        });
+
+        let md = ExportFormat::Markdown.render(&d);
+        assert!(md.contains("| H1 | H2 |\n| --- | --- |\n| a | b |"), "first row is the header, no phantom:\n{md}");
+        assert!(md.contains("``a`b``"), "inline-code backtick preserved:\n{md}");
+        assert!(md.contains("\\$5"), "math dollars escaped:\n{md}");
+        assert!(md.contains("trailing%5C"), "destination backslash encoded:\n{md}");
         Ok(())
     }
 }
