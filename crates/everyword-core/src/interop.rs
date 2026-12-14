@@ -1396,6 +1396,8 @@ fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>, rels: &BTree
     let mut header_rows: Vec<bool> = Vec::new();
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut cells: Vec<Vec<String>> = Vec::new();
+    // Grid columns the open cell spans (w:gridSpan), parallel to `cells`.
+    let mut cell_spans: Vec<usize> = Vec::new();
     // Depth inside w:instrText / w:delText: field instructions and tracked deletions are not
     // document text and must never import as literal runs.
     let mut suppress = 0usize;
@@ -1540,7 +1542,20 @@ fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>, rels: &BTree
                         header_rows.push(false);
                     }
                     "tr" => rows.push(Vec::new()),
-                    "tc" => cells.push(Vec::new()),
+                    "tc" => {
+                        cells.push(Vec::new());
+                        cell_spans.push(1);
+                    }
+                    "gridSpan" => {
+                        if let Some(span) = cell_spans.last_mut() {
+                            // Capped: a hostile val must not pad a row to gigabytes.
+                            *span = attr_value(inside, "w:val")
+                                .or_else(|| attr_value(inside, "val"))
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(1)
+                                .clamp(1, 128);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1561,8 +1576,13 @@ fn docx_parse_blocks(xml: &str, lists: &BTreeMap<String, ListKind>, rels: &BTree
                     }
                     "rPr" => in_rpr = false,
                     "tc" => {
+                        let span = cell_spans.pop().unwrap_or(1);
                         if let (Some(r), Some(c)) = (rows.last_mut(), cells.pop()) {
                             r.push(c.join("\n"));
+                            // Spanned holes import blank, keeping later cells aligned.
+                            for _ in 1..span {
+                                r.push(String::new());
+                            }
                         }
                     }
                     "tr" => {
@@ -2137,6 +2157,8 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
     let mut table_header = false;
     let mut row: Option<Vec<String>> = None;
     let mut cell_text = String::new();
+    // Grid columns the open cell spans (colspan); rowspan occupancy is not modelled.
+    let mut cell_span = 1usize;
     let mut lists: Vec<ListKind> = Vec::new();
     let mut quote_depth = 0usize;
     let heading_style = |name: &str| match name {
@@ -2276,9 +2298,19 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
                         table_header = false;
                     }
                     "tr" => row = Some(Vec::new()),
-                    "td" => cell_text = String::new(),
+                    "td" => {
+                        cell_text = String::new();
+                        cell_span = attr_value_decoded(inside, "colspan", html_unescape)
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(1)
+                            .clamp(1, 128);
+                    }
                     "th" => {
                         cell_text = String::new();
+                        cell_span = attr_value_decoded(inside, "colspan", html_unescape)
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(1)
+                            .clamp(1, 128);
                         if table.as_ref().is_some_and(|t| t.is_empty()) {
                             table_header = true;
                         }
@@ -2323,6 +2355,11 @@ pub fn import_html(text: &str, id: impl Into<String>) -> InteropResult<Document>
                             // itself never ends on a separator.
                             let cell = std::mem::take(&mut cell_text);
                             r.push(cell.trim_end_matches('\n').to_string());
+                            // Spanned holes import blank, keeping later cells aligned.
+                            for _ in 1..cell_span {
+                                r.push(String::new());
+                            }
+                            cell_span = 1;
                         }
                     }
                     "tr" => {
@@ -3031,7 +3068,7 @@ mod tests {
              <hr>\
              <blockquote><p>quoted para</p></blockquote>\
              <table><tr><td>a\nb</td><td>c\td</td></tr><tr><td>only</td></tr></table>\
-             <table><tr><td><p>line1</p><p>line2</p></td><td>x<br>y</td></tr></table>"
+             <table><tr><td colspan=\"2\"><p>line1</p><p>line2</p></td><td>x<br>y</td></tr></table>"
         );
         let doc = import_html(&html, "imp")?;
         let texts: Vec<String> = doc.blocks.iter().map(|b| b.plain_text()).collect();
@@ -3093,7 +3130,8 @@ mod tests {
         }).collect();
         assert_eq!(tables.len(), 2, "both tables import");
         assert_eq!(tables[1].cell_text(0), "line1\nline2", "cell paragraphs join with a newline");
-        assert_eq!(tables[1].cell_text(1), "x\ny", "cell <br> is a newline");
+        assert_eq!(tables[1].cell_text(1), "", "the colspan hole is a blank cell");
+        assert_eq!(tables[1].cell_text(2), "x\ny", "the following cell stays in column 3");
         Ok(())
     }
 
@@ -3146,6 +3184,37 @@ mod tests {
             _ => None,
         });
         assert!(matches!(image, Some(ref img) if img.page_break_before), "the figure keeps its pageBreakBefore: {image:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn docx_gridspan_pads_the_spanned_hole() -> Result<(), crate::CoreError> {
+        // A gridSpan=2 cell occupies two grid columns: the spanned hole imports blank so
+        // the following cell (and every later row) stays in its own column.
+        let cell = |text: &str| format!("<w:tc><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>");
+        let wide = "<w:tc><w:tcPr><w:gridSpan w:val=\"2\"/></w:tcPr><w:p><w:r><w:t>wide</w:t></w:r></w:p></w:tc>";
+        let document = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tr>{wide}{}</w:tr><w:tr>{}{}{}</w:tr></w:tbl></w:body></w:document>"#,
+            cell("x"),
+            cell("a"),
+            cell("b"),
+            cell("c"),
+        );
+        let bytes = zip_store(&[("word/document.xml", document.as_bytes())]);
+        let doc = import_docx(&bytes, "imp")?;
+        let table = doc.blocks.iter().find_map(|b| match &b.kind {
+            BlockKind::Table(t) => Some(t.clone()),
+            _ => None,
+        });
+        assert!(matches!(table, Some(ref t) if t.cols == 3), "three grid columns: {table:?}");
+        if let Some(table) = table {
+            assert_eq!(table.cell_text(0), "wide");
+            assert_eq!(table.cell_text(1), "", "spanned hole is blank");
+            assert_eq!(table.cell_text(2), "x");
+            assert_eq!(table.cell_text(3), "a");
+            assert_eq!(table.cell_text(4), "b");
+            assert_eq!(table.cell_text(5), "c");
+        }
         Ok(())
     }
 
