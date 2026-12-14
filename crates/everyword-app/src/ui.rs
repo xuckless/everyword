@@ -447,6 +447,8 @@ impl RenderOnce for Slider {
         );
         let (down_state, paint_state, touch_state) = (state.clone(), state.clone(), state.clone());
         let value = self.value;
+        let focus_down = focus.clone();
+        let focus_touch = focus.clone();
         div()
             .id(self.id.clone())
             .role(Role::Slider)
@@ -465,6 +467,8 @@ impl RenderOnce for Slider {
                 on_key((value + step).clamp(min, max), w, cx);
             })
             .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, w, cx| {
+                // A click also takes keyboard focus, so the arrow keys step the slider after it.
+                w.focus(&focus_down, cx);
                 let Some(b) = down_state.read(cx).bounds else { return };
                 down_state.update(cx, |s, cx| {
                     s.hold = Hold::Held;
@@ -474,6 +478,9 @@ impl RenderOnce for Slider {
             })
             // Touch drags the same way, phase by phase; a cancelled touch commits nothing more.
             .on_touch(move |e: &TouchEvent, w, cx| {
+                if e.phase == TouchPhase::Started {
+                    w.focus(&focus_touch, cx);
+                }
                 let Some(b) = touch_state.read(cx).bounds else { return };
                 match e.phase {
                     TouchPhase::Started | TouchPhase::Moved => {

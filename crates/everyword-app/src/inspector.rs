@@ -264,7 +264,7 @@ fn figure_section(view: &Entity<EditorShell>, img: everyword_core::ImageBlock, p
                 (2.0, 100.0),
                 move |v, _, cx| {
                     slider_view.update(cx, |this, cx| {
-                        this.mutate_active_image(cx, |im| {
+                        this.mutate_active_image(EditGroup::Adjusting, cx, |im| {
                             let mut c = base;
                             match id {
                                 "left" => c.left = v / 100.0,
@@ -291,7 +291,7 @@ fn figure_section(view: &Entity<EditorShell>, img: everyword_core::ImageBlock, p
                 }))
                 .child(row(cx, "Kind", row_ctl(select("figure-kind", &kind_select, "Figure kind"))))
                 .child(toggle("figure-page-break", img.page_break_before, "Start on new page", move |on, _, cx| {
-                    page_break_view.update(cx, |this, cx| this.mutate_active_image(cx, |im| im.page_break_before = on));
+                    page_break_view.update(cx, |this, cx| this.mutate_active_image(EditGroup::Discrete, cx, |im| im.page_break_before = on));
                 }))
                 .children(crop_controls)
                 .into_any_element(),
@@ -598,9 +598,12 @@ const PAPERS: [(PageSetup, &str); 2] = [(PageSetup::US_LETTER, "US Letter"), (Pa
 
 fn document_panel(view: Entity<EditorShell>, cx: &mut App) -> AnyElement {
     let shell = view.read(cx);
+    let setup = shell.document.page_setup;
+    // Orientation-neutral: a landscape A4 still matches the A4 segment.
+    let (short_side, long_side) = (setup.width_pt.min(setup.height_pt), setup.width_pt.max(setup.height_pt));
     let paper = PAPERS
         .iter()
-        .position(|(p, _)| (shell.document.page_setup.width_pt - p.width_pt).abs() < 1.0);
+        .position(|(p, _)| (short_side - p.width_pt).abs() < 1.0 && (long_side - p.height_pt).abs() < 1.0);
     let (words, chars) = shell.document_counts;
     let pages = shell.doc_layout.page_count();
     let (top, bottom, sides) =
@@ -617,6 +620,19 @@ fn document_panel(view: Entity<EditorShell>, cx: &mut App) -> AnyElement {
             });
         })
         .build(true);
+    let set_orientation = view.clone();
+    let orientation = Seg::new(
+        "page-orientation",
+        "Orientation",
+        [("Portrait", None), ("Landscape", None)],
+        Some(if setup.is_landscape() { 1 } else { 0 }),
+    )
+    .on_change(move |ix, _, cx| {
+        set_orientation.update(cx, |this, cx| {
+            this.edit(EditGroup::Discrete, cx, |d| d.page_setup = d.page_setup.oriented(ix == 1));
+        });
+    })
+    .build(true);
     let templates: Vec<AnyElement> = TemplateKind::ALL
         .into_iter()
         .map(|(kind, label)| {
@@ -684,7 +700,10 @@ fn document_panel(view: Entity<EditorShell>, cx: &mut App) -> AnyElement {
     sections(
         "document",
         vec![
-            section(cx, "Paper").child(papers).into_any_element(),
+            section(cx, "Paper")
+                .child(papers)
+                .child(orientation)
+                .into_any_element(),
             section(cx, "Margins")
                 .child(cols([
                     col(cx, "Top", stepper("margin-top", &top, "Top margin")),
@@ -706,6 +725,7 @@ fn document_panel(view: Entity<EditorShell>, cx: &mut App) -> AnyElement {
                 .child(div().child(shell.tags_field.clone()))
                 .into_any_element(),
             section(cx, "Vault")
+                .child(div().child(shell.folder_field.clone()))
                 .child(div().child(shell.vault_query_field.clone()))
                 .children(vault_rows)
                 .into_any_element(),

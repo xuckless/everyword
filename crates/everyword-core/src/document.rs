@@ -88,6 +88,20 @@ impl PageSetup {
     pub fn content_height_pt(&self) -> f32 {
         (self.height_pt - self.margins.top_pt - self.margins.bottom_pt).max(120.0)
     }
+
+    /// Whether the paper is wider than it is tall.
+    pub fn is_landscape(&self) -> bool {
+        self.width_pt > self.height_pt
+    }
+
+    /// The same paper (and margins) in the requested orientation: only a wrong-orientation page
+    /// swaps its width and height, so choosing the current one is a no-op.
+    pub fn oriented(mut self, landscape: bool) -> Self {
+        if self.is_landscape() != landscape {
+            std::mem::swap(&mut self.width_pt, &mut self.height_pt);
+        }
+        self
+    }
 }
 
 /// Apple Pages-style 3-column band used for both top header and bottom footer.
@@ -1835,6 +1849,18 @@ fn normalize_runs(runs: Vec<InlineRun>) -> Vec<InlineRun> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paper_orientation_swaps_once_and_returns() {
+        for setup in [PageSetup::US_LETTER, PageSetup::A4] {
+            let landscape = setup.oriented(true);
+            assert!(landscape.is_landscape());
+            assert_eq!((landscape.width_pt, landscape.height_pt), (setup.height_pt, setup.width_pt));
+            assert_eq!(landscape.oriented(true), landscape, "choosing the current orientation is a no-op");
+            assert_eq!(landscape.oriented(false), setup, "portrait returns to the same paper");
+            assert!(!setup.oriented(false).is_landscape());
+        }
+    }
 
     #[test]
     fn sample_assignment_resolves_question_numbering_and_flow() {

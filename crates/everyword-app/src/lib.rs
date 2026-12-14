@@ -393,6 +393,8 @@ pub struct EditorShell {
     pub(crate) vault_query_field: Entity<TextField>,
     /// Tags editor (Document panel): comma-separated, applied on submit/blur.
     pub(crate) tags_field: Entity<TextField>,
+    /// Folder editor (Document panel): applied on submit/blur.
+    pub(crate) folder_field: Entity<TextField>,
     is_dragging: bool,
     doc_focus: FocusHandle,
     pub(crate) fonts: FontCatalog,
@@ -969,6 +971,19 @@ impl EditorShell {
                 }
             },
         ));
+        let initial_folder = document.folder.clone();
+        let folder_field = find::new_field("doc-folder-field", "Folder", cx);
+        folder_field.update(cx, |f, cx| f.set_text(&initial_folder, window, cx));
+        subs.push(cx.subscribe_in(
+            &folder_field,
+            window,
+            |this, field, event: &TextFieldEvent, _window, cx| {
+                if matches!(event, TextFieldEvent::Submit | TextFieldEvent::Blur) {
+                    let folder = field.read(cx).text().trim().to_string();
+                    this.edit(EditGroup::Discrete, cx, |d| d.folder = folder);
+                }
+            },
+        ));
 
         let owner = cx.entity();
         let inspector_content = cx.new(|cx| {
@@ -1036,6 +1051,7 @@ impl EditorShell {
             vault_query: String::new(),
             vault_query_field,
             tags_field,
+            folder_field,
             inspector_content,
             title_field,
             style_select,
@@ -1171,6 +1187,18 @@ impl EditorShell {
             self.selected_style = block.style.clone();
         }
         self.sync_inspector_widgets(window, cx);
+    }
+
+    /// Mirrors the document's identity (title, tags, folder) into its bar/Document-panel fields.
+    /// Called after undo, snapshot restore and template loads: those replace the document behind
+    /// the fields, whose stale text would otherwise be written back on the next blur.
+    fn sync_identity_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.document.title.clone();
+        self.title_field.update(cx, |f, cx| f.set_text(&title, window, cx));
+        let tags = self.document.tags.join(", ");
+        self.tags_field.update(cx, |f, cx| f.set_text(&tags, window, cx));
+        let folder = self.document.folder.clone();
+        self.folder_field.update(cx, |f, cx| f.set_text(&folder, window, cx));
     }
 
     /// Synchronizes all stateful Parallax widgets in the Inspector without emitting change events.
@@ -1490,6 +1518,7 @@ impl EditorShell {
             &self.replace_field,
             &self.vault_query_field,
             &self.tags_field,
+            &self.folder_field,
         ]
         .iter()
         .any(|field| field.read(cx).focus_handle(cx) == focused)
@@ -1669,6 +1698,9 @@ impl EditorShell {
     /// Ends a held drag: a text selection stops following the pointer, and the seam settles back inside
     /// its limits.
     fn release_drag(&mut self, cx: &mut Context<Self>) {
+        // A released pointer ends any continuous control's adjust run (a slider drag), so the
+        // next drag is a new undo step rather than joining this one.
+        self.history.seal();
         self.is_dragging = false;
         if matches!(self.seam_state, InspectorSeamState::Dragging { .. }) {
             self.seam_state = InspectorSeamState::Idle;
@@ -2396,9 +2428,14 @@ impl EditorShell {
         cx.notify();
     }
 
-    pub(crate) fn mutate_active_image(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut ImageBlock)) {
+    pub(crate) fn mutate_active_image(
+        &mut self,
+        group: EditGroup,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut ImageBlock),
+    ) {
         let idx = self.sel_head.block_idx;
-        self.edit(EditGroup::Discrete, cx, |d| {
+        self.edit(group, cx, |d| {
             if let Some(BlockKind::Image(img)) = d.blocks.get_mut(idx).map(|b| &mut b.kind) {
                 f(img);
             }
@@ -2442,8 +2479,7 @@ impl EditorShell {
             *d = restored;
         });
         window.set_window_title(&self.document.title);
-        let title = self.document.title.clone();
-        self.title_field.update(cx, |f, cx| f.set_text(&title, window, cx));
+        self.sync_identity_fields(window, cx);
         self.set_caret(DocPos::default(), window, cx);
         self.status_note = Some(format!("Restored {name}"));
         cx.notify();
@@ -2853,8 +2889,7 @@ impl EditorShell {
         } else {
             &self.document.title
         });
-        let title = self.document.title.clone();
-        self.title_field.update(cx, |f, cx| f.set_text(&title, window, cx));
+        self.sync_identity_fields(window, cx);
         self.clamp_selection(window, cx);
         self.refresh_find();
         self.select_current_match(window, cx);
@@ -3042,9 +3077,7 @@ impl EditorShell {
             *d = replacement;
         });
         window.set_window_title(&self.document.title);
-        let title = self.document.title.clone();
-        self.title_field
-            .update(cx, |tf, cx| tf.set_text(&title, window, cx));
+        self.sync_identity_fields(window, cx);
         self.set_caret(DocPos::default(), window, cx);
         self.status_note = Some(format!("Loaded {} template", template.label()));
         window.focus(&self.doc_focus, cx);
