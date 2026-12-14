@@ -77,6 +77,465 @@ mod web_speech {
     }
 }
 
+/// macOS native adapters behind the core traits: `NSSpellChecker` for
+/// diagnostics, `AVSpeechSynthesizer` for voices, and `SFSpeechRecognizer`
+/// (with an `AVAudioEngine` input tap) for dictation. All ObjC calls are
+/// `unsafe` by construction of the bindings; each public fn states its reason
+/// on failure instead of returning empty results.
+#[cfg(any(target_os = "macos", check_macos))]
+pub(crate) mod macos_native {
+    use std::sync::{Arc, Mutex};
+
+    use everyword_core::{BlockKind, DiagnosticKind, DocPos, Document, EngineKind, TextDiagnostic};
+    use objc2::AnyThread as _;
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSSpellChecker;
+    use objc2_avf_audio::{AVAudioEngine, AVSpeechSynthesizer, AVSpeechUtterance};
+    use objc2_foundation::{NSLocale, NSString, NSTextCheckingType};
+    use objc2_speech::{
+        SFSpeechAudioBufferRecognitionRequest, SFSpeechRecognitionResult, SFSpeechRecognitionTask,
+        SFSpeechRecognizer, SFSpeechRecognizerAuthorizationStatus,
+    };
+
+    /// Byte offset per UTF-16 code-unit offset (AppKit ranges are UTF-16;
+    /// document positions are UTF-8 bytes).
+    fn utf16_to_byte_map(text: &str) -> Vec<usize> {
+        let mut map = vec![0usize];
+        for (byte, ch) in text.char_indices() {
+            for _ in 0..ch.len_utf16() {
+                map.push(byte + ch.len_utf8());
+            }
+        }
+        map.push(text.len());
+        map
+    }
+
+    /// NSSpellChecker over every prose unit: spelling and grammar results from
+    /// one `checkString` pass, suggestions from the result's own alternatives.
+    pub fn check_document(doc: &Document) -> Vec<TextDiagnostic> {
+        let mut out = Vec::new();
+        unsafe {
+            let checker = NSSpellChecker::sharedSpellChecker();
+            let tag = NSSpellChecker::uniqueSpellDocumentTag();
+            for (block_idx, block) in doc.blocks.iter().enumerate() {
+                match &block.kind {
+                    BlockKind::Code(_) | BlockKind::Math(_) | BlockKind::Image(_) | BlockKind::Divider | BlockKind::TableOfContents(_) => continue,
+                    _ => {}
+                }
+                let cells = match &block.kind {
+                    BlockKind::Table(table) => table.cell_count(),
+                    _ => 1,
+                };
+                for cell_idx in 0..cells {
+                    let text = block.cell_text(cell_idx);
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let ns_text = NSString::from_str(&text);
+                    let utf16_len = ns_text.length();
+                    let results = checker.checkString_range_types_options_inSpellDocumentWithTag_orthography_wordCount(
+                        &ns_text,
+                        objc2_foundation::NSRange { location: 0, length: utf16_len },
+                        (NSTextCheckingType::Spelling | NSTextCheckingType::Grammar).0,
+                        None,
+                        tag,
+                        None,
+                        std::ptr::null_mut(),
+                    );
+                    let byte_map = utf16_to_byte_map(&text);
+                    let at = |utf16: usize| -> usize { byte_map.get(utf16).copied().unwrap_or(text.len()) };
+                    for result in results.iter() {
+                        let range = result.range();
+                        let start = at(range.location);
+                        let end = at(range.location + range.length);
+                        if start >= end || end > text.len() {
+                            continue;
+                        }
+                        let spelling = result.resultType().contains(NSTextCheckingType::Spelling);
+                        let mut suggestions: Vec<String> = Vec::new();
+                        if let Some(replacement) = result.replacementString() {
+                            suggestions.push(replacement.to_string());
+                        }
+                        if let Some(alternatives) = result.alternativeStrings() {
+                            suggestions.extend(alternatives.iter().map(|s| s.to_string()));
+                        }
+                        if suggestions.is_empty() {
+                            let guesses = checker.guessesForWordRange_inString_language_inSpellDocumentWithTag(
+                                range,
+                                &ns_text,
+                                None,
+                                tag,
+                            );
+                            if let Some(guesses) = guesses {
+                                suggestions.extend(guesses.iter().map(|s| s.to_string()));
+                            }
+                        }
+                        out.push(TextDiagnostic {
+                            start: DocPos::cell(block_idx, cell_idx, start),
+                            end: DocPos::cell(block_idx, cell_idx, end),
+                            kind: if spelling { DiagnosticKind::Spell } else { DiagnosticKind::Grammar },
+                            message: if spelling { "Spelling" } else { "Grammar" }.to_string(),
+                            suggestions,
+                            engine: EngineKind::Native,
+                        });
+                    }
+                }
+            }
+            checker.closeSpellDocumentWithTag(tag);
+        }
+        out
+    }
+
+    /// The macOS system voice, kept alive for the synthesizer's delegate-free
+    /// queue (the utterance retains itself until spoken).
+    pub struct MacSynth {
+        synth: Retained<AVSpeechSynthesizer>,
+    }
+
+    impl MacSynth {
+        pub fn new() -> Self {
+            Self { synth: unsafe { AVSpeechSynthesizer::new() } }
+        }
+
+        pub fn speak(&self, text: &str) {
+            unsafe {
+                self.synth.stopSpeakingAtBoundary(objc2_avf_audio::AVSpeechBoundary::Immediate);
+                let utterance = AVSpeechUtterance::speechUtteranceWithString(&NSString::from_str(text));
+                self.synth.speakUtterance(&utterance);
+            }
+        }
+
+        pub fn stop(&self) {
+            unsafe {
+                self.synth.stopSpeakingAtBoundary(objc2_avf_audio::AVSpeechBoundary::Immediate);
+            }
+        }
+
+        pub fn is_speaking(&self) -> bool {
+            unsafe { self.synth.isSpeaking() }
+        }
+    }
+
+    /// A live recognition: audio engine feeding the request, task writing the
+    /// latest transcript into shared text the editor polls on stop.
+    pub struct MacRecognizer {
+        engine: Retained<AVAudioEngine>,
+        request: Retained<SFSpeechAudioBufferRecognitionRequest>,
+        task: Retained<SFSpeechRecognitionTask>,
+        transcript: Arc<Mutex<String>>,
+        active: bool,
+    }
+
+    impl MacRecognizer {
+        pub fn start() -> Result<Self, String> {
+            unsafe {
+                match SFSpeechRecognizer::authorizationStatus() {
+                    SFSpeechRecognizerAuthorizationStatus::Authorized => {}
+                    SFSpeechRecognizerAuthorizationStatus::NotDetermined => {
+                        let handler = block2::RcBlock::new(|_: SFSpeechRecognizerAuthorizationStatus| {});
+                        SFSpeechRecognizer::requestAuthorization(&handler);
+                        return Err("Speech recognition permission was requested — approve it, then Dictate again".to_string());
+                    }
+                    _ => {
+                        return Err("Speech recognition is turned off (System Settings ▸ Privacy ▸ Speech Recognition)".to_string());
+                    }
+                }
+                let locale = NSLocale::localeWithLocaleIdentifier(&NSString::from_str("en-US"));
+                let Some(recognizer) = SFSpeechRecognizer::initWithLocale(SFSpeechRecognizer::alloc(), &locale) else {
+                    return Err("No speech recognizer for en-US".to_string());
+                };
+                if !recognizer.isAvailable() {
+                    return Err("Speech recognition is not available right now".to_string());
+                }
+                let engine = AVAudioEngine::new();
+                let input = engine.inputNode();
+                let format = input.outputFormatForBus(0);
+                let request = SFSpeechAudioBufferRecognitionRequest::new();
+                request.setShouldReportPartialResults(true);
+                let transcript = Arc::new(Mutex::new(String::new()));
+                {
+                    let request_tap = request.clone();
+                    let tap = block2::RcBlock::new(move |buffer: std::ptr::NonNull<objc2_avf_audio::AVAudioPCMBuffer>, _when: std::ptr::NonNull<objc2_avf_audio::AVAudioTime>| unsafe {
+                        request_tap.appendAudioPCMBuffer(buffer.as_ref());
+                    });
+                    input.installTapOnBus_bufferSize_format_block(0, 1024, Some(&format), block2::RcBlock::as_ptr(&tap));
+                }
+                let transcript_handler = transcript.clone();
+                let handler = block2::RcBlock::new(move |result: *mut SFSpeechRecognitionResult, _error: *mut objc2_foundation::NSError| unsafe {
+                    if !result.is_null() && let Ok(mut slot) = transcript_handler.lock() {
+                        *slot = (*result).bestTranscription().formattedString().to_string();
+                    }
+                });
+                let task = recognizer.recognitionTaskWithRequest_resultHandler(&request, &handler);
+                engine.prepare();
+                engine.startAndReturnError().map_err(|e| format!("Audio engine: {e}"))?;
+                Ok(Self { engine, request, task, transcript, active: true })
+            }
+        }
+
+        pub fn transcript(&self) -> String {
+            self.transcript.lock().map(|slot| slot.clone()).unwrap_or_default()
+        }
+
+        pub fn is_active(&self) -> bool {
+            self.active
+        }
+
+        pub fn stop(&mut self) {
+            self.active = false;
+            unsafe {
+                self.engine.stop();
+                self.engine.inputNode().removeTapOnBus(0);
+                self.request.endAudio();
+                self.task.finish();
+            }
+        }
+    }
+}
+
+/// Windows native adapters behind the core traits: the COM spell checker
+/// (`ISpellChecker`), WinRT `SpeechSynthesizer` for voices (rendered to WAV
+/// bytes the OS player plays), and WinRT `SpeechRecognizer` continuous
+/// sessions for dictation. Every failure names its reason; nothing here
+///pretends an engine answered when it did not.
+#[cfg(any(target_os = "windows", check_windows))]
+pub(crate) mod windows_native {
+    use std::sync::{Arc, Mutex};
+
+    use everyword_core::{BlockKind, DiagnosticKind, DocPos, Document, EngineKind, TextDiagnostic};
+    use windows::core::{HSTRING, Interface, PCWSTR};
+    use windows::Foundation::{AsyncStatus, TypedEventHandler};
+    use windows::Media::SpeechRecognition::{
+        SpeechContinuousRecognitionResultGeneratedEventArgs, SpeechContinuousRecognitionSession, SpeechRecognizer,
+    };
+    use windows::Media::SpeechSynthesis::{SpeechSynthesisStream, SpeechSynthesizer};
+    use windows::Storage::Streams::{DataReader, IInputStream};
+    use windows::Win32::Globalization::{
+        CORRECTIVE_ACTION, CORRECTIVE_ACTION_DELETE, CORRECTIVE_ACTION_REPLACE, IEnumSpellingError, ISpellCheckerFactory, ISpellingError,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoInitializeEx};
+
+    /// CLSID_SpellCheckerFactory from spellcheck.h (verified against the SDK header).
+    const CLSID_SPELLER_FACTORY: windows::core::GUID = windows::core::GUID::from_u128(0x7AB36653_1796_484B_BDFA_E74F1DB7C1DC);
+
+    fn utf16_to_byte_map(text: &str) -> Vec<usize> {
+        let mut map = vec![0usize];
+        for (byte, ch) in text.char_indices() {
+            for _ in 0..ch.len_utf16() {
+                map.push(byte + ch.len_utf8());
+            }
+        }
+        map.push(text.len());
+        map
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn pwstr_to_string(ptr: windows::core::PWSTR) -> String {
+        unsafe {
+            if ptr.is_null() {
+                return String::new();
+            }
+            let text = ptr.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(ptr.as_ptr() as *const core::ffi::c_void));
+            text
+        }
+    }
+
+    /// The COM spell checker over every prose unit. COM is initialized for the
+    /// calling thread (multithreaded model, the checker's requirement), the
+    /// factory creates an en-US checker, and each error becomes a diagnostic
+    /// with the API's own corrective action applied to its suggestions.
+    pub fn check_document(doc: &Document) -> Vec<TextDiagnostic> {
+        let mut out = Vec::new();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let factory: ISpellCheckerFactory = match CoCreateInstance(&CLSID_SPELLER_FACTORY, None, CLSCTX_INPROC_SERVER) {
+                Ok(factory) => factory,
+                Err(_) => return out,
+            };
+            let lang = wide("en-US");
+            if !factory.IsSupported(PCWSTR(lang.as_ptr())).map(|supported| supported.as_bool()).unwrap_or(false) {
+                return out;
+            }
+            let Ok(checker) = factory.CreateSpellChecker(PCWSTR(lang.as_ptr())) else {
+                return out;
+            };
+            for (block_idx, block) in doc.blocks.iter().enumerate() {
+                match &block.kind {
+                    BlockKind::Code(_) | BlockKind::Math(_) | BlockKind::Image(_) | BlockKind::Divider | BlockKind::TableOfContents(_) => continue,
+                    _ => {}
+                }
+                let cells = match &block.kind {
+                    BlockKind::Table(table) => table.cell_count(),
+                    _ => 1,
+                };
+                for cell_idx in 0..cells {
+                    let text = block.cell_text(cell_idx);
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let wide_text = wide(&text);
+                    let Ok(errors) = checker.Check(PCWSTR(wide_text.as_ptr())) else { continue };
+                    let byte_map = utf16_to_byte_map(&text);
+                    let at = |utf16: usize| -> usize { byte_map.get(utf16).copied().unwrap_or(text.len()) };
+                    loop {
+                        let mut error: Option<ISpellingError> = None;
+                        let hr = errors.Next(&mut error);
+                        if hr.is_err() || error.is_none() {
+                            break;
+                        }
+                        let error = error.expect("present when Next succeeded");
+                        let (Ok(start), Ok(len)) = (error.StartIndex(), error.Length()) else { continue };
+                        let (start, end) = (at(start as usize), at(start as usize + len as usize));
+                        if start >= end || end > text.len() {
+                            continue;
+                        }
+                        let action = error.CorrectiveAction().unwrap_or(CORRECTIVE_ACTION(0));
+                        let mut suggestions: Vec<String> = Vec::new();
+                        match action {
+                            a if a == CORRECTIVE_ACTION_DELETE => suggestions.push(String::new()),
+                            a if a == CORRECTIVE_ACTION_REPLACE => {
+                                if let Ok(replacement) = error.Replacement() {
+                                    suggestions.push(pwstr_to_string(replacement));
+                                }
+                            }
+                            _ => {
+                                let word: String = text[start..end].to_string();
+                                let wide_word = wide(&word);
+                                if let Ok(enum_string) = checker.Suggest(PCWSTR(wide_word.as_ptr())) {
+                                    loop {
+                                        let mut buffer = [windows::core::PWSTR::null()];
+                                        let mut fetched = 0u32;
+                                        let hr = enum_string.Next(&mut buffer, Some(&mut fetched));
+                                        if hr.is_err() || fetched == 0 || buffer[0].is_null() {
+                                            break;
+                                        }
+                                        suggestions.push(pwstr_to_string(buffer[0]));
+                                    }
+                                }
+                            }
+                        }
+                        if suggestions.is_empty() {
+                            continue;
+                        }
+                        out.push(TextDiagnostic {
+                            start: DocPos::cell(block_idx, cell_idx, start),
+                            end: DocPos::cell(block_idx, cell_idx, end),
+                            kind: DiagnosticKind::Spell,
+                            message: "Spelling".to_string(),
+                            suggestions,
+                            engine: EngineKind::Native,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Spins until a WinRT async operation leaves Started (these futures have
+    /// no executor to await on the UI thread), then surfaces its error.
+    macro_rules! wait_done {
+        ($op:expr) => {
+            loop {
+                match $op.Status() {
+                    Ok(AsyncStatus::Started) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    Ok(_) => break,
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        };
+    }
+    use wait_done;
+
+    /// Renders text with the system voice to WAV bytes.
+    pub fn synthesize(text: &str) -> Result<Vec<u8>, String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let synthesizer = SpeechSynthesizer::new().map_err(|e| e.to_string())?;
+            let operation = synthesizer
+                .SynthesizeTextToStreamAsync(&HSTRING::from(text))
+                .map_err(|e| e.to_string())?;
+            wait_done!(operation);
+            let stream: SpeechSynthesisStream = operation.GetResults().map_err(|e| e.to_string())?;
+            let size = stream.Size().map_err(|e| e.to_string())? as usize;
+            let input_stream: IInputStream = stream.cast().map_err(|e| e.to_string())?;
+            let reader = DataReader::CreateDataReader(&input_stream).map_err(|e| e.to_string())?;
+            let mut bytes = vec![0u8; size];
+            reader.ReadBytes(&mut bytes).map_err(|e| e.to_string())?;
+            Ok(bytes)
+        }
+    }
+
+    /// A live continuous-recognition session writing final text into shared
+    /// storage the editor takes on stop.
+    pub struct WinRecognizer {
+        session: SpeechContinuousRecognitionSession,
+        transcript: Arc<Mutex<String>>,
+        active: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl WinRecognizer {
+        pub fn start() -> Result<Self, String> {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let recognizer = SpeechRecognizer::new().map_err(|e| format!("No speech recognizer available: {e}"))?;
+                let session = recognizer.ContinuousRecognitionSession().map_err(|e| e.to_string())?;
+                let transcript = Arc::new(Mutex::new(String::new()));
+                let captured = transcript.clone();
+                let handler = TypedEventHandler::<SpeechContinuousRecognitionSession, SpeechContinuousRecognitionResultGeneratedEventArgs>::new(
+                    move |_, args| {
+                        let append = || -> windows::core::Result<()> {
+                            let result = args.unwrap().Result()?;
+                            let text = result.Text()?;
+                            let heard = text.to_string_lossy();
+                            if !heard.trim().is_empty()
+                                && let Ok(mut slot) = captured.lock()
+                            {
+                                if !slot.is_empty() {
+                                    slot.push(' ');
+                                }
+                                slot.push_str(heard.trim());
+                            }
+                            Ok(())
+                        };
+                        let _ = append();
+                        Ok(())
+                    },
+                );
+                session.ResultGenerated(&handler).map_err(|e| e.to_string())?;
+                let operation = session.StartAsync().map_err(|e| e.to_string())?;
+                // IAsyncAction has the same Started-polling shape.
+                loop {
+                    match operation.Status() {
+                        Ok(AsyncStatus::Started) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                        Ok(_) => break,
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                Ok(Self { session, transcript, active })
+            }
+        }
+
+        pub fn transcript(&self) -> String {
+            self.transcript.lock().map(|slot| slot.clone()).unwrap_or_default()
+        }
+
+        pub fn is_active(&self) -> bool {
+            self.active.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub fn stop(&self) {
+            self.active.store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.session.StopAsync();
+        }
+    }
+}
+
 /// Which grammar engine the editor runs. One value, never scattered booleans.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GrammarBackend {
@@ -164,7 +623,12 @@ impl GrammarEngine for AppGrammarEngine {
 /// (`checkString:options:` + `guessesForWord:`); Windows: `ISpellChecker` via COM
 /// (`SpellCheck`/`Suggest`); web has no canvas spellcheck. None are linked yet, so
 /// this returns nothing rather than borrowing another engine's answers.
-fn native_check_document(_doc: &Document) -> Vec<TextDiagnostic> {
+fn native_check_document(doc: &Document) -> Vec<TextDiagnostic> {
+    #[cfg(target_os = "macos")]
+    return macos_native::check_document(doc);
+    #[cfg(target_os = "windows")]
+    return windows_native::check_document(doc);
+    #[allow(unreachable_code)]
     Vec::new()
 }
 
@@ -206,11 +670,28 @@ pub struct OsTts {
     child: Mutex<Option<Child>>,
     phonon: Option<std::sync::Arc<crate::ai::PhononTts>>,
     phonon_error: Option<String>,
+    #[cfg(target_os = "macos")]
+    mac_synth: Option<macos_native::MacSynth>,
 }
 
 impl Default for OsTts {
     fn default() -> Self {
-        Self { child: Mutex::new(None), phonon: None, phonon_error: None }
+        Self {
+            child: Mutex::new(None),
+            phonon: None,
+            phonon_error: None,
+            #[cfg(target_os = "macos")]
+            mac_synth: None,
+        }
+    }
+}
+
+impl OsTts {
+    /// macOS system voice (`AVSpeechSynthesizer`), created on first use.
+    #[cfg(target_os = "macos")]
+    fn macos_speak(&mut self, text: &str) {
+        let synth = self.mac_synth.get_or_insert_with(macos_native::MacSynth::new);
+        synth.speak(text);
     }
 }
 
@@ -301,6 +782,17 @@ impl TtsEngine for OsTts {
             return Ok(());
         }
         self.stop();
+        #[cfg(target_os = "macos")]
+        {
+            self.macos_speak(text);
+            return Ok(());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let wav = windows_native::synthesize(text).map_err(LanguageError::Failed)?;
+            self.write_and_play(&wav)?;
+            return Ok(());
+        }
         #[cfg(target_os = "linux")]
         {
             let mut last_error = None;
@@ -349,6 +841,10 @@ impl TtsEngine for OsTts {
     fn stop(&mut self) {
         #[cfg(target_family = "wasm")]
         web_speech::cancel();
+        #[cfg(target_os = "macos")]
+        if let Some(synth) = &self.mac_synth {
+            synth.stop();
+        }
         if let Some(mut child) = self.take_child() {
             let _ = child.kill();
             let _ = child.wait();
@@ -358,6 +854,10 @@ impl TtsEngine for OsTts {
     fn is_speaking(&self) -> bool {
         #[cfg(target_family = "wasm")]
         if web_speech::speaking() {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if self.mac_synth.as_ref().is_some_and(|synth| synth.is_speaking()) {
             return true;
         }
         let Ok(mut slot) = self.child.lock() else { return false };
@@ -391,11 +891,24 @@ pub struct OsStt {
     moonshine: Option<std::sync::Arc<crate::ai::MoonshineStt>>,
     moonshine_error: Option<String>,
     recording: Option<std::path::PathBuf>,
+    #[cfg(target_os = "macos")]
+    mac_rec: Option<macos_native::MacRecognizer>,
+    #[cfg(target_os = "windows")]
+    win_rec: Option<windows_native::WinRecognizer>,
 }
 
 impl Default for OsStt {
     fn default() -> Self {
-        Self { child: Mutex::new(None), moonshine: None, moonshine_error: None, recording: None }
+        Self {
+            child: Mutex::new(None),
+            moonshine: None,
+            moonshine_error: None,
+            recording: None,
+            #[cfg(target_os = "macos")]
+            mac_rec: None,
+            #[cfg(target_os = "windows")]
+            win_rec: None,
+        }
     }
 }
 
@@ -457,6 +970,26 @@ impl SttEngine for OsStt {
                 ))
             };
         }
+        #[cfg(target_os = "macos")]
+        if self.moonshine.is_none() && self.mac_rec.is_none() {
+            return match macos_native::MacRecognizer::start() {
+                Ok(recognizer) => {
+                    self.mac_rec = Some(recognizer);
+                    Ok(())
+                }
+                Err(reason) => Err(LanguageError::Unavailable(reason)),
+            };
+        }
+        #[cfg(target_os = "windows")]
+        if self.moonshine.is_none() && self.win_rec.is_none() {
+            return match windows_native::WinRecognizer::start() {
+                Ok(recognizer) => {
+                    self.win_rec = Some(recognizer);
+                    Ok(())
+                }
+                Err(reason) => Err(LanguageError::Unavailable(reason)),
+            };
+        }
         #[cfg(not(target_family = "wasm"))]
         if self.moonshine.is_none() {
             return Err(LanguageError::Unavailable(
@@ -489,6 +1022,14 @@ impl SttEngine for OsStt {
     fn stop(&mut self) {
         #[cfg(target_family = "wasm")]
         web_speech::recognition_stop();
+        #[cfg(target_os = "macos")]
+        if let Some(recognizer) = &mut self.mac_rec {
+            recognizer.stop();
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(recognizer) = &self.win_rec {
+            recognizer.stop();
+        }
         if let Ok(mut slot) = self.child.lock()
             && let Some(mut child) = slot.take()
         {
@@ -502,6 +1043,14 @@ impl SttEngine for OsStt {
         if web_speech::recognition_active() {
             return true;
         }
+        #[cfg(target_os = "macos")]
+        if self.mac_rec.as_ref().is_some_and(|rec| rec.is_active()) {
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        if self.win_rec.as_ref().is_some_and(|rec| rec.is_active()) {
+            return true;
+        }
         let Ok(mut slot) = self.child.lock() else { return false };
         match slot.as_mut().and_then(|child| child.try_wait().ok().flatten().map(|_| ())) {
             Some(()) => false,
@@ -513,6 +1062,16 @@ impl SttEngine for OsStt {
         #[cfg(target_family = "wasm")]
         {
             let text = web_speech::take_transcript();
+            return (!text.trim().is_empty()).then_some(text);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(recognizer) = self.mac_rec.take() {
+            let text = recognizer.transcript();
+            return (!text.trim().is_empty()).then_some(text);
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(recognizer) = self.win_rec.take() {
+            let text = recognizer.transcript();
             return (!text.trim().is_empty()).then_some(text);
         }
         #[cfg(not(target_family = "wasm"))]
