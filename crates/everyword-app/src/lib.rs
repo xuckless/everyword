@@ -376,6 +376,16 @@ fn clipboard_has_content(cx: &App) -> bool {
     })
 }
 
+/// The Document panel's vault listings. Rendering reads this cache; it is refreshed
+/// only when dirty (a save landed, a snapshot was taken) — never per frame, so listing
+/// the vault costs a disk read per mutation, not per keystroke.
+#[derive(Default)]
+pub(crate) struct VaultCache {
+    documents: Vec<everyword_store::DocumentInfo>,
+    snapshots: Vec<everyword_store::SnapshotHeader>,
+    dirty: bool,
+}
+
 pub struct EditorShell {
     pub(crate) document: Document,
     pub(crate) history: EditHistory,
@@ -461,6 +471,7 @@ pub struct EditorShell {
     document_counts: (usize, usize),
     pub(crate) image_staging: ImageStagingState,
     vault: Option<Vault>,
+    vault_cache: std::cell::RefCell<VaultCache>,
     autosave: Option<parallax::gpui::Task<()>>,
     /// When the current dirty run began: autosave debounces 600ms from the last edit but never
     /// waits past 3s from here, so continuous typing still reaches disk (and a crash inside a
@@ -1153,6 +1164,7 @@ impl EditorShell {
             tts: crate::language::OsTts::default(),
             stt: crate::language::OsStt::default(),
             pack_tasks: std::collections::HashMap::new(),
+            vault_cache: std::cell::RefCell::new(VaultCache { dirty: true, ..VaultCache::default() }),
             gec: None,
             gec_error: None,
             speech_task: None,
@@ -2674,14 +2686,17 @@ impl EditorShell {
             return;
         }
         self.last_snapshot = Some(now);
-        let count = vault.list_snapshots(&self.document.id).map(|v| v.len()).unwrap_or(0);
+        let count = vault.list_snapshot_headers(&self.document.id).map(|v| v.len()).unwrap_or(0);
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let name = format!("Snapshot {} — {}", count + 1, everyword_store::format_unix(secs));
         match vault.create_snapshot(&self.document, name.clone()) {
-            Ok(_) => self.note(format!("Saved {name}"), cx),
+            Ok(_) => {
+                self.mark_vault_cache_dirty();
+                self.note(format!("Saved {name}"), cx);
+            }
             Err(e) => self.note(format!("Could not save snapshot: {e}"), cx),
         }
     }
@@ -3625,9 +3640,36 @@ impl EditorShell {
         cx.notify();
     }
 
-    /// The save dot's mint pulse, after every save.
+    /// The save dot's mint pulse, after every save. A landed save also changes what the
+    /// vault listings show (title, words, modified time), so the cache refreshes next render.
     fn confirm_saved(&mut self, _cx: &App) {
         self.saves = self.saves.wrapping_add(1);
+        self.mark_vault_cache_dirty();
+    }
+
+    fn mark_vault_cache_dirty(&self) {
+        if let Ok(mut cache) = self.vault_cache.try_borrow_mut() {
+            cache.dirty = true;
+        }
+    }
+
+    /// The vault listings for the Document panel, refreshed from disk only when dirty.
+    fn vault_cache(&self) -> std::cell::RefMut<'_, VaultCache> {
+        let mut cache = self.vault_cache.borrow_mut();
+        if cache.dirty {
+            cache.dirty = false;
+            match &self.vault {
+                Some(vault) => {
+                    cache.documents = vault.list_documents().unwrap_or_default();
+                    cache.snapshots = vault.list_snapshot_headers(&self.document.id).unwrap_or_default();
+                }
+                None => {
+                    cache.documents.clear();
+                    cache.snapshots.clear();
+                }
+            }
+        }
+        cache
     }
 
     fn can_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

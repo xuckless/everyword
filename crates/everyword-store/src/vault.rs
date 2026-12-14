@@ -454,6 +454,15 @@ pub struct Snapshot {
     pub document: Document,
 }
 
+/// A snapshot's listing row: id, name, and creation time — everything the version
+/// timeline shows, without building the embedded document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotHeader {
+    pub id: String,
+    pub name: String,
+    pub created_unix: u64,
+}
+
 /// One row of the vault document browser: enough to list, search, and open a document
 /// without loading its blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -627,6 +636,43 @@ impl Vault {
             }
         }
         // Newest first; same-second snapshots keep creation order by id suffix descending.
+        out.sort_by(|a, b| b.created_unix.cmp(&a.created_unix).then_with(|| b.id.cmp(&a.id)));
+        Ok(out)
+    }
+
+    /// Snapshot headers for `doc_id`, newest first — the timeline's data source. Parses
+    /// only id/name/created_unix (plus the embedded document's id for the mismatch check),
+    /// so listing never builds each snapshot's full document.
+    pub fn list_snapshot_headers(&self, doc_id: &str) -> Result<Vec<SnapshotHeader>, VaultError> {
+        #[derive(serde::Deserialize)]
+        struct HeaderDocRef {
+            id: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct SnapshotHeaderFile {
+            id: String,
+            name: String,
+            created_unix: u64,
+            document: HeaderDocRef,
+        }
+        let dir = self.root.join(SNAPSHOTS.0);
+        let prefix = format!("{doc_id}--");
+        let mut out = Vec::new();
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
+                if !name.starts_with(&prefix) || !name.ends_with(".json") {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&path)
+                    && let Ok(header) = serde_json::from_slice::<SnapshotHeaderFile>(&bytes)
+                    && header.document.id == doc_id
+                {
+                    out.push(SnapshotHeader { id: header.id, name: header.name, created_unix: header.created_unix });
+                }
+            }
+        }
         out.sort_by(|a, b| b.created_unix.cmp(&a.created_unix).then_with(|| b.id.cmp(&a.id)));
         Ok(out)
     }
@@ -1136,6 +1182,22 @@ mod tests {
         assert_eq!(vault.load_snapshot(&doc.id, &first.id)?.document.title, "CS 101 — Assignment 1");
         vault.delete_snapshot(&doc.id, &second.id)?;
         assert_eq!(vault.list_snapshots(&doc.id)?.len(), 1);
+
+        // Header listing reads id/name/time without building the embedded document: a
+        // snapshot whose document payload is not a real Document still lists by header.
+        let header_path = dir.path().join("snapshots").join(format!("{}--99999999999999999999.json", doc.id));
+        std::fs::write(
+            &header_path,
+            format!(
+                r#"{{"id":"99999999999999999999","name":"header only","created_unix":9999999999,"document":{{"id":"{}","blocks":"not-a-document"}}}}"#,
+                doc.id
+            ),
+        )?;
+        let headers = vault.list_snapshot_headers(&doc.id)?;
+        assert_eq!(headers.len(), 2, "both snapshots list by header");
+        assert_eq!(headers[0].name, "header only", "newest first by created_unix");
+        assert_eq!(headers[0].id, "99999999999999999999");
+        assert_eq!(vault.list_snapshots(&doc.id)?.len(), 1, "full listing still skips the unparseable payload");
         assert_eq!(format_unix(0), "1970-01-01 00:00");
         assert_eq!(format_unix(1_700_000_000), "2023-11-14 22:13");
         Ok(())

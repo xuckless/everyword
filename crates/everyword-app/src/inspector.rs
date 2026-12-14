@@ -856,13 +856,11 @@ fn document_panel(view: Entity<EditorShell>, cx: &mut App) -> AnyElement {
                 .into_any_element()
         })
         .collect();
-    let vault_infos = shell
-        .vault
-        .as_ref()
-        .and_then(|v| v.list_documents().ok())
-        .unwrap_or_default();
+    // Cached listings (refreshed only when the vault changed): rendering must never
+    // re-read and re-parse every document and snapshot in the vault per frame.
+    let vault_cache = shell.vault_cache();
     let vault_rows: Vec<AnyElement> = {
-        let found = browser_filter(&vault_infos, &shell.vault_query, None, None);
+        let found = browser_filter(&vault_cache.documents, &shell.vault_query, None, None);
         if found.is_empty() {
             vec![row(cx, "Documents", value("none found")).into_any_element()]
         } else {
@@ -892,12 +890,9 @@ fn document_panel(view: Entity<EditorShell>, cx: &mut App) -> AnyElement {
                 .collect()
         }
     };
-    let snapshot_rows: Vec<AnyElement> = shell
-        .vault
-        .as_ref()
-        .and_then(|v| v.list_snapshots(&shell.document.id).ok())
-        .unwrap_or_default()
-        .into_iter()
+    let snapshot_rows: Vec<AnyElement> = vault_cache
+        .snapshots
+        .iter()
         .take(6)
         .map(|snapshot| {
             let snap_id = snapshot.id.clone();

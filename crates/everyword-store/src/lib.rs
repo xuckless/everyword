@@ -3,6 +3,6 @@
 pub mod vault;
 
 pub use vault::{
-    DocumentInfo, SaveEvent, SaveState, Snapshot, Vault, VaultError, browser_filter, format_unix,
-    transition_save_state,
+    DocumentInfo, SaveEvent, SaveState, Snapshot, SnapshotHeader, Vault, VaultError, browser_filter,
+    format_unix, transition_save_state,
 };
