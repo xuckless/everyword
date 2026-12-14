@@ -28,8 +28,54 @@ pub struct EditHistory {
     undo_stack: VecDeque<(Document, Option<DocPos>)>,
     redo_stack: Vec<(Document, Option<DocPos>)>,
     max_entries: usize,
+    /// Approximate serialized size of the retained snapshots: each one clones the whole document,
+    /// image bytes included, so an entry count alone is not a safe bound.
+    #[serde(default)]
+    undo_bytes: usize,
+    #[serde(default)]
+    redo_bytes: usize,
     /// The coalescing run in progress; `Discrete` means none.
     open_run: EditGroup,
+}
+
+/// Rough total serialized size the stacks may hold. Text snapshots are tiny, so ordinary
+/// documents keep every entry; a photo-heavy document keeps fewer instead of growing without
+/// bound (in memory and in the history file).
+const HISTORY_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+
+/// Cheap estimate of a document's serialized size: strings, payloads, and per-block/style
+/// overhead. Image bytes count four times (JSON writes a byte as up to four digits and a comma).
+fn document_estimate(doc: &Document) -> usize {
+    fn text(s: &str) -> usize {
+        s.len()
+    }
+    let blocks: usize = doc
+        .blocks
+        .iter()
+        .map(|block| {
+            let payload = match &block.kind {
+                crate::BlockKind::Paragraph { runs, .. } => runs
+                    .iter()
+                    .map(|run| text(&run.text) + run.format.font_family.as_ref().map_or(0, |f| text(f)))
+                    .sum(),
+                crate::BlockKind::Code(code) => text(&code.source) + text(&code.language),
+                crate::BlockKind::Table(table) => {
+                    table.cells.iter().flatten().map(|cell| text(cell)).sum()
+                }
+                crate::BlockKind::Image(image) => {
+                    text(&image.asset_id)
+                        + text(&image.alt_text)
+                        + text(&image.asset_format)
+                        + image.asset_bytes.len() * 4
+                }
+                crate::BlockKind::Checklist(list) => list.items.iter().map(|item| text(&item.text)).sum(),
+                crate::BlockKind::Math(math) => text(&math.source),
+                crate::BlockKind::Divider => 0,
+            };
+            payload + 128
+        })
+        .sum();
+    blocks + text(&doc.title) + doc.tags.iter().map(|t| text(t)).sum::<usize>() + doc.styles.iter().count() * 256
 }
 
 impl EditHistory {
@@ -38,6 +84,8 @@ impl EditHistory {
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             max_entries: max_entries.max(1),
+            undo_bytes: 0,
+            redo_bytes: 0,
             open_run: EditGroup::Discrete,
         }
     }
@@ -56,16 +104,30 @@ impl EditHistory {
         if self.undo_stack.back().is_some_and(|(doc, _)| doc == &before) {
             return;
         }
+        // A history loaded from before size accounting existed has no totals: measure once.
+        if self.undo_bytes == 0 && !self.undo_stack.is_empty() {
+            self.undo_bytes = self.undo_stack.iter().map(|(doc, _)| document_estimate(doc)).sum();
+        }
         let continues_run = group != EditGroup::Discrete && group == self.open_run;
         self.open_run = group;
         self.redo_stack.clear();
+        self.redo_bytes = 0;
         if continues_run {
             return;
         }
-        if self.undo_stack.len() >= self.max_entries {
-            self.undo_stack.pop_front();
+        if self.undo_stack.len() >= self.max_entries
+            && let Some((dropped, _)) = self.undo_stack.pop_front()
+        {
+            self.undo_bytes = self.undo_bytes.saturating_sub(document_estimate(&dropped));
         }
+        self.undo_bytes = self.undo_bytes.saturating_add(document_estimate(&before));
         self.undo_stack.push_back((before, caret));
+        // An image-heavy snapshot can be most of the budget on its own; always keep the newest.
+        while self.undo_bytes > HISTORY_BUDGET_BYTES && self.undo_stack.len() > 1 {
+            if let Some((dropped, _)) = self.undo_stack.pop_front() {
+                self.undo_bytes = self.undo_bytes.saturating_sub(document_estimate(&dropped));
+            }
+        }
     }
 
     /// Ends the open typing/deleting run, so the next edit starts a new undo step.
@@ -90,6 +152,8 @@ impl EditHistory {
     ) -> Option<(Document, Option<DocPos>)> {
         self.seal();
         let prev = self.undo_stack.pop_back()?;
+        self.undo_bytes = self.undo_bytes.saturating_sub(document_estimate(&prev.0));
+        self.redo_bytes = self.redo_bytes.saturating_add(document_estimate(&current));
         self.redo_stack.push((current, caret));
         Some(prev)
     }
@@ -103,6 +167,8 @@ impl EditHistory {
     ) -> Option<(Document, Option<DocPos>)> {
         self.seal();
         let next = self.redo_stack.pop()?;
+        self.redo_bytes = self.redo_bytes.saturating_sub(document_estimate(&next.0));
+        self.undo_bytes = self.undo_bytes.saturating_add(document_estimate(&current));
         self.undo_stack.push_back((current, caret));
         Some(next)
     }
@@ -113,6 +179,11 @@ impl EditHistory {
 
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
+    }
+
+    /// How many undo steps are retained right now.
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
     }
 }
 
@@ -202,6 +273,45 @@ mod tests {
         let (doc, caret) = undone.unwrap_or((doc_with("s2"), None));
         let redone = history.redo_with_caret(doc, caret);
         assert_eq!(redone, Some((doc_with("s2"), Some(DocPos::at(0, 9)))), "caret from before the undo");
+    }
+
+    #[test]
+    fn history_keeps_text_depth_but_bounds_image_heavy_snapshots() {
+        // Text-only snapshots are tiny: the entry cap is what binds.
+        let mut text = EditHistory::new(120);
+        for i in 0..100 {
+            text.record(doc_with(&format!("text {i}")), EditGroup::Discrete);
+        }
+        assert_eq!(text.undo_depth(), 100);
+
+        // Each snapshot of a document holding a 2 MiB photo costs about the whole size budget on
+        // its own (JSON counts a byte as up to four digits), so only the newest is kept.
+        let photo = || {
+            let mut d = Document::new("photo", "Photo", StyleSet::default_presets());
+            let _ = d.push_paragraph("body", "caption");
+            d.insert_image_after(0, crate::ImageBlock {
+                asset_id: "p.png".into(),
+                alt_text: "photo".into(),
+                intrinsic: crate::ImageDimensions { width_px: 10, height_px: 10 },
+                display_width_pt: 10.0,
+                display_height_pt: 10.0,
+                visual: Default::default(),
+                align: Default::default(),
+                crop: Default::default(),
+                page_break_before: false,
+                asset_bytes: vec![7; 2 * 1024 * 1024],
+                asset_format: "png".into(),
+            });
+            d
+        };
+        let mut images = EditHistory::new(120);
+        for i in 0..8 {
+            let mut snapshot = photo();
+            snapshot.title = format!("photo {i}");
+            images.record(snapshot, EditGroup::Discrete);
+        }
+        assert!(images.undo_depth() >= 1, "the newest step is always kept");
+        assert!(images.undo_depth() <= 2, "image snapshots stay within the size budget: {}", images.undo_depth());
     }
 
     #[test]
