@@ -1615,36 +1615,88 @@ pub fn import_docx(bytes: &[u8], id: impl Into<String>) -> InteropResult<Documen
         let text = zip_read(&entries, part).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
         let mut cells: Vec<String> = Vec::new();
         let mut current: Option<String> = None;
-        let mut instr_page = false;
+        // Which field the band is inside: a simple field's kind is known from its
+        // instruction at open; a complex field's instruction text arrives as text.
+        // `emitted` records that the token is already in the cell, so the field's cached
+        // result runs are swallowed exactly until the field closes.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum BandField {
+            Instruction,
+            Page,
+            Total,
+        }
+        let mut field: Option<BandField> = None;
+        let mut emitted = false;
         for piece in pieces(&text) {
             match piece {
                 Piece::Open(inside, name) => {
                     if name == "tc" {
                         current = Some(String::new());
+                        field = None;
+                        emitted = false;
                     } else if name == "fldSimple" {
                         let instr = attr_value(inside, "w:instr").unwrap_or_default();
-                        if instr.contains("PAGE") && !instr.contains("NUM") {
-                            instr_page = true;
-                        }
+                        // NUMPAGES contains PAGE: test it first.
+                        field = if instr.contains("NUMPAGES") {
+                            Some(BandField::Total)
+                        } else if instr.contains("PAGE") {
+                            Some(BandField::Page)
+                        } else {
+                            None
+                        };
+                        emitted = false;
                     } else if name == "instrText" {
-                        instr_page = true;
+                        field = Some(BandField::Instruction);
+                        emitted = false;
                     }
                 }
                 Piece::Close("tc") => {
+                    field = None;
+                    emitted = false;
                     if let Some(c) = current.take() {
                         cells.push(c);
                     }
                 }
-                Piece::Close("instrText") => instr_page = false,
+                Piece::Close("fldSimple") => {
+                    // A field with no cached run still contributes its token.
+                    if !emitted
+                        && let Some(c) = &mut current
+                    {
+                        match field {
+                            Some(BandField::Page) => c.push_str("{page}"),
+                            Some(BandField::Total) => c.push_str("{total}"),
+                            _ => {}
+                        }
+                    }
+                    field = None;
+                    emitted = false;
+                }
+                Piece::Close("instrText") => {
+                    field = None;
+                    emitted = false;
+                }
                 Piece::Text(t) => {
                     if let Some(c) = &mut current {
                         let t = xml_unescape(t);
-                        if instr_page && (t.contains("PAGE") && !t.contains("NUMPAGES") || t.trim() == "PAGE") {
-                            c.push_str("{page}");
-                        } else if instr_page && t.contains("NUMPAGES") {
-                            c.push_str("{total}");
-                        } else if !instr_page {
-                            c.push_str(&t);
+                        match field {
+                            Some(BandField::Page) if !emitted => {
+                                c.push_str("{page}");
+                                emitted = true;
+                            }
+                            Some(BandField::Total) if !emitted => {
+                                c.push_str("{total}");
+                                emitted = true;
+                            }
+                            Some(BandField::Instruction) if !emitted && t.contains("NUMPAGES") => {
+                                c.push_str("{total}");
+                                emitted = true;
+                            }
+                            Some(BandField::Instruction) if !emitted && t.contains("PAGE") => {
+                                c.push_str("{page}");
+                                emitted = true;
+                            }
+                            Some(_) => {} // cached result of an emitted field: swallow
+                            None => c.push_str(&t),
                         }
                     }
                 }
@@ -2999,6 +3051,24 @@ mod tests {
         assert_eq!(tables.len(), 2, "both tables import");
         assert_eq!(tables[1].cell_text(0), "line1\nline2", "cell paragraphs join with a newline");
         assert_eq!(tables[1].cell_text(1), "x\ny", "cell <br> is a newline");
+        Ok(())
+    }
+
+    #[test]
+    fn docx_header_fldsimple_page_fields_become_tokens() -> Result<(), crate::CoreError> {
+        // Word writes simple fields as <w:fldSimple w:instr=" PAGE ">cached</w:fldSimple>:
+        // the cached number is replaced by the token and following text survives; NUMPAGES
+        // must be recognised before PAGE (it contains it).
+        let document = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>"#;
+        let footer = r#"<?xml version="1.0"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:tbl><w:tr><w:tc><w:p><w:r><w:t>L</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple><w:r><w:t> of </w:t></w:r><w:r><w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>9</w:t></w:r></w:fldSimple></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>R</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:ftr>"#;
+        let bytes = zip_store(&[
+            ("word/document.xml", document.as_bytes()),
+            ("word/footer1.xml", footer.as_bytes()),
+        ]);
+        let doc = import_docx(&bytes, "imp")?;
+        assert_eq!(doc.header_footer.footer.left, "L");
+        assert_eq!(doc.header_footer.footer.center, "{page} of {total}");
+        assert_eq!(doc.header_footer.footer.right, "R");
         Ok(())
     }
 
