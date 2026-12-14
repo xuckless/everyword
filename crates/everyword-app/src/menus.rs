@@ -329,11 +329,7 @@ impl EditorShell {
 
 impl EditorShell {
     pub(super) fn export(&self, export: Export, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self
-            .document
-            .title
-            .replace(|c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c), "-");
-        let title = if title.trim_matches('-').is_empty() { "Untitled".to_string() } else { title };
+        let title = export_stem(&self.document.title);
         let file = match export {
             Export::Document => match Vault::document_bytes(&self.document) {
                 Ok(bytes) => native::SaveFile::new(format!("{title}.ewd.json"), bytes)
@@ -363,5 +359,49 @@ impl EditorShell {
                 }
             })
             .detach();
+    }
+}
+
+/// A document title as a filesystem-safe filename stem: separators, reserved characters and
+/// controls become dashes, surrounding space/dashes go, and an empty result is "Untitled".
+fn export_stem(title: &str) -> String {
+    // Runs of unsafe characters become one dash ("a/:" → "a-"), never a row of them.
+    let mut sanitized = String::with_capacity(title.len());
+    let mut after_dash = false;
+    for c in title.chars() {
+        if c.is_control() || r#"\/:*?"<>|"#.contains(c) {
+            if !after_dash {
+                sanitized.push('-');
+                after_dash = true;
+            }
+        } else {
+            sanitized.push(c);
+            after_dash = c == '-';
+        }
+    }
+    let trimmed = sanitized.trim().trim_matches('-').trim();
+    if trimmed.is_empty() { "Untitled".to_string() } else { trimmed.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::export_stem;
+
+    #[test]
+    fn export_stems_are_filesystem_safe() {
+        // (title, expected stem)
+        let cases = [
+            ("Report", "Report"),
+            ("Q1/Q2: notes", "Q1-Q2- notes"),
+            (r#"a\b:c*d?"e<f>g|h"#, "a-b-c-d-e-f-g-h"),
+            ("line\nbreak", "line-break"),
+            ("  Notes  ", "Notes"),
+            ("---", "Untitled"),
+            ("   ", "Untitled"),
+            ("", "Untitled"),
+        ];
+        for (title, expected) in cases {
+            assert_eq!(export_stem(title), expected, "stem: {title:?}");
+        }
     }
 }

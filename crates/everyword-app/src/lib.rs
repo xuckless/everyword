@@ -506,7 +506,11 @@ impl EditorShell {
 
         let initial_title = document.title.clone();
         let initial_tags = document.tags.join(", ");
-        window.set_window_title(&initial_title);
+        window.set_window_title(if initial_title.trim().is_empty() {
+            "everyword"
+        } else {
+            &initial_title
+        });
         let find_field = find::new_field("find-query-field", "Find", cx);
         let replace_field = find::new_field("find-replace-field", "Replace with", cx);
         subs.push(cx.subscribe_in(

@@ -719,6 +719,16 @@ fn bar_title_does_not_overlap_the_navigator_button(cx: &mut TestAppContext) {
     );
 }
 
+/// A document whose title is empty shows the app's name in the window title, matching the bar's
+/// "Untitled" placeholder, instead of an empty OS title.
+#[parallax::gpui::test]
+fn an_untitled_document_uses_the_app_window_title(cx: &mut TestAppContext) {
+    let mut doc = Document::new("untitled", "", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "");
+    let (_, vcx) = setup_editor(cx, doc);
+    assert_eq!(vcx.window_title().as_deref(), Some("everyword"));
+}
+
 /// Clipboard actions while editing a header/footer cell must target the band (paste) or be inert
 /// (cut/copy) — never act on the stale body selection behind the header.
 #[parallax::gpui::test]
