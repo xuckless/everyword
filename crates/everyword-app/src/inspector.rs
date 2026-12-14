@@ -177,8 +177,7 @@ fn format_panel(view: Entity<EditorShell>, window: &mut Window, cx: &mut App) ->
                             let idx = this.sel_head.block_idx;
                             let text = this.document.blocks.get(idx).map(|b| b.plain_text()).unwrap_or_default();
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            this.status_note = Some("Copied code block".to_string());
-                            cx.notify();
+                            this.note("Copied code block", cx);
                         })),
                 )
                 .into_any_element()],

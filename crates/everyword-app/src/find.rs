@@ -140,10 +140,13 @@ impl EditorShell {
     pub fn replace_all_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (query, replacement, options) = (self.find_query.clone(), self.replacement(cx), self.find_options);
         let count = self.edit(EditGroup::Discrete, cx, |d| replace_all(d, &query, &replacement, options));
-        self.status_note = Some(match count {
-            1 => "Replaced 1 match".to_string(),
-            n => format!("Replaced {n} matches"),
-        });
+        self.note(
+            match count {
+                1 => "Replaced 1 match".to_string(),
+                n => format!("Replaced {n} matches"),
+            },
+            cx,
+        );
         self.clamp_selection(window, cx);
         self.refresh_find();
         self.select_current_match(window, cx);

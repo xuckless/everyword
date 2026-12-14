@@ -414,6 +414,8 @@ pub struct EditorShell {
     save_retry_pending: bool,
     pub(crate) saved_style_sets: Vec<String>,
     pub(crate) status_note: Option<String>,
+    /// The timer that clears the transient HUD note (a newer note replaces it).
+    status_note_task: Option<parallax::gpui::Task<()>>,
     canvas_scroll: ScrollHandle,
     inspector_content: Entity<InspectorContent>,
 
@@ -1042,6 +1044,7 @@ impl EditorShell {
             save_retry_pending: false,
             saved_style_sets,
             status_note: None,
+            status_note_task: None,
             canvas_scroll: ScrollHandle::new(),
             caret_reveal: CaretReveal::Idle,
             find: FindState::Closed,
@@ -1104,6 +1107,11 @@ impl EditorShell {
         self.pending_format.as_ref()
     }
 
+    /// The transient HUD note currently shown (`Saved snapshot`, a copy, an error), if any.
+    pub fn status_note(&self) -> Option<&str> {
+        self.status_note.as_deref()
+    }
+
     pub fn image_staging(&self) -> &ImageStagingState {
         &self.image_staging
     }
@@ -1156,7 +1164,25 @@ impl EditorShell {
     /// vault (a `Saved`-state recovered copy would be journal-cleared on close without a save).
     pub fn note_recovered_session(&mut self, cx: &mut Context<Self>) {
         self.mark_dirty(cx);
-        self.status_note = Some("Recovered unsaved edits from the last session".to_string());
+        self.note("Recovered unsaved edits from the last session", cx);
+    }
+
+    /// Shows a transient note in the HUD for a few seconds (`Saved snapshot`, a copy, an error).
+    /// A newer note replaces both the text and its timer.
+    pub(crate) fn note(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        let text = text.into();
+        self.status_note = Some(text.clone());
+        let timer = cx.background_executor().timer(Duration::from_secs(5));
+        self.status_note_task = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.status_note.as_deref() == Some(text.as_str()) {
+                    this.status_note = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
     }
 
     fn build_next_style_items(doc: &Document) -> Vec<SelectItem> {
@@ -2183,7 +2209,7 @@ impl EditorShell {
                 def.italic = true;
             }
         });
-        self.status_note = Some("Updated style from selection".to_string());
+        self.note("Updated style from selection", cx);
     }
 
     /// Applies `change` to every block the selection touches, as one undo step.
@@ -2307,7 +2333,7 @@ impl EditorShell {
         });
         if let Ok(new_id) = created {
             self.selected_style = new_id;
-            self.status_note = Some("Created custom style".to_string());
+            self.note("Created custom style", cx);
             window.focus(&self.doc_focus, cx);
             self.sync_inspector_widgets(window, cx);
             cx.notify();
@@ -2323,7 +2349,7 @@ impl EditorShell {
         if self.edit(EditGroup::Discrete, cx, |d| d.delete_style(&target)).is_ok() {
             self.selected_style = StyleId::new("body");
             self.sync_inspector_widgets(window, cx);
-            self.status_note = Some("Deleted custom style".to_string());
+            self.note("Deleted custom style", cx);
         }
     }
 
@@ -2474,7 +2500,7 @@ impl EditorShell {
     /// One named version-history entry for the current document (Document panel button).
     pub(crate) fn save_snapshot_now(&mut self, cx: &mut Context<Self>) {
         let Some(vault) = &self.vault else {
-            self.status_note = Some("Local vault unavailable".to_string());
+            self.note("Local vault unavailable", cx);
             cx.notify();
             return;
         };
@@ -2485,10 +2511,9 @@ impl EditorShell {
             .unwrap_or(0);
         let name = format!("Snapshot {} — {}", count + 1, everyword_store::format_unix(secs));
         match vault.create_snapshot(&self.document, name.clone()) {
-            Ok(_) => self.status_note = Some(format!("Saved {name}")),
-            Err(e) => self.status_note = Some(format!("Could not save snapshot: {e}")),
+            Ok(_) => self.note(format!("Saved {name}"), cx),
+            Err(e) => self.note(format!("Could not save snapshot: {e}"), cx),
         }
-        cx.notify();
     }
 
     /// Restores a snapshot as one undoable edit, keeping the vault revision of the live copy
@@ -2496,7 +2521,7 @@ impl EditorShell {
     pub(crate) fn restore_snapshot(&mut self, snapshot_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(vault) = self.vault.clone() else { return };
         let Ok(snapshot) = vault.load_snapshot(&self.document.id, snapshot_id) else {
-            self.status_note = Some("Snapshot could not be loaded".to_string());
+            self.note("Snapshot could not be loaded", cx);
             cx.notify();
             return;
         };
@@ -2510,7 +2535,7 @@ impl EditorShell {
         window.set_window_title(&self.document.title);
         self.sync_identity_fields(window, cx);
         self.set_caret(DocPos::default(), window, cx);
-        self.status_note = Some(format!("Restored {name}"));
+        self.note(format!("Restored {name}"), cx);
         cx.notify();
     }
 
@@ -2565,9 +2590,9 @@ impl EditorShell {
             let next_w = width_pt.clamp(inspector::FIGURE_MIN_W, page.available_width_pt);
             let next_h = next_w / img.intrinsic.aspect_ratio();
             if !matches!(check_image_fit(img.intrinsic, next_w, next_h, page), FitOutcome::Fits { .. }) {
-                self.status_note = Some(
-                    "That figure is too tall for a page even at its narrowest — shrink it in the staging panel instead"
-                        .to_string(),
+                self.note(
+                    "That figure is too tall for a page even at its narrowest — shrink it in the staging panel instead",
+                    cx,
                 );
             }
         }
@@ -3031,7 +3056,7 @@ impl EditorShell {
 
     pub(crate) fn save_style_set_to_vault(&mut self, cx: &mut Context<Self>) {
         let Some(vault) = &self.vault else {
-            self.status_note = Some("Local vault unavailable".to_string());
+            self.note("Local vault unavailable", cx);
             cx.notify();
             return;
         };
@@ -3042,7 +3067,7 @@ impl EditorShell {
             .to_lowercase()
             .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
         if base_slug.trim_matches('-').is_empty() {
-            self.status_note = Some("Give the style set a name with at least one letter or digit".to_string());
+            self.note("Give the style set a name with at least one letter or digit", cx);
             cx.notify();
             return;
         }
@@ -3060,10 +3085,10 @@ impl EditorShell {
         match vault.save_style_set(&slug, &self.document.styles) {
             Ok(_) => {
                 self.saved_style_sets = vault.list_style_sets().unwrap_or_default();
-                self.status_note = Some(format!("Saved style set '{slug}'"));
+                self.note(format!("Saved style set '{slug}'"), cx);
             }
             Err(err) => {
-                self.status_note = Some(format!("Vault error: {err}"));
+                self.note(format!("Vault error: {err}"), cx);
             }
         }
         cx.notify();
@@ -3082,9 +3107,9 @@ impl EditorShell {
             Ok(set) => {
                 self.edit(EditGroup::Discrete, cx, |d| d.apply_style_set(set));
                 self.sync_inspector_widgets(window, cx);
-                self.status_note = Some(format!("Applied vault set '{slug}'"));
+                self.note(format!("Applied vault set '{slug}'"), cx);
             }
-            Err(e) => self.status_note = Some(format!("Could not load '{slug}': {e}")),
+            Err(e) => self.note(format!("Could not load '{slug}': {e}"), cx),
         }
         cx.notify();
     }
@@ -3108,7 +3133,7 @@ impl EditorShell {
         window.set_window_title(&self.document.title);
         self.sync_identity_fields(window, cx);
         self.set_caret(DocPos::default(), window, cx);
-        self.status_note = Some(format!("Loaded {} template", template.label()));
+        self.note(format!("Loaded {} template", template.label()), cx);
         window.focus(&self.doc_focus, cx);
     }
 
@@ -4883,7 +4908,20 @@ impl EditorShell {
                                 .add_effects(motion::overlap_in()),
                         )
                     }),
-            );
+            )
+            // A transient note (`Saved snapshot`, `Restored …`, a save or copy error) while it lasts.
+            .when_some(self.status_note.clone(), |d, note| {
+                d.child(
+                    div()
+                        .ml(px(Grid::U * 2.))
+                        .max_w(px(280.))
+                        .flex()
+                        .items_center()
+                        .child(div().min_w_0().truncate().child(note))
+                        .animate(SharedString::from("hud-note-in"))
+                        .add_effects(motion::overlap_in()),
+                )
+            });
         // Right-clicking the pill offers every zoom preset, Fit first.
         let view = cx.entity();
         let preset = |label: String, zoom: Zoom, checked: bool| {

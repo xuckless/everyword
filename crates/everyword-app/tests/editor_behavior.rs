@@ -646,6 +646,24 @@ fn tab_steps_header_band_cells(cx: &mut TestAppContext) {
     });
 }
 
+/// User-facing status notes (template loads, snapshots, copy/save errors) appear in the HUD and
+/// clear themselves after a few seconds instead of lingering forever.
+#[parallax::gpui::test]
+fn hud_notes_show_and_clear_themselves(cx: &mut TestAppContext) {
+    let doc = Document::sample_assignment();
+    let (shell, vcx) = setup_editor(cx, doc);
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.load_template_for_test(TemplateKind::Essay, window, cx));
+    });
+    assert_eq!(
+        shell.read_with(vcx, |s, _| s.status_note().map(str::to_string)),
+        Some("Loaded Essay template".to_string())
+    );
+    vcx.executor().advance_clock(std::time::Duration::from_secs(6));
+    vcx.run_until_parked();
+    assert_eq!(shell.read_with(vcx, |s, _| s.status_note().map(str::to_string)), None);
+}
+
 /// Clipboard actions while editing a header/footer cell must target the band (paste) or be inert
 /// (cut/copy) — never act on the stale body selection behind the header.
 #[parallax::gpui::test]
