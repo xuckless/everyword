@@ -1070,3 +1070,82 @@ fn checklist_enter_splits_and_ctrl_enter_toggles(cx: &mut TestAppContext) {
     let got: Vec<(&str, bool)> = owned.iter().map(|(t, d)| (t.as_str(), *d)).collect();
     assert_eq!(got, vec![("alpha", true), ("be", false), ("ta", true)]);
 }
+
+/// Same-session copy/paste is rich: run formatting survives the round trip, TSV fills a
+/// table from the caret cell, and an image clipboard inserts a fitted figure.
+#[parallax::gpui::test]
+fn rich_clipboard_paste_survives_and_fills(cx: &mut TestAppContext) {
+    use everyword_core::BlockKind;
+    let mut doc = Document::new("rp", "RichPaste", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "styled words here");
+    doc.mutate_format_doc_range(DocPos::at(0, 0), DocPos::at(0, 6), |f| {
+        f.bold = true;
+        f.text_rgb = Some(0xFF0000);
+    });
+    let _ = doc.push_paragraph("body", "target");
+    doc.insert_table_after(1, 1, 1, false);
+    let (shell, vcx) = setup_editor(cx, doc);
+
+    // Copy the styled word, move the caret, paste: formatting rides along.
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.set_selection_for_test(DocPos::at(0, 0), DocPos::at(0, 6), window, cx));
+    });
+    vcx.dispatch_action(everyword_app::CopySelection);
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.set_caret_for_test(DocPos::at(1, 6), window, cx));
+    });
+    vcx.dispatch_action(PasteClipboard);
+    shell.read_with(vcx, |s, _| {
+        let target = &s.document().blocks[1];
+        assert_eq!(target.plain_text(), "targetstyled");
+        assert!(matches!(target.kind, BlockKind::Paragraph { .. }), "target is a paragraph");
+        let styled = match &target.kind {
+            BlockKind::Paragraph { runs, .. } => runs.iter().find(|r| r.text == "styled").expect("styled run"),
+            _ => unreachable!("checked above"),
+        };
+        assert!(styled.format.bold, "bold survives rich paste");
+        assert_eq!(styled.format.text_rgb, Some(0xFF0000), "colour survives rich paste");
+    });
+
+    // TSV from an external source fills the 1x1 table right and down, growing it.
+    vcx.write_to_clipboard(parallax::gpui::ClipboardItem::new_string("a\tb\nc\td".to_string()));
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.set_caret_for_test(DocPos::cell(2, 0, 0), window, cx));
+    });
+    vcx.dispatch_action(PasteClipboard);
+    shell.read_with(vcx, |s, _| match &s.document().blocks[2].kind {
+        BlockKind::Table(t) => {
+            assert_eq!((t.rows, t.cols), (2, 2));
+            assert_eq!(t.cell_text(0), "a");
+            assert_eq!(t.cell_text(3), "d");
+        }
+        other => assert!(matches!(other, BlockKind::Table(_)), "expected table, got {other:?}"),
+    });
+
+    // An image on the clipboard pastes as a fitted figure instead of nothing.
+    const PNG_1X1: &[u8] = &build_png_1x1();
+    let image = parallax::gpui::Image::from_bytes(parallax::gpui::ImageFormat::Png, PNG_1X1.to_vec());
+    vcx.write_to_clipboard(parallax::gpui::ClipboardItem::new_image(&image));
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.set_caret_for_test(DocPos::at(0, 0), window, cx));
+    });
+    vcx.dispatch_action(PasteClipboard);
+    shell.read_with(vcx, |s, _| {
+        assert!(
+            s.document().blocks.iter().any(|b| matches!(b.kind, BlockKind::Image(ref img) if !img.asset_bytes.is_empty())),
+            "clipboard image inserted as a figure"
+        );
+    });
+}
+
+const fn build_png_1x1() -> [u8; 70] {
+    // Placeholder replaced below by a real encoder-free literal where possible.
+    let mut out = [0u8; 70];
+    let png: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB\x06\x82";
+    let mut i = 0;
+    while i < png.len() {
+        out[i] = png[i];
+        i += 1;
+    }
+    out
+}

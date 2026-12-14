@@ -2,7 +2,7 @@
 //! maps keys to these calls and places the returned caret.
 
 use crate::document::{
-    BlockKind, DocPos, Document, TextFormat, next_word_boundary, prev_word_boundary,
+    BlockKind, DocPos, Document, TableBlock, TextFormat, next_word_boundary, prev_word_boundary,
 };
 
 /// How much one Backspace/Delete press removes (`Alt`/`Ctrl` deletes a word).
@@ -206,6 +206,42 @@ impl Document {
                 caret
             }
         }
+    }
+
+    /// Paste for external plain text: tab/newline-separated text landing in a table cell
+    /// fills cells across and down (growing the table), exactly like Sheets/Excel TSV;
+    /// everywhere else it is ordinary `insert_plain_text`.
+    pub fn insert_paste_text(&mut self, pos: DocPos, text: &str) -> DocPos {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let Some(block) = self.blocks.get(pos.block_idx) else {
+            return pos;
+        };
+        if !matches!(block.kind, BlockKind::Table(_))
+            || (!normalized.contains('\t') && !normalized.contains('\n'))
+        {
+            return self.insert_plain_text(pos, &normalized);
+        }
+        let mut rows: Vec<Vec<String>> = normalized
+            .split('\n')
+            .map(|line| line.split('\t').map(str::to_string).collect())
+            .collect();
+        // A trailing newline terminates the last row; it does not add an empty one.
+        if normalized.ends_with('\n') {
+            rows.pop();
+        }
+        if rows.is_empty() || rows.iter().all(|r| r.iter().all(|c| c.is_empty())) {
+            return self.insert_plain_text(pos, &normalized);
+        }
+        let col_count = rows.iter().map(Vec::len).max().unwrap_or(1);
+        let mut grid = TableBlock::new(rows.len(), col_count, false);
+        for (r, row) in rows.iter().enumerate() {
+            for (c, cell) in row.iter().enumerate() {
+                if let Some(slot) = grid.cell_text_mut(r * col_count + c) {
+                    *slot = cell.clone();
+                }
+            }
+        }
+        self.fill_table_cells(pos, &grid)
     }
 }
 

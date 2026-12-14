@@ -18,15 +18,15 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use everyword_core::{
-    BlockKind, CharacterStyle, ChecklistBlock, ChecklistItem, CodeBlock, DeleteUnit, DocPos, Document, EditGroup, EditHistory,
+    Block, BlockKind, CharacterStyle, ChecklistBlock, ChecklistItem, CodeBlock, DeleteUnit, DocPos, Document, EditGroup, EditHistory,
     ExportFormat, FindOptions, FitOutcome, FontWeight, FormatFlag, ImageBlock, ImageStagingEvent, ImageStagingState,
     ImageVisualKind, ListKind, MathBlock, SpaceBudget, StyleDef, StyleId, TableBlock, TemplateKind, TextAlign, TextFormat,
     check_image_fit, next_char_boundary, next_word_boundary, prev_char_boundary,
-    prev_word_boundary, transition_image_staging,
+    prev_word_boundary, sniff_image, transition_image_staging,
 };
 use everyword_store::{SaveEvent, SaveState, Vault, transition_save_state};
 use parallax::gpui::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Corners, Decorations, Entity,
+    AnyElement, App, Bounds, ClickEvent, ClipboardEntry, ClipboardItem, Context, Corners, Decorations, Entity,
     EntityInputHandler, FocusHandle, Focusable, Font, FontWeight as GpuiFontWeight, Hsla, KeyBinding,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     ScrollHandle, SharedString, Subscription, TextRun, TitlebarOptions, TouchEvent, TouchPhase,
@@ -342,6 +342,30 @@ pub(crate) enum CaretReveal {
 struct ShellRegistry(Vec<parallax::gpui::WeakEntity<EditorShell>>);
 
 impl parallax::gpui::Global for ShellRegistry {}
+
+/// The typed payload of the last in-app copy, keyed to the clipboard text it was copied
+/// as: GPUI has no rich clipboard flavour on Linux (metadata is dropped and there is no
+/// HTML entry), so same-session paste restores fonts/styles/tables from here while the
+/// OS clipboard still carries plain text for other apps. A mismatch means something else
+/// was copied since, and paste falls back to plain text.
+struct RichClipboard {
+    text: String,
+    blocks: Vec<Block>,
+}
+
+impl parallax::gpui::Global for RichClipboard {}
+
+/// Whether the clipboard holds anything paste can use: text, an image, or file paths
+/// (image/text files). The old text-only check showed Paste disabled for image clipboards.
+fn clipboard_has_content(cx: &App) -> bool {
+    cx.read_from_clipboard().is_some_and(|item| {
+        item.entries.iter().any(|entry| match entry {
+            ClipboardEntry::String(text) => !text.text.is_empty(),
+            ClipboardEntry::Image(_) => true,
+            ClipboardEntry::ExternalPaths(paths) => !paths.paths().is_empty(),
+        })
+    })
+}
 
 pub struct EditorShell {
     pub(crate) document: Document,
@@ -2805,6 +2829,10 @@ impl EditorShell {
         }
         let text = self.document.extract_doc_range(start, end);
         if !text.is_empty() {
+            // Park the typed payload beside the plain text (see RichClipboard): same-session
+            // paste then restores styles, fonts and whole tables instead of bare characters.
+            let blocks = self.document.extract_doc_blocks(start, end);
+            cx.set_global(RichClipboard { text: text.clone(), blocks });
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
@@ -2823,15 +2851,17 @@ impl EditorShell {
     }
 
     fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        let Some(item) = cx.read_from_clipboard() else {
             return;
         };
         if self.in_text_field(window, cx) {
             return;
         }
+        let pasted_text = item.text();
         // Pasting while editing a header/footer cell goes into that cell (single-line), never
         // into the stale body selection behind it.
         if let EditTarget::Band { slot, .. } = self.edit_target {
+            let Some(pasted) = pasted_text else { return };
             let text = self.band_text(slot).to_string();
             let caret = text.floor_char_boundary(self.band_caret.min(text.len()));
             let pasted: String = pasted.chars().filter(|c| *c != '\n' && *c != '\r').collect();
@@ -2841,13 +2871,114 @@ impl EditorShell {
             });
             return;
         }
+        // Clipboard images (screenshots, copy-image from a browser) insert as figures,
+        // fitted to the page — never the current silent no-op.
+        for entry in &item.entries {
+            if let ClipboardEntry::Image(image) = entry {
+                self.insert_clipboard_image(&image.bytes, window, cx);
+                return;
+            }
+        }
+        // Copied files: images become figures, a text file becomes its contents. (GPUI's
+        // text() fallback would paste the file *paths* as literal text — never again.)
+        for entry in &item.entries {
+            if let ClipboardEntry::ExternalPaths(paths) = entry {
+                self.insert_clipboard_paths(paths.paths(), window, cx);
+                return;
+            }
+        }
+        let Some(pasted) = pasted_text else {
+            return;
+        };
         let (start, end) = self.ordered_selection();
+        // Same-session rich copy? The parked payload is keyed to this exact clipboard text,
+        // so anything copied elsewhere since falls through to smart plain paste (TSV grid
+        // fill in cells, line splits in paragraphs).
+        let rich_blocks = cx
+            .try_global::<RichClipboard>()
+            .filter(|rich| rich.text == pasted)
+            .map(|rich| rich.blocks.clone())
+            .filter(|blocks| !blocks.is_empty());
         let caret = self.edit(EditGroup::Discrete, cx, |d| {
             let pos = if start < end { d.delete_doc_range(start, end) } else { start };
-            d.insert_plain_text(pos, &pasted)
+            match &rich_blocks {
+                Some(blocks) => d.insert_blocks_at(pos, blocks.clone()),
+                None => d.insert_paste_text(pos, &pasted),
+            }
         });
         self.set_caret(caret, window, cx);
         self.caret_reveal = CaretReveal::Pending;
+    }
+
+    /// Inserts clipboard image bytes as a fitted figure after the caret's block.
+    fn insert_clipboard_image(&mut self, bytes: &[u8], window: &mut Window, cx: &mut Context<Self>) {
+        let Some((intrinsic, format)) = sniff_image(bytes) else {
+            self.note("That image format is not supported", cx);
+            return;
+        };
+        let (start, end) = self.ordered_selection();
+        let (width, height) = intrinsic.scaled_to_fit(
+            self.document.page_setup.content_width_pt(),
+            (self.document.page_setup.content_height_pt() - 24.0).max(120.0),
+        );
+        let bytes = bytes.to_vec();
+        let format = format.to_string();
+        let caret = self.edit(EditGroup::Discrete, cx, |d| {
+            let pos = if start < end { d.delete_doc_range(start, end) } else { start };
+            let after = pos.block_idx.min(d.blocks.len().saturating_sub(1));
+            d.insert_image_after(
+                after,
+                ImageBlock {
+                    asset_id: format!("clipboard.{format}"),
+                    alt_text: String::new(),
+                    intrinsic,
+                    display_width_pt: width.max(1.0),
+                    display_height_pt: height.max(1.0),
+                    visual: ImageVisualKind::External,
+                    align: TextAlign::Left,
+                    crop: Default::default(),
+                    page_break_before: false,
+                    asset_bytes: bytes,
+                    asset_format: format,
+                },
+            );
+            DocPos::at(after + 1, 0)
+        });
+        self.set_caret(caret, window, cx);
+        self.caret_reveal = CaretReveal::Pending;
+    }
+
+    /// Pastes copied files: image files become figures in place, the first text file's
+    /// contents paste as text.
+    fn insert_clipboard_paths(&mut self, paths: &[std::path::PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let mut images: Vec<(Vec<u8>, String)> = Vec::new();
+        let mut text: Option<String> = None;
+        for path in paths {
+            let Ok(bytes) = std::fs::read(path) else { continue };
+            if let Some((_, format)) = sniff_image(&bytes) {
+                images.push((bytes, format.to_string()));
+            } else if text.is_none()
+                && let Ok(contents) = String::from_utf8(bytes)
+            {
+                text = Some(contents);
+            }
+        }
+        if images.is_empty() && text.is_none() {
+            self.note("None of those files could be pasted", cx);
+            return;
+        }
+        for (bytes, _) in &images {
+            self.insert_clipboard_image(bytes, window, cx);
+        }
+        if let Some(contents) = text {
+            let (start, end) = self.ordered_selection();
+            let caret = self.edit(EditGroup::Discrete, cx, |d| {
+                let pos = if start < end { d.delete_doc_range(start, end) } else { start };
+                d.insert_paste_text(pos, &contents)
+            });
+            self.set_caret(caret, window, cx);
+            self.caret_reveal = CaretReveal::Pending;
+        }
     }
 
     // ── Context menus (right-click / long-press everywhere) ───────────────────
@@ -2866,7 +2997,7 @@ impl EditorShell {
     /// a caret, never a selection).
     fn canvas_context_items(&self, cx: &mut Context<Self>) -> Vec<MenuItem> {
         let view = cx.entity();
-        let paste = cx.read_from_clipboard().and_then(|i| i.text()).is_none_or(|t| t.is_empty());
+        let paste = !clipboard_has_content(cx);
         let item = |label: &'static str, disabled: bool, run: fn(&mut EditorShell, &mut Window, &mut Context<EditorShell>)| {
             let v = view.clone();
             MenuItem::new(label).disabled(disabled).on_select(move |window, cx| {
@@ -4404,7 +4535,7 @@ impl Render for EditorShell {
             labels: mode.labels(),
             overflow: mode.bar_overflow(),
             title_collapsed: self.title_field.read(cx).selection().is_collapsed(),
-            clipboard_empty: cx.read_from_clipboard().and_then(|i| i.text()).is_none_or(|t| t.is_empty()),
+            clipboard_empty: !clipboard_has_content(cx),
             navigator_open: nav_tab.is_some(),
             inspector: inspector_mode,
             staging_open,

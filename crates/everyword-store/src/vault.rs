@@ -435,7 +435,7 @@ impl Vault {
         // Activity stamp, then journal-backed: at equal stamps (coarse fs timestamps) the
         // candidate carrying unsaved crashed edits beats a merely-saved one.
         let mut best: Option<(std::time::SystemTime, bool, Document)> = None;
-        let mut consider = |activity: std::time::SystemTime,
+        let consider = |activity: std::time::SystemTime,
                             from_journal: bool,
                             doc: Document,
                             best: &mut Option<(std::time::SystemTime, bool, Document)>| {

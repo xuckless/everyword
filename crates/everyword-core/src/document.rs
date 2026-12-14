@@ -1547,6 +1547,310 @@ impl Document {
 
     /// Deletes a continuous `[a..b]` range that may span multiple blocks, merging start and end
     /// paragraphs seamlessly. Returns the resulting collapsed caret position.
+    /// The typed blocks covered by `[a..b]`, sliced at both edges: the rich-clipboard payload.
+    /// Paragraph runs keep their formatting, tables keep their shape (cells outside the linear
+    /// range blanked), and partial code/checklist/math text slices like `extract_doc_range`.
+    /// Block ids are the source ids; `insert_blocks_at` reassigns them on the way in.
+    pub fn extract_doc_blocks(&self, a: DocPos, b: DocPos) -> Vec<Block> {
+        if self.blocks.is_empty() || a == b {
+            return Vec::new();
+        }
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        let max_idx = self.blocks.len() - 1;
+        let s_idx = start.block_idx.min(max_idx);
+        let e_idx = end.block_idx.min(max_idx);
+        // Whole-character slice bounds for one text unit: floor the start, ceil the end.
+        let bounds = |text: &str, lo: usize, hi: usize| -> (usize, usize) {
+            let lo = text.floor_char_boundary(lo.min(text.len()));
+            let hi = if hi > lo {
+                text.ceil_char_boundary(hi.min(text.len()))
+            } else {
+                lo
+            };
+            (lo, hi.max(lo))
+        };
+        let mut out: Vec<Block> = Vec::new();
+        for idx in s_idx..=e_idx {
+            let block = &self.blocks[idx];
+            let first = idx == s_idx;
+            let last = idx == e_idx;
+            match &block.kind {
+                BlockKind::Table(table) => {
+                    let count = table.cell_count().max(1);
+                    let cols = table.cols.max(1);
+                    let cell_lo = if first { start.cell_idx.min(count - 1) } else { 0 };
+                    let cell_hi = if last { end.cell_idx.min(count - 1) } else { count - 1 };
+                    if cell_lo > cell_hi {
+                        continue;
+                    }
+                    let r0 = cell_lo / cols;
+                    let r1 = cell_hi / cols;
+                    let mut sliced = TableBlock::new(r1 - r0 + 1, cols, r0 == 0 && table.header_row);
+                    for r in r0..=r1 {
+                        for c in 0..cols {
+                            let cell = r * cols + c;
+                            let mut text = String::new();
+                            if (cell_lo..=cell_hi).contains(&cell) {
+                                let raw = table.cell_text(cell);
+                                let lo = if cell == cell_lo && first { start.offset } else { 0 };
+                                let hi = if cell == cell_hi && last { end.offset } else { raw.len() };
+                                let (lo, hi) = bounds(raw, lo, hi);
+                                text = raw[lo..hi].to_string();
+                            }
+                            if let Some(slot) = sliced.cell_text_mut((r - r0) * cols + c) {
+                                *slot = text;
+                            }
+                        }
+                    }
+                    out.push(Block { id: block.id, style: block.style.clone(), kind: BlockKind::Table(sliced) });
+                }
+                BlockKind::Paragraph { runs, list_override, indent_level, align_override, page_break_before } => {
+                    let text_len: usize = runs.iter().map(|r| r.text.len()).sum();
+                    let lo = if first { start.offset } else { 0 };
+                    let hi = if last { end.offset } else { text_len };
+                    let (lo, hi) = (lo.min(text_len), hi.min(text_len).max(lo.min(text_len)));
+                    let (_, rest) = split_runs_at(runs, lo);
+                    let (mid, _) = split_runs_at(&rest, hi - lo);
+                    out.push(Block {
+                        id: block.id,
+                        style: block.style.clone(),
+                        kind: BlockKind::Paragraph {
+                            runs: mid,
+                            list_override: *list_override,
+                            indent_level: *indent_level,
+                            align_override: *align_override,
+                            page_break_before: *page_break_before,
+                        },
+                    });
+                }
+                BlockKind::Code(code) => {
+                    let lo = if first { start.offset } else { 0 };
+                    let hi = if last { end.offset } else { code.source.len() };
+                    let (lo, hi) = bounds(&code.source, lo, hi);
+                    out.push(Block {
+                        id: block.id,
+                        style: block.style.clone(),
+                        kind: BlockKind::Code(CodeBlock {
+                            language: code.language.clone(),
+                            source: code.source[lo..hi].to_string(),
+                            show_line_numbers: code.show_line_numbers,
+                        }),
+                    });
+                }
+                BlockKind::Checklist(list) => {
+                    let joined = ChecklistBlock::joined_text(&list.items);
+                    let lo = if first { start.offset } else { 0 };
+                    let hi = if last { end.offset } else { joined.len() };
+                    let (lo, hi) = bounds(&joined, lo, hi);
+                    let items = ChecklistBlock::from_joined(&list.items, &joined[lo..hi]);
+                    out.push(Block {
+                        id: block.id,
+                        style: block.style.clone(),
+                        kind: BlockKind::Checklist(ChecklistBlock { items }),
+                    });
+                }
+                BlockKind::Math(math) => {
+                    let lo = if first { start.offset } else { 0 };
+                    let hi = if last { end.offset } else { math.source.len() };
+                    let (lo, hi) = bounds(&math.source, lo, hi);
+                    out.push(Block {
+                        id: block.id,
+                        style: block.style.clone(),
+                        kind: BlockKind::Math(MathBlock { source: math.source[lo..hi].to_string(), display: math.display }),
+                    });
+                }
+                BlockKind::Image(_) | BlockKind::Divider => {
+                    // No editable unit of their own: included when the selection fully covers
+                    // them (strictly inside, or the whole selection is this block).
+                    if (s_idx < idx && idx < e_idx) || (first && last) {
+                        out.push(block.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Inserts typed blocks at `pos` with word-processor paste semantics: a table pasted onto
+    /// a table cell fills cells from the caret (growing the table), a paragraph pasted into a
+    /// paragraph merges its runs at the caret, and multi-block pastes split the current
+    /// paragraph so the first/last pasted paragraphs join the surrounding text. Returns the
+    /// caret just after the pasted content.
+    pub fn insert_blocks_at(&mut self, pos: DocPos, blocks: Vec<Block>) -> DocPos {
+        if blocks.is_empty() || self.blocks.is_empty() {
+            return pos;
+        }
+        let target_idx = pos.block_idx.min(self.blocks.len() - 1);
+        let target_id = self.blocks[target_idx].id;
+
+        if matches!(self.blocks[target_idx].kind, BlockKind::Table(_)) {
+            if blocks.len() == 1
+                && let BlockKind::Table(src) = &blocks[0].kind
+            {
+                return self.fill_table_cells(pos, src);
+            }
+            // Anything else pasted into a cell lands as cell text.
+            let count = self.blocks[target_idx].cell_text_count().max(1);
+            let cell = pos.cell_idx.min(count - 1);
+            let text = blocks.iter().map(|b| b.plain_text()).collect::<Vec<_>>().join("\n");
+            let caret = self
+                .replace_table_cell_range(target_id, cell, pos.offset..pos.offset, &text)
+                .unwrap_or(pos.offset);
+            return DocPos::cell(target_idx, cell, caret);
+        }
+
+        if blocks.len() == 1 {
+            let block = &blocks[0];
+            let in_paragraph = matches!(self.blocks[target_idx].kind, BlockKind::Paragraph { .. });
+            match &block.kind {
+                BlockKind::Paragraph { runs, .. } if in_paragraph => {
+                    return self.insert_runs_at(pos, runs);
+                }
+                BlockKind::Checklist(list) => {
+                    let id = self.insert_checklist_after(target_idx, list.items.clone());
+                    let idx = self.index_of(id).unwrap_or(target_idx);
+                    return DocPos::at(idx, self.blocks[idx].plain_text().len());
+                }
+                BlockKind::Math(math) => {
+                    let id = self.insert_math_after(target_idx, math.source.clone(), math.display);
+                    let idx = self.index_of(id).unwrap_or(target_idx);
+                    return DocPos::at(idx, self.blocks[idx].plain_text().len());
+                }
+                BlockKind::Code(code) if matches!(self.blocks[target_idx].kind, BlockKind::Code(_)) => {
+                    let text = code.source.clone();
+                    return self.insert_plain_text(pos, &text);
+                }
+                _ => {
+                    let id = self.insert_block_after(target_idx, block.style.clone(), block.kind.clone());
+                    let idx = self.index_of(id).unwrap_or(target_idx);
+                    return DocPos::at(idx, self.blocks[idx].plain_text().len());
+                }
+            }
+        }
+
+        // Multi-block paste. A paragraph target splits at the caret: the first pasted
+        // paragraph joins the left half and the last joins the right half (the standard
+        // word-processor merge), everything between lands as whole blocks in between.
+        let mut blocks: Vec<Block> = blocks;
+        let split_para = matches!(self.blocks[target_idx].kind, BlockKind::Paragraph { .. });
+        let (right_idx, mut insert_after_idx) = if split_para {
+            let right_id = self.split_block_at(target_id, pos.offset).unwrap_or(target_id);
+            let right_idx = self.index_of(right_id).unwrap_or(target_idx);
+            (Some(right_idx.min(self.blocks.len() - 1)), target_idx)
+        } else {
+            (None, target_idx)
+        };
+        let right_idx = right_idx.unwrap_or(target_idx);
+
+        if split_para
+            && matches!(blocks.first().map(|b| &b.kind), Some(BlockKind::Paragraph { .. }))
+        {
+            let first = blocks.remove(0);
+            if let BlockKind::Paragraph { runs, .. } = first.kind {
+                self.append_runs_to_block(target_idx, runs);
+            }
+        }
+        let mut last_merged_len: Option<usize> = None;
+        if split_para
+            && blocks.len() > 1
+            && matches!(blocks.last().map(|b| &b.kind), Some(BlockKind::Paragraph { .. }))
+        {
+            let last = blocks.pop().expect("len checked");
+            if let BlockKind::Paragraph { runs, .. } = &last.kind {
+                last_merged_len = Some(runs.iter().map(|r| r.text.len()).sum());
+            }
+            if let BlockKind::Paragraph { runs, .. } = last.kind {
+                self.prepend_runs_to_block(right_idx, runs);
+            }
+        }
+        for block in blocks {
+            let id = self.insert_block_after(insert_after_idx, block.style, block.kind);
+            insert_after_idx = self.index_of(id).unwrap_or(insert_after_idx + 1);
+        }
+        match last_merged_len {
+            // The paste caret sits where pasted text ends and the split remainder begins:
+            // the right half now lives after however many whole blocks were inserted.
+            Some(len) => DocPos::at(right_idx + (insert_after_idx - target_idx), len),
+            None => DocPos::at(insert_after_idx, self.blocks[insert_after_idx].plain_text().len()),
+        }
+    }
+
+    /// Inserts runs (with formatting) at `pos` inside a paragraph block.
+    fn insert_runs_at(&mut self, pos: DocPos, runs: &[InlineRun]) -> DocPos {
+        if self.blocks.get(pos.block_idx).is_none() {
+            return pos;
+        }
+        let total: usize = self.blocks[pos.block_idx].plain_text().len();
+        let insert_at = pos.offset.min(total);
+        if let Some(block) = self.blocks.get_mut(pos.block_idx)
+            && let BlockKind::Paragraph { runs: slot, .. } = &mut block.kind
+        {
+            let (before, after) = split_runs_at(slot, insert_at);
+            let mut combined = before;
+            combined.extend(runs.iter().cloned());
+            combined.extend(after);
+            *slot = normalize_runs(combined);
+        }
+        let added: usize = runs.iter().map(|r| r.text.len()).sum();
+        DocPos::at(pos.block_idx, insert_at + added)
+    }
+
+    fn append_runs_to_block(&mut self, block_idx: usize, runs: Vec<InlineRun>) {
+        if let Some(block) = self.blocks.get_mut(block_idx)
+            && let BlockKind::Paragraph { runs: slot, .. } = &mut block.kind
+        {
+            slot.extend(runs);
+            *slot = normalize_runs(std::mem::take(slot));
+        }
+    }
+
+    fn prepend_runs_to_block(&mut self, block_idx: usize, runs: Vec<InlineRun>) {
+        if let Some(block) = self.blocks.get_mut(block_idx)
+            && let BlockKind::Paragraph { runs: slot, .. } = &mut block.kind
+        {
+            let mut combined = runs;
+            combined.extend(std::mem::take(slot));
+            *slot = normalize_runs(combined);
+        }
+    }
+
+    /// Fills table cells from `pos`'s cell with `src`'s grid, growing the target table as
+    /// needed (the spreadsheet paste). Returns the caret at the end of the last filled cell.
+    pub(crate) fn fill_table_cells(&mut self, pos: DocPos, src: &TableBlock) -> DocPos {
+        let target_idx = pos.block_idx.min(self.blocks.len() - 1);
+        let target_id = self.blocks[target_idx].id;
+        let BlockKind::Table(target) = &self.blocks[target_idx].kind else {
+            return pos;
+        };
+        let cols = target.cols.max(1);
+        let cell_idx = pos.cell_idx.min(target.cell_count().max(1) - 1);
+        let (r0, c0) = (cell_idx / cols, cell_idx % cols);
+        let needed_rows = r0 + src.rows;
+        let needed_cols = c0 + src.cols;
+        let BlockKind::Table(target) = &mut self.blocks[target_idx].kind else {
+            return pos;
+        };
+        while target.rows < needed_rows {
+            target.add_row();
+        }
+        while target.cols < needed_cols {
+            target.add_col();
+        }
+        let _ = target_id;
+        let mut last_cell = cell_idx;
+        for sr in 0..src.rows {
+            for sc in 0..src.cols {
+                let cell = (r0 + sr) * needed_cols.max(1) + (c0 + sc);
+                let text = src.cell_text(sr * src.cols.max(1) + sc).to_string();
+                let id = self.blocks[target_idx].id;
+                let _ = self.replace_table_cell_range(id, cell, 0..usize::MAX, &text);
+                last_cell = cell;
+            }
+        }
+        let len = self.blocks[target_idx].cell_text(last_cell).len();
+        DocPos::cell(target_idx, last_cell, len)
+    }
+
     pub fn delete_doc_range(&mut self, a: DocPos, b: DocPos) -> DocPos {
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
         if self.blocks.is_empty() || start == end {
@@ -2160,6 +2464,78 @@ mod tests {
         let block = &t.blocks[1];
         assert_eq!(block.cell_text(0), "", "first cell cleared");
         assert_eq!(block.cell_text(1), "B", "last cell keeps text past the clamped offset");
+        Ok(())
+    }
+
+    #[test]
+    fn rich_paste_preserves_kinds_formatting_and_fills_tables() -> Result<(), CoreError> {
+        // Source: heading para (styled runs), code block, 2x2 table.
+        let mut src = Document::new("s", "S", StyleSet::default_presets());
+        src.push_paragraph("heading-1", "Title words")?;
+        src.mutate_format_doc_range(DocPos::at(0, 0), DocPos::at(0, 5), |f| {
+            f.bold = true;
+            f.text_rgb = Some(0xFF0000);
+        });
+        src.push_code_block("rust", "fn a() {}", true)?;
+        let t = src.insert_table_after(1, 2, 2, true);
+        src.replace_table_cell_range(t, 0, 0..8, "H1")?;
+        src.replace_table_cell_range(t, 3, 0..8, "last")?;
+
+        let blocks = src.extract_doc_blocks(DocPos::default(), src.end_pos(2));
+        assert_eq!(blocks.len(), 3, "heading + code + table");
+        assert!(matches!(blocks[0].kind, BlockKind::Paragraph { .. }));
+        assert!(matches!(blocks[1].kind, BlockKind::Code(_)));
+        assert!(matches!(blocks[2].kind, BlockKind::Table(_)));
+
+        // Paste mid-paragraph: the heading merges into the left half keeping its runs'
+        // formatting, the code/table land whole, the right half survives after them.
+        let mut dst = Document::new("d", "D", StyleSet::default_presets());
+        dst.push_paragraph("body", "before | after")?;
+        let caret = dst.insert_blocks_at(DocPos::at(0, 9), blocks.clone());
+        assert_eq!(dst.blocks.len(), 4, "merged para + code + table + remainder");
+        assert_eq!(dst.blocks[0].plain_text(), "before | Title words");
+        assert_eq!(dst.blocks[0].style.as_str(), "body", "host paragraph keeps its style");
+        if let BlockKind::Paragraph { runs, .. } = &dst.blocks[0].kind {
+            let titled = runs.iter().find(|r| r.text.contains("Title")).expect("title run");
+            assert!(titled.format.bold && titled.format.text_rgb == Some(0xFF0000), "run formatting survives: {:?}", titled.format);
+        }
+        assert!(matches!(dst.blocks[1].kind, BlockKind::Code(_)));
+        assert!(matches!(dst.blocks[2].kind, BlockKind::Table(_)));
+        assert_eq!(dst.blocks[3].plain_text(), "after");
+        assert_eq!(caret.block_idx, 2, "caret after the pasted table");
+
+        // The same table pasted onto a 1x1 cell grows and fills it (spreadsheet paste).
+        let mut host = Document::new("h", "H", StyleSet::default_presets());
+        host.push_paragraph("body", "x")?;
+        host.insert_table_after(0, 1, 1, false);
+        let table_block = blocks[2].clone();
+        host.insert_blocks_at(DocPos::cell(1, 0, 0), vec![table_block]);
+        if let BlockKind::Table(h) = &host.blocks[1].kind {
+            assert_eq!((h.rows, h.cols), (2, 2), "table grew to fit");
+            assert_eq!(h.cell_text(0), "H1");
+            assert_eq!(h.cell_text(3), "last");
+        } else {
+            return Err(CoreError::InvalidDocument("host lost its table"));
+        }
+
+        // External TSV into a cell fills across/down; into a paragraph it stays plain lines.
+        let mut sheet = Document::new("t", "T", StyleSet::default_presets());
+        sheet.push_paragraph("body", "x")?;
+        sheet.insert_table_after(0, 1, 1, false);
+        sheet.insert_paste_text(DocPos::cell(1, 0, 0), "a\tb\nc\td");
+        if let BlockKind::Table(h) = &sheet.blocks[1].kind {
+            assert_eq!((h.rows, h.cols), (2, 2));
+            assert_eq!(h.cell_text(0), "a");
+            assert_eq!(h.cell_text(1), "b");
+            assert_eq!(h.cell_text(2), "c");
+            assert_eq!(h.cell_text(3), "d");
+        } else {
+            return Err(CoreError::InvalidDocument("sheet lost its table"));
+        }
+        let mut plain = Document::new("p", "P", StyleSet::default_presets());
+        plain.push_paragraph("body", "one")?;
+        plain.insert_paste_text(DocPos::at(0, 3), "a\tb\nc");
+        assert!(plain.blocks.iter().any(|b| b.plain_text().contains("a\tb")), "tabs stay literal in paragraphs: {:?}", plain.blocks.iter().map(|b| b.plain_text()).collect::<Vec<_>>());
         Ok(())
     }
 
