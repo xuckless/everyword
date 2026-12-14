@@ -1468,12 +1468,12 @@ impl Document {
                 Ok(start + replacement.len())
             }
             BlockKind::Checklist(list) => {
-                // Checklist text is its items joined by newlines: edit that string, then
-                // re-derive the items (newlines typed or pasted become new items).
-                let mut joined = ChecklistBlock::joined_text(&list.items);
+                // Checklist text is its items joined by newlines: edit across the joined
+                // text, then rebuild items segment-wise so done flags stay with their item
+                // (see checklist_after_replace) instead of shuffling by position.
+                let joined = ChecklistBlock::joined_text(&list.items);
                 let (start, end) = text_range_bounds(&joined, range);
-                joined.replace_range(start..end, replacement);
-                list.items = ChecklistBlock::from_joined(&list.items.clone(), &joined);
+                list.items = checklist_after_replace(&list.items, start, end, replacement);
                 Ok(start + replacement.len())
             }
             BlockKind::Math(math) => {
@@ -2370,6 +2370,51 @@ pub fn next_word_boundary(text: &str, offset: usize) -> usize {
     indices.get(end).map_or(text.len(), |&i| clamped + i)
 }
 
+/// Items after replacing joined-text range `[start..end)` (already bounds-clamped) with
+/// `replacement`: items before the range and after it keep their text and flags, the head
+/// piece of the edited span keeps the first touched item's flag, and every piece split off
+/// by a typed/pasted newline starts unticked — the same rule `split_checklist_at` applies.
+fn checklist_after_replace(
+    old: &[ChecklistItem],
+    start: usize,
+    end: usize,
+    replacement: &str,
+) -> Vec<ChecklistItem> {
+    if old.is_empty() {
+        return replacement
+            .split('\n')
+            .map(|text| ChecklistItem::new(text.to_string(), false))
+            .collect();
+    }
+    let starts: Vec<usize> = old
+        .iter()
+        .scan(0usize, |acc, item| {
+            let s = *acc;
+            *acc += item.text.len() + 1;
+            Some(s)
+        })
+        .collect();
+    let start_item = ChecklistBlock::item_at_offset(old, start);
+    let end_item = ChecklistBlock::item_at_offset(old, end);
+    let local = |item: usize, offset: usize| {
+        old[item]
+            .text
+            .floor_char_boundary(offset.saturating_sub(starts[item]).min(old[item].text.len()))
+    };
+    let middle = format!(
+        "{}{}{}",
+        &old[start_item].text[..local(start_item, start)],
+        replacement,
+        &old[end_item].text[local(end_item, end)..],
+    );
+    let mut out: Vec<ChecklistItem> = old[..start_item].to_vec();
+    for (i, piece) in middle.split('\n').enumerate() {
+        out.push(ChecklistItem::new(piece.to_string(), i == 0 && old[start_item].done));
+    }
+    out.extend(old[end_item + 1..].iter().cloned());
+    out
+}
+
 /// `(start, end)` for `range` inside `text`: start floors to a char boundary, and a
 /// non-empty range's end ceils, so a mid-character range covers every whole character it
 /// touches; a pure insert point stays floored (inserts before, never replaces).
@@ -3258,6 +3303,21 @@ mod tests {
             return Err(CoreError::InvalidDocument("expected checklist"));
         };
         assert_eq!((list.items[0].text.as_str(), list.items[0].done), ("ALPHA", true));
+
+        // A newline inserted inside a done item starts an unticked item (like Enter) and
+        // must not shuffle the following item's flag onto the new empty one.
+        let mut doc2 = Document::new("cl2", "Checklist 2", StyleSet::default_presets());
+        doc2.push_paragraph("body", "Intro")?;
+        let id2 = doc2.insert_checklist_after(
+            0,
+            vec![ChecklistItem::new("alpha", true), ChecklistItem::new("beta", true)],
+        );
+        doc2.replace_range(id2, 5..5, "\n")?;
+        let BlockKind::Checklist(list2) = &doc2.blocks[1].kind else {
+            return Err(CoreError::InvalidDocument("expected checklist"));
+        };
+        let got2: Vec<(&str, bool)> = list2.items.iter().map(|i| (i.text.as_str(), i.done)).collect();
+        assert_eq!(got2, vec![("alpha", true), ("", false), ("beta", true)]);
 
         // Enter at the end of the last item starts a new empty one; Enter on it exits.
         let end = doc.blocks[1].plain_text().len();
