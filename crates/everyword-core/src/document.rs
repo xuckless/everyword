@@ -1499,6 +1499,11 @@ impl Document {
         let BlockKind::Table(table) = &mut block.kind else {
             return Ok(0);
         };
+        // cell_text_mut clamps through coords(), so without this guard a phantom index
+        // would silently edit the last cell instead of the cell the caller named.
+        if cell_idx >= table.cell_count() {
+            return Ok(0);
+        }
         let Some(cell) = table.cell_text_mut(cell_idx) else {
             return Ok(0);
         };
@@ -2791,6 +2796,15 @@ mod tests {
         let block = &t.blocks[1];
         assert_eq!(block.cell_text(0), "", "first cell cleared");
         assert_eq!(block.cell_text(1), "B", "last cell keeps text past the clamped offset");
+
+        // A phantom cell index (stale caret after remove_col) must not edit the last cell
+        // when named directly; the caret path clamps to the last cell and reports it back.
+        t.replace_table_cell_range(tbl, 5, 0..0, "X")?;
+        assert_eq!(t.blocks[1].cell_text(0), "", "phantom cell: first cell untouched");
+        assert_eq!(t.blocks[1].cell_text(1), "B", "phantom cell: last cell untouched");
+        let caret = t.replace_in_unit(DocPos::cell(1, 5, 0), 0..0, "Y", None);
+        assert_eq!(caret, DocPos::cell(1, 1, 1), "caret path clamps to the last cell");
+        assert_eq!(t.blocks[1].cell_text(1), "YB");
         Ok(())
     }
 

@@ -69,11 +69,16 @@ impl Document {
             return pos;
         };
         let id = block.id;
-        let caret = match block.kind {
-            BlockKind::Table(_) => self.replace_table_cell_range(id, pos.cell_idx, range, text),
-            _ => self.replace_range_with_format(id, range, text, format),
+        // A stale caret naming a phantom cell clamps to the last cell (the read paths
+        // clamp the same way) and the returned caret names that real cell.
+        let (cell_idx, caret) = match &block.kind {
+            BlockKind::Table(table) => {
+                let cell = pos.cell_idx.min(table.cell_count().saturating_sub(1));
+                (cell, self.replace_table_cell_range(id, cell, range, text))
+            }
+            _ => (pos.cell_idx, self.replace_range_with_format(id, range, text, format)),
         };
-        DocPos::cell(pos.block_idx, pos.cell_idx, caret.unwrap_or(pos.offset))
+        DocPos::cell(pos.block_idx, cell_idx, caret.unwrap_or(pos.offset))
     }
 
     /// Removes block `idx` (keeping at least one block) and returns the caret where it was.
