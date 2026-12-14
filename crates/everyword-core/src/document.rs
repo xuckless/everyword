@@ -1386,8 +1386,13 @@ impl Document {
     pub fn range_has_flag(&self, a: DocPos, b: DocPos, flag: FormatFlag) -> bool {
         self.block_ranges(a, b).into_iter().all(|(idx, range)| match &self.blocks[idx].kind {
             BlockKind::Paragraph { runs, .. } => {
-                let (_, rest) = split_runs_at(runs, range.start);
-                let (middle, _) = split_runs_at(&rest, range.len());
+                // Floor start / ceil end, exactly as mutate_inline_format applies the
+                // toggle: the decision must read every character the mutation touches.
+                let total: usize = runs.iter().map(|r| r.text.len()).sum();
+                let start = floor_run_boundary(runs, range.start.min(total));
+                let end = ceil_run_boundary(runs, range.end.min(total)).max(start);
+                let (_, rest) = split_runs_at(runs, start);
+                let (middle, _) = split_runs_at(&rest, end - start);
                 middle
                     .iter()
                     .filter(|r| !r.text.is_empty())
@@ -1742,7 +1747,15 @@ impl Document {
                     let text_len: usize = runs.iter().map(|r| r.text.len()).sum();
                     let lo = if first { start.offset } else { 0 };
                     let hi = if last { end.offset } else { text_len };
-                    let (lo, hi) = (lo.min(text_len), hi.min(text_len).max(lo.min(text_len)));
+                    let lo = lo.min(text_len);
+                    let hi = hi.min(text_len).max(lo);
+                    // Same whole-char bounds as the other arms' bounds(): floor lo, ceil hi.
+                    let lo = floor_run_boundary(runs, lo);
+                    let hi = if hi > lo {
+                        ceil_run_boundary(runs, hi).max(lo)
+                    } else {
+                        lo
+                    };
                     let (_, rest) = split_runs_at(runs, lo);
                     let (mid, _) = split_runs_at(&rest, hi - lo);
                     out.push(Block {
@@ -2774,6 +2787,13 @@ mod tests {
         d.replace_range(p2, 1..1, "x")?;
         assert_eq!(d.blocks[1].plain_text(), "xé", "insert point floors");
 
+        // Copying a mid-character paragraph range extracts every touched char, like
+        // every other block kind's bounds() slice (the paragraph arm floored its end).
+        let mut m2 = Document::new("m2", "M2", StyleSet::default_presets());
+        m2.push_paragraph("body", "éé")?;
+        let copied = m2.extract_doc_blocks(DocPos::at(0, 1), DocPos::at(0, 3));
+        assert_eq!(copied[0].plain_text(), "éé", "extract covers both touched chars");
+
         // The non-paragraph arms share the rule: a mid-character range end ceils (the
         // paragraph comment claims they do — code blocks and table cells floored instead,
         // leaving the second touched character behind).
@@ -3165,6 +3185,15 @@ mod tests {
         // Uniformly bold selection clears everywhere.
         doc.toggle_format_doc_range(DocPos::at(1, 4), DocPos::at(0, 0), FormatFlag::Bold);
         assert!(!doc.format_at(a, 2).bold && !doc.format_at(b, 2).bold);
+
+        // The decision reads the same whole characters the mutation touches: a
+        // mid-character range over bold+plain éé is mixed, so it sets bold everywhere
+        // instead of seeing only the first (bold) char and clearing both.
+        let mut doc2 = Document::new("mt2", "Toggle2", StyleSet::default_presets());
+        let e = doc2.push_paragraph("body", "éé")?;
+        doc2.toggle_inline_format(e, 0..2, FormatFlag::Bold)?;
+        doc2.toggle_format_doc_range(DocPos::at(0, 1), DocPos::at(0, 3), FormatFlag::Bold);
+        assert!(doc2.format_at(e, 0).bold && doc2.format_at(e, 2).bold, "mixed mid-char range sets bold everywhere");
         Ok(())
     }
 
