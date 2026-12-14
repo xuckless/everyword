@@ -807,7 +807,11 @@ impl RuleGrammarEngine {
                     && let Some(&(dot_byte, _)) = bytes.get(j - 1)
                 {
                     let word_start = text[..dot_byte].rfind(|c: char| !c.is_alphabetic());
-                    let prev_word = word_start.map_or(&text[..dot_byte], |s| &text[s + 1..dot_byte]);
+                    // Advance past the separator by its real length: `“mr.` has a 3-byte
+                    // separator, and `s + 1` slices mid-character (panic).
+                    let prev_word = word_start.map_or(&text[..dot_byte], |s| {
+                        &text[s + text[s..].chars().next().map_or(0, char::len_utf8)..dot_byte]
+                    });
                     if ABBREVIATIONS.contains(&prev_word.to_lowercase().as_str()) {
                         continue;
                     }
@@ -871,6 +875,7 @@ mod tests {
             ("sentence capital after a tab", "done.\tnow go.", vec![(DiagnosticKind::Grammar, "d", "D"), (DiagnosticKind::Grammar, "n", "N")]),
             ("sentence capital after a closing quote", "\"Done.\" now go.", vec![(DiagnosticKind::Grammar, "n", "N")]),
             ("abbreviation is not a sentence", "Use e.g. this one.", vec![]),
+            ("curly quote before abbreviation", "“mr. smith went.", vec![]),
             ("clean prose", "The cat sat. A dog ran.", vec![]),
             ("empty unit", "", vec![]),
         ];
