@@ -1853,26 +1853,32 @@ impl Document {
                 BlockKind::Paragraph { runs, .. } if in_paragraph => {
                     return self.insert_runs_at(pos, runs);
                 }
-                BlockKind::Checklist(list) => {
-                    let id = self.insert_checklist_after(target_idx, list.items.clone());
-                    let idx = self.index_of(id).unwrap_or(target_idx);
-                    return self.end_pos(idx);
-                }
-                BlockKind::Math(math) => {
-                    let id = self.insert_math_after(target_idx, math.source.clone(), math.display);
-                    let idx = self.index_of(id).unwrap_or(target_idx);
-                    return self.end_pos(idx);
+                // A paragraph pasted into a textual block (code, caption, checklist, math)
+                // merges its text at the caret, like plain-text paste — Divider and TOC
+                // targets start the following paragraph inside insert_plain_text.
+                BlockKind::Paragraph { .. } => {
+                    return self.insert_plain_text(pos, &block.plain_text());
                 }
                 BlockKind::Code(code) if matches!(self.blocks[target_idx].kind, BlockKind::Code(_)) => {
                     let text = code.source.clone();
                     return self.insert_plain_text(pos, &text);
                 }
-                _ => {
-                    let id = self.insert_block_after(target_idx, block.style.clone(), block.kind.clone());
-                    let idx = self.index_of(id).unwrap_or(target_idx);
-                    return self.end_pos(idx);
-                }
+                _ => {}
             }
+            // A whole block pasted mid-paragraph lands between the halves split at the
+            // caret (the multi-block path's semantics); at the very end it simply follows.
+            if in_paragraph && pos.offset < self.blocks[target_idx].plain_text().len() {
+                let _ = self.split_block_at(target_id, pos.offset);
+            }
+            let id = match &block.kind {
+                BlockKind::Checklist(list) => self.insert_checklist_after(target_idx, list.items.clone()),
+                BlockKind::Math(math) => {
+                    self.insert_math_after(target_idx, math.source.clone(), math.display)
+                }
+                _ => self.insert_block_after(target_idx, block.style.clone(), block.kind.clone()),
+            };
+            let idx = self.index_of(id).unwrap_or(target_idx);
+            return self.end_pos(idx);
         }
 
         // Multi-block paste. A paragraph target splits at the caret: the first pasted
@@ -2915,6 +2921,33 @@ mod tests {
         plain.push_paragraph("body", "one")?;
         plain.insert_paste_text(DocPos::at(0, 3), "a\tb\nc");
         assert!(plain.blocks.iter().any(|b| b.plain_text().contains("a\tb")), "tabs stay literal in paragraphs: {:?}", plain.blocks.iter().map(|b| b.plain_text()).collect::<Vec<_>>());
+
+        // Single-block pastes honour the caret too: a paragraph pasted into a code block
+        // merges its text at the caret instead of landing as a new block after it.
+        let mut src3 = Document::new("s3", "S3", StyleSet::default_presets());
+        src3.push_paragraph("body", "X")?;
+        let para_block = src3.extract_doc_blocks(DocPos::default(), src3.end_pos(0));
+        let mut code_host = Document::new("ch", "CH", StyleSet::default_presets());
+        code_host.push_code_block("rust", "let a;", false)?;
+        let caret3 = code_host.insert_blocks_at(DocPos::at(0, 4), para_block);
+        assert_eq!(code_host.blocks.len(), 1, "no new block after the code");
+        assert_eq!(code_host.blocks[0].plain_text(), "let Xa;");
+        assert_eq!(caret3, DocPos::at(0, 5));
+
+        // A checklist pasted mid-paragraph splits the paragraph at the caret and lands
+        // between the halves (the multi-block path's semantics), not after the whole.
+        let mut src4 = Document::new("s4", "S4", StyleSet::default_presets());
+        src4.push_paragraph("body", "Intro")?;
+        src4.insert_checklist_after(0, vec![ChecklistItem::new("task", false)]);
+        let list_block = vec![src4.blocks[1].clone()];
+        let mut host4 = Document::new("h4", "H4", StyleSet::default_presets());
+        host4.push_paragraph("body", "before | after")?;
+        let caret4 = host4.insert_blocks_at(DocPos::at(0, 9), list_block);
+        assert_eq!(host4.blocks.len(), 3, "left half + checklist + right half");
+        assert_eq!(host4.blocks[0].plain_text(), "before | ");
+        assert!(matches!(host4.blocks[1].kind, BlockKind::Checklist(_)));
+        assert_eq!(host4.blocks[2].plain_text(), "after");
+        assert_eq!(caret4, DocPos::at(1, 4));
         Ok(())
     }
 
