@@ -235,25 +235,71 @@ impl ModelPackId {
     }
 }
 
+/// One file a pack installs, as data: where it lives on the hub, where it lands in the
+/// vault (the same relative path under `models/<pack>/`), and its exact size and SHA-256
+/// (the hub's LFS hash) so a download is verified, never trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackFile {
+    pub path: &'static str,
+    pub size: u64,
+    pub sha256: &'static str,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelPackSpec {
     pub id: ModelPackId,
     pub label: &'static str,
     /// The model family the pack installs (the runtime session is lazy-loaded by the shell).
     pub engine: &'static str,
+    /// The Hugging Face repository the app-side fetcher downloads the pack from.
+    pub repo: &'static str,
     pub size_mb: u32,
     /// On web-sized builds a smaller variant ships instead, when one exists.
     pub web_size_mb: Option<u32>,
-    /// The file the pack installs under `models/<id>/` in the vault.
-    pub file_name: &'static str,
+    /// Every file the pack installs, in install order; the first is the weights file.
+    pub files: &'static [PackFile],
 }
 
-/// The pack catalogue, as data. Sizes are the published ONNX weights, not downloads
-/// everyword bundles (the installer ships none of them).
+impl ModelPackSpec {
+    /// Total download size in bytes (the sum of the catalogue rows).
+    pub fn total_bytes(self) -> u64 {
+        self.files.iter().map(|file| file.size).sum()
+    }
+
+    /// The weights file a pack installs first (`models/<pack>/<path>` in the vault).
+    pub fn file_name(self) -> &'static str {
+        self.files.first().map_or("", |file| file.path)
+    }
+}
+
+const GRAMMAR_FILES: &[PackFile] = &[
+    PackFile { path: "gec-tagger.int8.onnx", size: 128_754_455, sha256: "f792726053ded2024ad2a0450548ec2943abfd9e304862b1b3baede6242306db" },
+    PackFile { path: "labels.json", size: 142_514, sha256: "6ac3bde2bef53180187c756f937fe9c8c9c71d03569c92b23f4ca6e5a2482cee" },
+    PackFile { path: "merges.txt", size: 456_318, sha256: "1ce1664773c50f3e0cc8842619a93edc4624525b728b188a9e0be33b7726adc5" },
+    PackFile { path: "vocab.json", size: 898_823, sha256: "9e7f63c2d15d666b52e21d250d2e513b87c9b713cfa6987a82ed89e5e6e50655" },
+];
+
+const VOICE_FILES: &[PackFile] = &[
+    PackFile { path: "onnx/model_int8.onnx", size: 771_209, sha256: "58b6cdf0b79a10ad426d960258ef8017083f2eaa0a430985bdf0297070566d66" },
+    PackFile { path: "onnx/model_int8.onnx_data", size: 38_322_176, sha256: "35582f56a6e78e49e03bd21f5adc5581a0ea9b111caf5f691ae3e5d3618cf91b" },
+    PackFile { path: "onnx/mimi_decoder_int8.onnx", size: 90_402, sha256: "3594e7fce7b57d561b7e81816e2eb2b7fe7b3561cafcf58678f713065d1981b6" },
+    PackFile { path: "onnx/mimi_decoder_int8.onnx_data", size: 24_796_112, sha256: "89a98f731f14acf6d17874dfdf706f90cfa5d44279e7249986aeb643147831e5" },
+    PackFile { path: "tokenizer.json", size: 169_734, sha256: "bb2fb782d5a88704e224b6cb23663b44e60a29dc7c15fde71a2991a3efd0bdf0" },
+    PackFile { path: "voices/default.bin", size: 256_000, sha256: "d9291d795d2b3b3ca5aaf0d61c44b378918c840824e7c0bc41cfb63e5b0c560b" },
+];
+
+const DICTATION_FILES: &[PackFile] = &[
+    PackFile { path: "onnx/encoder_model_quantized.onnx", size: 74_923_158, sha256: "69c786908794eb9e2e50d7137c4e755abdde7b4bdebffd68fe0c292eee5ffc55" },
+    PackFile { path: "onnx/decoder_model_merged_quantized.onnx", size: 90_830_447, sha256: "3bd2e7a7e94c608b1988fa035be1f1b1f2acdbe059f7fe5cc70d85201c2835f5" },
+    PackFile { path: "tokenizer.json", size: 3_761_754, sha256: "7b913404bdd039af4756783218af4440bc07fb7d6d8258d677e34f95b3ec416f" },
+];
+
+/// The pack catalogue, as data. Sizes and hashes are the published hub files, not
+/// downloads everyword bundles (the installer ships none of them).
 pub const MODEL_PACKS: [ModelPackSpec; 3] = [
-    ModelPackSpec { id: ModelPackId::Grammar, label: "Grammar pack", engine: "GECToR (grammar-en-cc)", size_mb: 125, web_size_mb: Some(125), file_name: "grammar-en-cc.onnx" },
-    ModelPackSpec { id: ModelPackId::Voice, label: "Neural voice pack", engine: "Phonon 31M", size_mb: 62, web_size_mb: Some(62), file_name: "phonon-31m-en.onnx" },
-    ModelPackSpec { id: ModelPackId::Dictation, label: "Offline dictation pack", engine: "Moonshine streaming", size_mb: 160, web_size_mb: Some(50), file_name: "moonshine-streaming-small.onnx" },
+    ModelPackSpec { id: ModelPackId::Grammar, label: "Grammar pack", engine: "GECToR (grammar-en-cc)", repo: "kotoshu/grammar-en-cc", size_mb: 125, web_size_mb: Some(125), files: GRAMMAR_FILES },
+    ModelPackSpec { id: ModelPackId::Voice, label: "Neural voice pack", engine: "Phonon 31M", repo: "onnx-community/phonon-31m-en-ONNX", size_mb: 62, web_size_mb: Some(62), files: VOICE_FILES },
+    ModelPackSpec { id: ModelPackId::Dictation, label: "Offline dictation pack", engine: "Moonshine streaming", repo: "Workmind/moonshine-streaming-small-ONNX", size_mb: 160, web_size_mb: Some(50), files: DICTATION_FILES },
 ];
 
 pub fn model_pack_spec(id: ModelPackId) -> &'static ModelPackSpec {
@@ -301,6 +347,153 @@ pub fn transition_model_pack(state: ModelPackState, event: ModelPackEvent) -> Mo
         (_, E::Removed) => S::NotInstalled,
         (_, E::MarkedUnavailable { reason }) => S::Unavailable { reason },
     }
+}
+
+// ---------------------------------------------------------------------------
+// The GECToR label engine: one word plus one edit label becomes the corrected
+// word, as pure data rules. The app shell supplies (word range, label) pairs
+// from the ONNX tagger; this decides what each label means, so the tagging
+// session and the correction stay separately testable.
+// ---------------------------------------------------------------------------
+
+/// One token correction over a text unit, in byte ranges of that unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GecEdit {
+    pub range: std::ops::Range<usize>,
+    pub replacement: String,
+}
+
+/// The `-ing` spelling rules, as data: a verb ending and the rewrite it takes.
+/// Checked in order against the lowercased word; the first row that matches wins.
+const VERB_ING_RULES: &[(&str, &str)] = &[
+    ("ie", "ying"),      // die -> dying
+    ("ee", "eeing"),     // agree -> agreeing
+    ("ye", "yeing"),     // dye -> dyeing
+    ("oe", "oeing"),     // shoe -> shoeing
+];
+
+/// The verb's `-ing` form, preserving a leading capital (`Go` -> `Going`).
+fn verb_ing(word: &str) -> String {
+    let lower = word.to_lowercase();
+    let capitalize = word.chars().next().is_some_and(|c| c.is_uppercase());
+    let mut out = if let Some((ending, replacement)) = VERB_ING_RULES.iter().find(|(ending, _)| lower.ends_with(ending)) {
+        format!("{}{}", &lower[..lower.len() - ending.len()], replacement)
+    } else if lower.ends_with('e') {
+        format!("{}ing", &lower[..lower.len() - 1])
+    } else if lower.ends_with('c') && lower.chars().nth(lower.len().saturating_sub(2)).is_some_and(|c| "aeiou".contains(c)) {
+        format!("{lower}king")
+    } else if doubles_final_consonant(&lower) {
+        format!("{}{}ing", lower, lower.chars().last().unwrap_or_default())
+    } else {
+        format!("{lower}ing")
+    };
+    if capitalize {
+        let mut chars = out.chars();
+        out = match chars.next() {
+            Some(first) => first.to_uppercase().chain(chars).collect(),
+            None => out,
+        };
+    }
+    out
+}
+
+/// `run`/`swim`/`stop` double the final consonant; `open`/`visit` (two vowel
+/// sounds, no stress shift) and `want`/`help` (consonant clusters) do not.
+fn doubles_final_consonant(lower: &str) -> bool {
+    let chars: Vec<char> = lower.chars().collect();
+    let vowel_groups = chars.iter().filter(|c| "aeiou".contains(**c)).fold(0usize, |count, c| {
+        count + usize::from("aeiou".contains(*c))
+    });
+    let is_vowel_run = |c: char| "aeiou".contains(c);
+    chars.len() >= 3
+        && vowel_groups == 1
+        && !is_vowel_run(chars[chars.len() - 1])
+        && !"wxy".contains(chars[chars.len() - 1])
+        && is_vowel_run(chars[chars.len() - 2])
+        && !is_vowel_run(chars[chars.len() - 3])
+}
+
+/// What one GECToR label does to one word. `None` means the label carries no
+/// correction this engine can state (`$MERGE_*` joins with the next token, which
+/// a per-word diagnostic cannot express), so the word stays as typed.
+pub fn apply_gec_label(word: &str, label: &str) -> Option<String> {
+    if let Some(replacement) = label.strip_prefix("$REPLACE_") {
+        Some(replacement.to_string())
+    } else if let Some(appended) = label.strip_prefix("$APPEND_") {
+        Some(if word.is_empty() { appended.to_string() } else { format!("{word} {appended}") })
+    } else {
+        match label {
+            "$KEEP" => Some(word.to_string()),
+            "$DELETE" => Some(String::new()),
+            "$TRANSFORM_CASE_LOWER" => Some(word.to_lowercase()),
+            "$TRANSFORM_CASE_UPPER" => Some(word.to_uppercase()),
+            "$TRANSFORM_CASE_CAPITALIZE" => {
+                let mut chars = word.chars();
+                Some(match chars.next() {
+                    Some(first) => first.to_uppercase().chain(chars).collect(),
+                    None => word.to_string(),
+                })
+            }
+            "$TRANSFORM_VERB_ING" => Some(verb_ing(word)),
+            _ => None,
+        }
+    }
+}
+
+/// Applies non-overlapping edits to `text` right-to-left and returns the corrected
+/// text with the edits that landed (sorted by range). Edits outside the text, off a
+/// char boundary, or overlapping an earlier one are dropped, never panicked on: a
+/// stale model pass must not corrupt the document.
+pub fn apply_gec_edits(text: &str, edits: Vec<GecEdit>) -> (String, Vec<GecEdit>) {
+    let mut kept: Vec<GecEdit> = Vec::new();
+    let mut sorted = edits;
+    sorted.sort_by_key(|edit| edit.range.start);
+    let mut next_free = 0usize;
+    for edit in sorted {
+        let valid = edit.range.start >= next_free
+            && edit.range.end <= text.len()
+            && edit.range.start <= edit.range.end
+            && text.is_char_boundary(edit.range.start)
+            && text.is_char_boundary(edit.range.end)
+            && &text[edit.range.clone()] != edit.replacement;
+        if valid {
+            next_free = edit.range.end;
+            kept.push(edit);
+        }
+    }
+    let mut corrected = text.to_string();
+    for edit in kept.iter().rev() {
+        corrected.replace_range(edit.range.clone(), &edit.replacement);
+    }
+    (corrected, kept)
+}
+
+/// Sentence ranges in one text unit (byte ranges, spaces trimmed): a sentence ends
+/// after `.`/`!`/`?` plus whitespace, or at a newline. The grammar tagger and the
+/// voice pack both work a sentence at a time; the rule engine does not need this.
+pub fn split_sentences(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (byte, ch) in text.char_indices() {
+        if start.is_none() && !ch.is_whitespace() {
+            start = Some(byte);
+        }
+        let sentence_end = (".!?".contains(ch) && text[byte + ch.len_utf8()..].starts_with(|c: char| c.is_whitespace() || c == '\0'))
+            || ch == '\n';
+        if sentence_end && let Some(s) = start.take() {
+            let end = if ch == '\n' { byte } else { byte + ch.len_utf8() };
+            if s < end {
+                out.push(s..end);
+            }
+        }
+    }
+    if let Some(s) = start {
+        let end = text.trim_end().len();
+        if s < end {
+            out.push(s..end);
+        }
+    }
+    out.into_iter().filter(|range| !text[range.clone()].trim().is_empty()).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -725,10 +918,85 @@ mod tests {
             assert_eq!(got, expected, "case: {name}");
         }
         assert_eq!(model_pack_spec(ModelPackId::Grammar).size_mb, 125);
-        assert_eq!(model_pack_spec(ModelPackId::Voice).file_name, "phonon-31m-en.onnx");
+        assert_eq!(model_pack_spec(ModelPackId::Voice).repo, "onnx-community/phonon-31m-en-ONNX");
+        assert_eq!(model_pack_spec(ModelPackId::Voice).file_name(), "onnx/model_int8.onnx");
         assert_eq!(model_pack_spec(ModelPackId::Dictation).web_size_mb, Some(50));
         for pack in ModelPackId::ALL {
-            assert_eq!(pack.capability(), model_pack_spec(pack).id.capability(), "pack {:?} routes to its capability", pack);
+            let spec = model_pack_spec(pack);
+            assert_eq!(pack.capability(), spec.id.capability(), "pack {:?} routes to its capability", pack);
+            assert_eq!(spec.total_bytes(), spec.files.iter().map(|f| f.size).sum::<u64>(), "pack {:?} sizes add up", pack);
+            assert!(!spec.files.is_empty(), "pack {:?} installs files", pack);
+            for file in spec.files {
+                assert_eq!(file.sha256.len(), 64, "pack {:?} file {} carries a sha256", pack, file.path);
+            }
+        }
+    }
+
+    #[test]
+    fn gec_label_table() {
+        let cases: Vec<(&str, &str, &str, Option<&str>)> = vec![
+            ("keep", "has", "$KEEP", Some("has")),
+            ("delete", "the", "$DELETE", Some("")),
+            ("replace", "has", "$REPLACE_have", Some("have")),
+            ("replace multiword", "go", "$REPLACE_went to", Some("went to")),
+            ("append", "am", "$APPEND_to", Some("am to")),
+            ("append to empty word", "", "$APPEND_to", Some("to")),
+            ("capitalize", "hello", "$TRANSFORM_CASE_CAPITALIZE", Some("Hello")),
+            ("lower", "Hello", "$TRANSFORM_CASE_LOWER", Some("hello")),
+            ("upper", "hello", "$TRANSFORM_CASE_UPPER", Some("HELLO")),
+            ("merge unsupported keeps word", "word", "$MERGE_the", None),
+            ("unknown label keeps word", "word", "$FROBNICATE", None),
+        ];
+        for (name, word, label, expected) in cases {
+            assert_eq!(apply_gec_label(word, label).as_deref(), expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn verb_ing_table() {
+        let cases = [
+            ("make", "making"), ("dance", "dancing"), ("die", "dying"), ("lie", "lying"),
+            ("run", "running"), ("swim", "swimming"), ("stop", "stopping"), ("open", "opening"),
+            ("visit", "visiting"), ("want", "wanting"), ("go", "going"), ("agree", "agreeing"),
+            ("panic", "panicking"), ("Go", "Going"), ("RUN", "Running"),
+        ];
+        for (word, expected) in cases {
+            assert_eq!(apply_gec_label(word, "$TRANSFORM_VERB_ING").as_deref(), Some(expected), "case: {word}");
+        }
+    }
+
+    #[test]
+    fn gec_edits_apply_and_drop_stale_ones() {
+        let text = "I has a apple.";
+        let (corrected, kept) = apply_gec_edits(text, vec![
+            GecEdit { range: 2..5, replacement: "have".to_string() },
+            GecEdit { range: 6..7, replacement: "an".to_string() },
+            GecEdit { range: 6..7, replacement: "the".to_string() },
+            GecEdit { range: 90..95, replacement: "gone".to_string() },
+            GecEdit { range: 2..5, replacement: "have".to_string() },
+        ]);
+        assert_eq!(corrected, "I have an apple.");
+        assert_eq!(kept.len(), 2, "later overlapping and out-of-range edits are dropped");
+        let (same, kept) = apply_gec_edits(text, vec![GecEdit { range: 2..5, replacement: "has".to_string() }]);
+        assert_eq!(same, text);
+        assert!(kept.is_empty(), "a no-op replacement is not an edit");
+    }
+
+    #[test]
+    fn sentence_split_table() {
+        let cases: Vec<(&str, Vec<&str>)> = vec![
+            ("One sentence.", vec!["One sentence."]),
+            ("First. Second one!", vec!["First.", "Second one!"]),
+            ("  Leading space.  Trailing  ", vec!["Leading space.", "Trailing"]),
+            ("No terminator", vec!["No terminator"]),
+            ("", vec![]),
+            ("   ", vec![]),
+            ("Line one\nLine two here", vec!["Line one", "Line two here"]),
+            ("Wait... really? Yes.", vec!["Wait...", "really?", "Yes."]),
+        ];
+        for (name, (text, expected)) in cases.iter().enumerate() {
+            let got: Vec<&str> = split_sentences(text).into_iter().map(|r| &text[r]).collect();
+            assert_eq!(got, *expected, "case: {name} {text:?}");
         }
     }
 }

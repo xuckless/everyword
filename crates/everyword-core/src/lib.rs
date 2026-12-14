@@ -25,8 +25,9 @@ pub use interop::{export_docx, export_pdf, extract_pages_text, import_docx, impo
 pub use language::{
     Capability, DiagnosticKind, EngineKind, LanguageError, ModelPackEvent, ModelPackId, ModelPackSpec,
     ModelPackState, MODEL_PACKS, NativeSupport, NATIVE_SUPPORT, Platform, RuleGrammarEngine, SpeechEvent,
-    SpeechState, TextDiagnostic, GrammarEngine, SttEngine, TtsEngine, apply_diagnostic, model_pack_spec,
-    native_support, transition_model_pack, transition_speech,
+    SpeechState, TextDiagnostic, GrammarEngine, GecEdit, PackFile, SttEngine, TtsEngine, apply_diagnostic,
+    apply_gec_edits, apply_gec_label, model_pack_spec, native_support, split_sentences, transition_model_pack,
+    transition_speech,
 };
 pub use image::{
     FitOutcome, ImageCrop, ImageDimensions, ImageStagingEvent, ImageStagingState, ImageVisualKind,

@@ -170,7 +170,7 @@ impl Vault {
 
     /// The weights file a pack installs (`models/<pack>/<file_name>` from the catalogue).
     pub fn model_pack_file(&self, pack: ModelPackId) -> PathBuf {
-        self.model_pack_dir(pack).join(model_pack_spec(pack).file_name)
+        self.model_pack_dir(pack).join(model_pack_spec(pack).file_name())
     }
 
     /// A pack is ready when its weights file is present and non-empty on disk.

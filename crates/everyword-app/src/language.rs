@@ -367,12 +367,12 @@ impl crate::EditorShell {
         );
         let result = vault
             .ensure_model_pack_dir(id)
-            .map(|dir| dir.join(spec.file_name));
+            .map(|dir| dir.join(spec.file_name()));
         self.model_packs[ix] = match result {
             Ok(destination) => {
                 let reason = format!(
                     "Place {} ({} MB) in {}",
-                    spec.file_name,
+                    spec.file_name(),
                     spec.size_mb,
                     destination.display()
                 );
