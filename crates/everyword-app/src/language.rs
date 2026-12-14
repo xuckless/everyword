@@ -1090,6 +1090,28 @@ fn pack_index(id: ModelPackId) -> usize {
     ModelPackId::ALL.iter().position(|p| *p == id).unwrap_or(0)
 }
 
+/// Drains every queued download message: the latest progress percent and the terminal
+/// result when the worker has finished (a disconnect without Done is a failure). Each
+/// pack polls its own channel, so interleaved downloads drain independently.
+fn drain_download_msgs(
+    rx: &std::sync::mpsc::Receiver<crate::ai::DownloadMsg>,
+) -> (Option<u8>, Option<Result<(), String>>) {
+    let mut pct: Option<u8> = None;
+    let mut finished: Option<Result<(), String>> = None;
+    loop {
+        match rx.try_recv() {
+            Ok(crate::ai::DownloadMsg::Progress(p)) => pct = Some(p),
+            Ok(crate::ai::DownloadMsg::Done(result)) => finished = Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                finished = Some(Err("download stopped unexpectedly".to_string()));
+                break;
+            }
+        }
+    }
+    (pct, finished)
+}
+
 impl crate::EditorShell {
     /// Recomputes the squiggles from the selected backend. Called from the single
     /// mutation path (`EditorShell::edit`), after undo/redo, and once at open.
@@ -1248,23 +1270,11 @@ impl crate::EditorShell {
         let (tx, rx) = std::sync::mpsc::channel::<crate::ai::DownloadMsg>();
         std::thread::spawn(move || crate::ai::download_pack(spec, &dir, &tx));
         let rx = rx;
-        self.pack_task = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             loop {
                 let timer = cx.background_executor().timer(std::time::Duration::from_millis(200));
                 timer.await;
-                let mut pct: Option<u8> = None;
-                let mut finished: Option<Result<(), String>> = None;
-                loop {
-                    match rx.try_recv() {
-                        Ok(crate::ai::DownloadMsg::Progress(p)) => pct = Some(p),
-                        Ok(crate::ai::DownloadMsg::Done(result)) => finished = Some(result),
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            finished = Some(Err("download stopped unexpectedly".to_string()));
-                            break;
-                        }
-                    }
-                }
+                let (pct, finished) = drain_download_msgs(&rx);
                 if pct.is_none() && finished.is_none() {
                     continue;
                 }
@@ -1278,15 +1288,27 @@ impl crate::EditorShell {
                     this.model_packs[ix] = transition_model_pack(std::mem::take(&mut this.model_packs[ix]), event);
                     match &finished {
                         Some(Ok(())) => {
-                            this.gec = None;
-                            this.gec_error = None;
-                            this.tts.phonon = None;
-                            this.tts.phonon_error = None;
+                            // Only the finished pack's engine resets; a sibling pack's
+                            // download (or loaded session) is untouched.
+                            match id {
+                                ModelPackId::Grammar => {
+                                    this.gec = None;
+                                    this.gec_error = None;
+                                }
+                                ModelPackId::Voice => {
+                                    this.tts.phonon = None;
+                                    this.tts.phonon_error = None;
+                                }
+                                ModelPackId::Dictation => {}
+                            }
                             this.refresh_diagnostics();
                             this.note(format!("{} installed", everyword_core::model_pack_spec(id).label), cx);
                         }
                         Some(Err(reason)) => this.note(format!("Download failed: {reason}"), cx),
                         None => {}
+                    }
+                    if done {
+                        this.pack_tasks.remove(&id);
                     }
                     cx.notify();
                 });
@@ -1294,7 +1316,8 @@ impl crate::EditorShell {
                     break;
                 }
             }
-        }));
+        });
+        self.pack_tasks.insert(id, task);
         cx.notify();
     }
 
@@ -1582,6 +1605,42 @@ mod tests {
             ModelPackState::NotInstalled
         );
         Ok(())
+    }
+
+    #[test]
+    fn two_downloads_drain_independently_to_their_own_outcome() {
+        use everyword_core::{ModelPackEvent, transition_model_pack};
+        // Two packs downloading at once (the old single poll slot orphaned the first):
+        // each channel drains separately and each pack reaches its own terminal state.
+        let (tx_g, rx_g) = std::sync::mpsc::channel::<crate::ai::DownloadMsg>();
+        let (tx_v, rx_v) = std::sync::mpsc::channel::<crate::ai::DownloadMsg>();
+        let mut states = [ModelPackState::Downloading { pct: 0 }, ModelPackState::Downloading { pct: 0 }, ModelPackState::NotInstalled];
+        let apply = |states: &mut [ModelPackState; 3], id: ModelPackId, pct: Option<u8>, finished: &Option<Result<(), String>>| {
+            let ix = pack_index(id);
+            let event = match finished {
+                Some(Ok(())) => ModelPackEvent::DownloadSucceeded,
+                Some(Err(reason)) => ModelPackEvent::DownloadFailed { reason: reason.clone() },
+                None => ModelPackEvent::Progress(pct.unwrap_or(0)),
+            };
+            states[ix] = transition_model_pack(std::mem::take(&mut states[ix]), event);
+        };
+        let _ = tx_g.send(crate::ai::DownloadMsg::Progress(40));
+        let _ = tx_v.send(crate::ai::DownloadMsg::Progress(70));
+        let _ = tx_g.send(crate::ai::DownloadMsg::Progress(90));
+        let (pct, fin) = drain_download_msgs(&rx_g);
+        apply(&mut states, ModelPackId::Grammar, pct, &fin);
+        let (pct, fin) = drain_download_msgs(&rx_v);
+        apply(&mut states, ModelPackId::Voice, pct, &fin);
+        assert_eq!(states[0], ModelPackState::Downloading { pct: 90 });
+        assert_eq!(states[1], ModelPackState::Downloading { pct: 70 });
+        let _ = tx_v.send(crate::ai::DownloadMsg::Done(Err("offline".to_string())));
+        let _ = tx_g.send(crate::ai::DownloadMsg::Done(Ok(())));
+        let (pct, fin) = drain_download_msgs(&rx_g);
+        apply(&mut states, ModelPackId::Grammar, pct, &fin);
+        let (pct, fin) = drain_download_msgs(&rx_v);
+        apply(&mut states, ModelPackId::Voice, pct, &fin);
+        assert_eq!(states[0], ModelPackState::Ready);
+        assert_eq!(states[1], ModelPackState::Failed { reason: "offline".to_string() });
     }
 
     #[test]

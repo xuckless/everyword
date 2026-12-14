@@ -429,9 +429,9 @@ pub struct EditorShell {
     pub(crate) user_words: Vec<String>,
     tts: crate::language::OsTts,
     stt: crate::language::OsStt,
-    /// A pack download's poll loop, while one runs (replacing it cancels the loop;
-    /// the download thread itself finishes or is abandoned with the window).
-    pack_task: Option<parallax::gpui::Task<()>>,
+    /// Each running pack download's poll loop, keyed by pack: one slot per pack so
+    /// starting a second download never drops (and cancels) the first one's loop.
+    pack_tasks: std::collections::HashMap<everyword_core::ModelPackId, parallax::gpui::Task<()>>,
     /// The loaded grammar-pack session, created lazily the first time the Local
     /// model backend actually checks with a ready pack.
     gec: Option<std::sync::Arc<crate::ai::GecOnnx>>,
@@ -1152,7 +1152,7 @@ impl EditorShell {
             user_words: initial_user_words,
             tts: crate::language::OsTts::default(),
             stt: crate::language::OsStt::default(),
-            pack_task: None,
+            pack_tasks: std::collections::HashMap::new(),
             gec: None,
             gec_error: None,
             speech_task: None,
