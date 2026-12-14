@@ -213,6 +213,81 @@ fn oversized_figures_and_unbroken_tokens_stay_on_the_sheet() {
     }
 }
 
+/// The document's pagination is a function of the document and the zoom scale only:
+/// the same structure (pages, rows, per-row document ranges) must come out at desktop,
+/// phone and 100x100 windows, and at 100%/50%/25% scales. Window aspect never rewraps.
+#[test]
+fn pagination_is_window_and_scale_invariant() {
+    use everyword_app::editor::{FontCatalog, build_document_layout};
+    use parallax::gpui::Bounds;
+
+    let platform = parallax::platform::current_platform(true).expect("headless platform available");
+    let mut hcx = HeadlessAppContext::new(platform.text_system());
+    hcx.update(|cx| {
+        launch(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let mut doc = Document::new("inv", "Invariant", StyleSet::default_presets());
+    let _ = doc.push_paragraph("title", "Invariant Layout");
+    doc.insert_toc_after(0, Default::default());
+    for section in 1..=3 {
+        let _ = doc.push_paragraph("heading-1", format!("Section {section}"));
+        for p in 1..=3 {
+            let _ = doc.push_paragraph(
+                "body",
+                format!(
+                    "Paragraph {section}.{p} with enough words to wrap across several lines at any reasonable page width, checking that wrapping is a function of the page, not the window."
+                ),
+            );
+        }
+        let _ = doc.push_code_block("rust", "fn invariant() -> bool { true }", true);
+    }
+    doc.insert_table_after(doc.blocks.len() - 1, 8, 3, true);
+    let _ = doc.push_paragraph("heading-1", "After the table");
+    let _ = doc.push_paragraph("body", "Trailing paragraph after the table: its page proves table row heights scale with zoom.");
+
+    let structure = |hcx: &mut HeadlessAppContext, win: parallax::gpui::WindowHandle<parallax::widgets::Root>, scale: f32, w: f32, h: f32| {
+        let doc = doc.clone();
+        hcx.update_window(win.into(), |_, window, cx| {
+            let fonts = FontCatalog::resolve(cx);
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(w), px(h)));
+            let layout = build_document_layout(&doc, &fonts, scale, (px(0.), px(0.)), bounds, window);
+            let rows: Vec<(usize, usize, usize, usize, usize)> = layout
+                .rows
+                .iter()
+                .map(|r| (r.block_idx, r.page_idx, r.doc_start.cell_idx, r.doc_start.offset, r.doc_end.offset))
+                .collect();
+            (layout.pages.len(), rows)
+        })
+        .expect("layout built")
+    };
+
+    let mut shell_slot = None;
+    let seed = doc.clone();
+    let win = hcx
+        .open_window(size(px(1280.), px(900.)), |window, cx| {
+            let shell = cx.new(|cx| EditorShell::with_vault(seed, None, window, cx));
+            shell_slot = Some(shell.clone());
+            cx.new(|cx| Root::new(shell, window, cx))
+        })
+        .expect("headless window opened");
+    let _ = shell_slot;
+
+    // Same zoom, wildly different windows (down to 100x100): identical structure.
+    let baseline = structure(&mut hcx, win, 1.0, 1600., 900.);
+    assert!(baseline.0 >= 2, "fixture paginates, got {} page(s)", baseline.0);
+    for (w, h) in [(390f32, 700f32), (100., 100.), (320., 200.)] {
+        let got = structure(&mut hcx, win.clone(), 1.0, w, h);
+        assert_eq!(got, baseline, "layout at {w}x{h} must match the desktop layout at 100%");
+    }
+    // Same window, different zooms: structure tracks the scale, never the window.
+    for scale in [0.5f32, 0.25, 0.13] {
+        let got = structure(&mut hcx, win.clone(), scale, 390., 700.);
+        assert_eq!(got, baseline, "layout at {scale} scale must match the 100% structure");
+    }
+}
+
 #[parallax::gpui::test]
 fn accessibility_tree_exposes_pages_toolbar_and_inspector_controls(cx: &mut TestAppContext) {
     cx.update(|cx| {

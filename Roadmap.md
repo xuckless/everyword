@@ -23,6 +23,8 @@ A strictly-typed, local-first document editor built with Rust and `xuckless/para
 - [x] Multi-page pagination engine (manual page breaks, keep-with-next, widow/orphan control) with caret auto-scroll.
 - [x] Typing-run undo coalescing (one undo step per typed or deleted run; no-op edits add none).
 - [x] Find & Replace (`Ctrl/Cmd+F`): match case, whole words, highlighted matches, Replace / Replace All.
+- [x] Rich clipboard: same-session copy/paste preserves fonts, colours, styles, tables, code and checklists; TSV pasted into a table fills cells across/down; clipboard images and copied files paste as fitted figures; pasted URLs autoformat into hyperlinks (model, Cmd/Ctrl+click, context-menu link actions, Markdown/HTML/DOCX round-trip).
+- [x] Window-invariant pagination: layout depends only on the document and zoom scale — identical page/row structure at desktop, phone and 100x100 windows and at 100%/50%/25%/13% scales (headless-verified); oversized figures, captions, unbreakable tokens and long code lines never leave the sheet.
 - [x] Header/footer fields `{page}`, `{total}`, `{title}`.
 - [x] Table cells that wrap text onto several lines (rows grow to their tallest cell; Up/Down walk a cell's lines).
 - [x] Light appearance: the chrome follows the OS light/dark setting via a per-appearance `Palette` row (`Theme::sync_system_appearance` + the `ChromeAppearance` global); `EVERYWORD_APPEARANCE=light|dark` forces one for capture/testing.
@@ -33,6 +35,7 @@ A strictly-typed, local-first document editor built with Rust and `xuckless/para
 - [x] "Create Style from Selection" & live style application workflows.
 - [x] Global **Style Sets** and **Document Templates** stored in the local vault (*Assignment Q&A*, *Technical Spec*, *Essay*, *Meeting Notes*).
 - [x] Live auto-numbering recomputation across sections (including scoped/resetting counters under `Heading 1`).
+- [x] Generated **table of contents** (`Contents` bar button): outline levels on styles (custom heading clones inherit), derived entries with page numbers from a two-pass layout, click-to-jump, inspector depth/page-number options; Markdown/HTML lists and a real DOCX TOC field on export; the Navigator outline reads the same levels.
 
 ## Phase 3 — Local-First Vault & Persistent Memory
 - [x] Debounced auto-save with atomic writes (synced temp file renamed over the document); the latest committed document reopens on launch.

@@ -1335,7 +1335,7 @@ fn shape_all_band_lines(
     window: &mut Window,
 ) -> Vec<ShapedBandPair> {
     // `.band`: 12.5px sans in the second paper ink.
-    let font_size = px((12.5 * scale).max(9.0));
+    let font_size = px((12.5 * scale).max(9.0 * scale));
     let mut out = Vec::with_capacity(total_pages);
 
     for p in 0..total_pages {
@@ -1525,16 +1525,16 @@ fn build_document_layout_once(
     let m_bot = px(doc.page_setup.margins.bottom_pt * scale);
     let m_left = px(doc.page_setup.margins.left_pt * scale);
     let m_right = px(doc.page_setup.margins.right_pt * scale);
-    let body_w = (page_w - m_left - m_right).max(px(80.));
+    let body_w = (page_w - m_left - m_right).max(px(8.0 * scale));
 
     let make_page = |page_idx: usize| -> PageVisual {
         let sy = bounds.origin.y + top_pad + (page_h + page_gap) * (page_idx as f32);
         let sheet_bounds = Bounds::new(point(page_x, sy), size(page_w, page_h));
         let body_bounds = Bounds::new(
             point(page_x + m_left, sy + m_top),
-            size(body_w, (page_h - m_top - m_bot).max(px(100.))),
+            size(body_w, (page_h - m_top - m_bot).max(px(100.0 * scale))),
         );
-        let band_h = px((22.0 * scale).max(18.0));
+        let band_h = px((22.0 * scale).max(18.0 * scale));
         let col_gap = px(4.0 * scale);
         let col_w = (body_w - col_gap * 2.0) / 3.0;
         let hdr_y = sy + (m_top - band_h) * 0.52;
@@ -1671,7 +1671,7 @@ fn build_document_layout_once(
             }
             BlockKind::Table(table) => {
                 let font_size = px(11.0 * scale);
-                let cell_lh = px((17.0 * scale).max(14.0));
+                let cell_lh = px((17.0 * scale).max(14.0 * scale));
                 let (pad_x, pad_y) = (px(6.0 * scale), px(4.0 * scale));
                 let table_w = pages[cur_page].body_bounds.size.width;
                 let col_w = table_w / (table.cols.max(1) as f32);
@@ -1814,7 +1814,7 @@ fn build_document_layout_once(
                         &img.alt_text,
                         px(12.5 * scale),
                         &cap_runs,
-                        img_w.max(px(40.)),
+                        img_w.max(px(40.0 * scale)),
                         window,
                     )
                     .into_iter()
@@ -2134,8 +2134,8 @@ fn layout_paragraph_or_code(
 
         let body_w = pages[*cur_page].body_bounds.size.width;
         let base_text_w =
-            (body_w - pad * 2.0 - accent_inset - indent - code_gutter).max(px(60.));
-        let wrap_w = (base_text_w - first_line_prefix_w).max(px(50.));
+            (body_w - pad * 2.0 - accent_inset - indent - code_gutter).max(px(60.0 * scale));
+        let wrap_w = (base_text_w - first_line_prefix_w).max(px(50.0 * scale));
 
         let mut runs: Vec<TextRun> = Vec::new();
         if line_len > 0 {
@@ -2248,7 +2248,7 @@ fn layout_paragraph_or_code(
                 px(0.)
             };
             let text_origin = point(base_x + prefix_shift, *cursor_y);
-            let text_width = (base_text_w - prefix_shift).max(px(40.));
+            let text_width = (base_text_w - prefix_shift).max(px(40.0 * scale));
 
             // Compute exact inter-word justification on soft-wrapped lines when `CoreAlign::Justify` is active.
             let justified = if !is_code && align == CoreAlign::Justify && is_soft_wrapped {
