@@ -568,9 +568,16 @@ const MISSPELLINGS: &[(&str, &str)] = &[
     ("goverments", "governments"), ("seige", "siege"), ("existance", "existence"),
 ];
 
-/// Words after which a following `a`/`an` is judged by the *next* word's sound-class:
-/// `a university`/`a one-time` take `a` despite the vowel letter.
-const VOWEL_SOUND_EXCEPTIONS: &[&str] = &["uni", "use", "user", "one", "euro", "once"];
+/// Stems whose vowel letter takes the consonant article (`a university`, `a usual day`,
+/// `a eulogy`): the `yoo` sound. Bare `uni` must NOT be a row — `uninvited`/`unimaginable`
+/// start `uni` too but take `an`, so the rows are the specific `yoo`-onset stems.
+const VOWEL_SOUND_EXCEPTIONS: &[&str] = &[
+    "unif", "uniq", "unit", "unio", "univ", "uniso", "unix", "use", "user", "usual", "usur",
+    "util", "utensil", "urin", "one", "once", "eu",
+];
+
+/// Silent-`h` stems that take the vowel article despite the consonant letter (`an hour`).
+const SILENT_H_EXCEPTIONS: &[&str] = &["hour", "honest", "honor", "heir"];
 
 const ABBREVIATIONS: &[&str] = &["e", "i", "etc", "vs", "mr", "mrs", "ms", "dr", "st", "approx"];
 
@@ -622,6 +629,9 @@ fn in_case_of(word: &str, suggestion: &str) -> String {
 }
 
 fn takes_an(next_lower: &str) -> Option<bool> {
+    if SILENT_H_EXCEPTIONS.iter().any(|p| next_lower.starts_with(p)) {
+        return Some(true);
+    }
     if VOWEL_SOUND_EXCEPTIONS.iter().any(|p| next_lower.starts_with(p)) {
         return Some(false);
     }
@@ -754,26 +764,38 @@ impl RuleGrammarEngine {
                 if !ch.is_lowercase() || !ch.is_alphabetic() {
                     continue;
                 }
-                let sentence_start = match i {
-                    0 => true,
-                    _ => {
-                        let prev = bytes[i - 1].1;
-                        let before_prev = (i >= 2).then(|| bytes[i - 2].1);
-                        (prev == '\n')
-                            || (prev == ' ' && before_prev.is_some_and(|p| ".!?".contains(p)))
+                // Walk back over the whole whitespace run (and any closing quotes/brackets
+                // hugging the terminator): `done.  next`, `done.\tnext` and `"Done." next`
+                // all start a sentence, not just the single-space shape.
+                let mut j = i;
+                let mut saw_newline = false;
+                while j > 0 {
+                    let p = bytes[j - 1].1;
+                    if p == '\n' {
+                        saw_newline = true;
+                        break;
                     }
-                };
+                    if p.is_whitespace() || "\"'”’)]}".contains(p) {
+                        j -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                let terminator = (j > 0).then(|| bytes[j - 1].1);
+                let sentence_start = saw_newline || j == 0 || terminator.is_some_and(|p| ".!?".contains(p));
                 if !sentence_start {
                     continue;
                 }
                 // `e.g. word`/`i.e. word`: the text before the dot ends an abbreviation.
-                let before = text[..byte].to_lowercase();
-                if before.ends_with("e.g. ") || before.ends_with("i.e. ") {
+                let before = text[..byte].trim_end().to_lowercase();
+                if before.ends_with("e.g.") || before.ends_with("i.e.") {
                     continue;
                 }
-                if i >= 2 && bytes[i - 1].1 == ' ' && bytes[i - 2].1 == '.' {
-                    let word_start = text[..bytes[i - 2].0].rfind(|c: char| !c.is_alphabetic());
-                    let prev_word = word_start.map_or(&text[..bytes[i - 2].0], |s| &text[s + 1..bytes[i - 2].0]);
+                if terminator == Some('.')
+                    && let Some(&(dot_byte, _)) = bytes.get(j - 1)
+                {
+                    let word_start = text[..dot_byte].rfind(|c: char| !c.is_alphabetic());
+                    let prev_word = word_start.map_or(&text[..dot_byte], |s| &text[s + 1..dot_byte]);
                     if ABBREVIATIONS.contains(&prev_word.to_lowercase().as_str()) {
                         continue;
                     }
@@ -824,7 +846,18 @@ mod tests {
             ("an before consonant", "An dog ran.", vec![(DiagnosticKind::Grammar, "An", "A")]),
             ("a university is correct", "A university degree", vec![]),
             ("an hour-ish vowel is fine", "An apple a day", vec![]),
+            ("a uninvited guest takes an", "A uninvited guest arrived.", vec![(DiagnosticKind::Grammar, "A", "An")]),
+            ("an unimaginable feat is correct", "An unimaginable feat.", vec![]),
+            ("a eulogy is correct", "A eulogy was given.", vec![]),
+            ("a european trip is correct", "A European trip.", vec![]),
+            ("a usual day is correct", "A usual day.", vec![]),
+            ("a utility bill is correct", "A utility bill.", vec![]),
+            ("an hour is correct", "An hour passed.", vec![]),
+            ("a honest mistake takes an", "A honest mistake.", vec![(DiagnosticKind::Grammar, "A", "An")]),
             ("sentence capital", "done. now go.", vec![(DiagnosticKind::Grammar, "d", "D"), (DiagnosticKind::Grammar, "n", "N")]),
+            ("sentence capital after two spaces", "done.  now go.", vec![(DiagnosticKind::Grammar, "d", "D"), (DiagnosticKind::Grammar, "n", "N")]),
+            ("sentence capital after a tab", "done.\tnow go.", vec![(DiagnosticKind::Grammar, "d", "D"), (DiagnosticKind::Grammar, "n", "N")]),
+            ("sentence capital after a closing quote", "\"Done.\" now go.", vec![(DiagnosticKind::Grammar, "n", "N")]),
             ("abbreviation is not a sentence", "Use e.g. this one.", vec![]),
             ("clean prose", "The cat sat. A dog ran.", vec![]),
             ("empty unit", "", vec![]),
