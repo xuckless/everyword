@@ -97,12 +97,19 @@ fn md_escape(text: &str) -> String {
             out.push('\n');
         }
         let bytes: Vec<char> = line.chars().collect();
-        // Ordered-list marker `1.` / `1)` at line start: escape the punctuation.
-        let digits: usize = bytes.iter().take_while(|c| c.is_ascii_digit()).count();
-        let ordered_punct = (digits > 0 && digits < bytes.len() && matches!(bytes[digits], '.' | ')'))
-            .then_some(digits);
+        // Line-start structure may hide behind a few leading spaces (` - dash`,
+        // `  1. numbered` still reopen lists), so the marker that counts is the first
+        // non-space char of the line.
+        let first: usize = bytes.iter().take_while(|c| **c == ' ').count();
+        // Ordered-list marker `1.` / `1)` there: escape the punctuation.
+        let digits: usize = bytes[first..].iter().take_while(|c| c.is_ascii_digit()).count();
+        let ordered_punct = (digits > 0 && first + digits < bytes.len() && matches!(bytes[first + digits], '.' | ')'))
+            .then_some(first + digits);
+        // A line of nothing but `=` under text is a setext heading underline.
+        let setext = bytes.len() > first && bytes[first..].iter().all(|c| *c == '=');
         for (i, &c) in bytes.iter().enumerate() {
-            let line_start_escape = (i == 0 && matches!(c, '-' | '+')) || Some(i) == ordered_punct;
+            let line_start_escape = (i == first && (matches!(c, '-' | '+') || (setext && c == '=')))
+                || Some(i) == ordered_punct;
             if line_start_escape || "\\`*_[]<>#|~".contains(c) {
                 out.push('\\');
             }
@@ -695,6 +702,8 @@ mod tests {
         let mut d = Document::new("x", "T", StyleSet::default_presets());
         let _ = d.push_paragraph("quote", "first\nsecond")?;
         let _ = d.push_paragraph("body", "- dash\n1. numbered\nplain 1.5 here")?;
+        let _ = d.push_paragraph("body", "intro\n - indented dash\n  2. indented number")?;
+        let _ = d.push_paragraph("body", "title words\n===")?;
         d.insert_checklist_after(1, vec![crate::ChecklistItem::new("item\n- injected", false)]);
 
         let md = ExportFormat::Markdown.render(&d);
@@ -703,6 +712,9 @@ mod tests {
         assert!(md.contains("\\- dash"), "line-leading dash escaped:\n{md}");
         assert!(md.contains("1\\. numbered"), "ordered marker escaped:\n{md}");
         assert!(md.contains("plain 1.5 here"), "mid-line digits untouched:\n{md}");
+        assert!(md.contains("\\- indented dash"), "indented dash cannot reopen a list:\n{md}");
+        assert!(md.contains("2\\. indented number"), "indented number cannot reopen a list:\n{md}");
+        assert!(md.contains("\\==="), "an all-= line cannot become a setext heading:\n{md}");
         assert!(md.contains("\n    \\- injected"), "checklist newline cannot inject an item:\n{md}");
         Ok(())
     }
