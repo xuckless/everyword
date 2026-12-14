@@ -153,9 +153,15 @@ impl Vault {
 
     /// Saves `doc`, bumping its `saved_revision` to the revision now on disk. A copy whose
     /// revision no longer matches the file's (another instance saved first) fails instead of
-    /// silently overwriting the newer copy.
+    /// silently overwriting the newer copy. A failed save restores the revision, so a transient
+    /// error (disk full, a read-only vault) does not leave this copy looking like a stale one.
     pub fn save_document(&self, doc: &mut Document) -> Result<PathBuf, VaultError> {
-        self.prepare_document(doc)?.commit()
+        let revision_before = doc.saved_revision;
+        let result = self.prepare_document(doc).and_then(PendingDocument::commit);
+        if result.is_err() {
+            doc.saved_revision = revision_before;
+        }
+        result
     }
 
     pub fn prepare_document(&self, doc: &mut Document) -> Result<PendingDocument, VaultError> {
@@ -707,6 +713,40 @@ mod tests {
         copy_b.title = "B loses".into();
         assert!(matches!(vault.save_document(&mut copy_b), Err(VaultError::InvalidDocument(_))));
         assert_eq!(vault.load_document(&doc.id)?.title, "A wins");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_restores_the_revision_instead_of_blocking_later_saves() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        let mut doc = Document::sample_assignment();
+        vault.save_document(&mut doc)?;
+        let saved = doc.saved_revision;
+
+        // Make the documents directory unwritable so staging the next save fails.
+        let documents = dir.path().join("documents");
+        let original = fs::metadata(&documents)?.permissions();
+        let mut closed = original.clone();
+        closed.set_mode(0o500);
+        fs::set_permissions(&documents, closed)?;
+        // Permission bits do not bind for root; skip rather than assert a failure never happens.
+        let binds = fs::write(documents.join(".probe"), b"x").is_err();
+        let _ = fs::remove_file(documents.join(".probe"));
+
+        doc.title = "Could not save".into();
+        let result = vault.save_document(&mut doc);
+        fs::set_permissions(&documents, original)?;
+        if binds {
+            assert!(result.is_err(), "an unwritable vault fails the save");
+            assert_eq!(doc.saved_revision, saved, "a failed save leaves the revision alone");
+        }
+        // Whether the first attempt failed or not, the same copy must save once the vault is
+        // writable again: a bumped revision would be refused as a stale copy forever.
+        vault.save_document(&mut doc)?;
+        assert_eq!(vault.load_document(&doc.id)?.title, "Could not save");
         Ok(())
     }
 
