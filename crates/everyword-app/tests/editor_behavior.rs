@@ -585,6 +585,67 @@ fn recovered_journal_edits_are_saved_on_close(cx: &mut TestAppContext) {
     assert_eq!(saved.title, "Typed just before the crash");
 }
 
+/// Tab inserts four spaces in running text but indents a list item; Shift+Tab outdents, and
+/// Shift+Enter keeps its hard line break inside the paragraph.
+#[parallax::gpui::test]
+fn tab_indents_lists_and_shift_enter_keeps_a_soft_break(cx: &mut TestAppContext) {
+    let mut doc = Document::new("tab", "Tab", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "alpha");
+    let (shell, vcx) = setup_editor(cx, doc);
+    let text = |vcx: &mut VisualTestContext| shell.read_with(vcx, |s, _| s.document().blocks[0].plain_text());
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.set_caret_for_test(DocPos::at(0, 5), window, cx));
+    });
+
+    vcx.simulate_keystrokes("shift-enter");
+    assert_eq!(text(vcx), "alpha\n", "Shift+Enter is a line break inside the block");
+    vcx.simulate_input("x");
+    assert_eq!(text(vcx), "alpha\nx", "typing continues after the soft break");
+    vcx.simulate_keystrokes("tab");
+    assert_eq!(text(vcx), "alpha\nx    ", "Tab inserts spaces in running text");
+
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.set_caret_for_test(DocPos::at(0, 0), window, cx);
+            s.apply_list_kind(ListKind::Bullet, window, cx);
+        });
+    });
+    vcx.simulate_keystrokes("tab");
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.document().effective_list_kind(0), ListKind::Bullet);
+        assert_eq!(s.document().blocks[0].plain_text(), "alpha\nx    ", "Tab indents the list, it does not type spaces");
+        assert!(
+            matches!(&s.document().blocks[0].kind, BlockKind::Paragraph { indent_level: 1, .. }),
+            "one Tab is one indent level"
+        );
+    });
+    vcx.simulate_keystrokes("shift-tab");
+    shell.read_with(vcx, |s, _| {
+        assert!(matches!(&s.document().blocks[0].kind, BlockKind::Paragraph { indent_level: 0, .. }));
+    });
+}
+
+/// Tab in a header/footer cell moves to the next column without leaving the band (the editor's
+/// Tab action owns the key there too, not focus traversal).
+#[parallax::gpui::test]
+fn tab_steps_header_band_cells(cx: &mut TestAppContext) {
+    let mut doc = Document::new("band-tab", "Band Tab", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "body");
+    doc.header_footer.header.left = "Left".to_string();
+    let (shell, vcx) = setup_editor(cx, doc);
+    let hdr_pt = shell.read_with(vcx, |s, _| {
+        let cell = s.doc_layout().pages[0].header_cells[0];
+        point(cell.origin.x + px(4.), cell.origin.y + px(8.))
+    });
+    vcx.simulate_click(hdr_pt, Modifiers::none());
+    vcx.simulate_keystrokes("tab");
+    vcx.simulate_input("Centered");
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.document().header_footer.header.left, "Left");
+        assert_eq!(s.document().header_footer.header.center, "Centered");
+    });
+}
+
 /// Clipboard actions while editing a header/footer cell must target the band (paste) or be inert
 /// (cut/copy) — never act on the stale body selection behind the header.
 #[parallax::gpui::test]

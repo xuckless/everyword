@@ -105,7 +105,9 @@ parallax::gpui::actions!(
         EditorSelectHome,
         EditorSelectEnd,
         EditorDocHome,
-        EditorDocEnd
+        EditorDocEnd,
+        EditorTab,
+        EditorShiftTab
     ]
 );
 
@@ -1457,6 +1459,14 @@ impl EditorShell {
         }
     }
 
+    /// Moves band editing to the next (`forward`) or previous column of the same band.
+    fn band_step(&mut self, page_idx: usize, slot: BandSlot, forward: bool, cx: &mut Context<Self>) {
+        let next_slot = if forward { slot.next_in_band() } else { slot.prev_in_band() };
+        self.edit_target = EditTarget::Band { page_idx, slot: next_slot };
+        self.band_caret = self.band_text(next_slot).len();
+        cx.notify();
+    }
+
     /// The shared typing/IME edit: replaces `range_utf16` of the active text unit (else the marked
     /// composition, else the selection, else the caret) with `new_text` as part of a typing run.
     /// Returns the UTF-8 range `new_text` now occupies; for the body, `sel_head` is left in that unit.
@@ -1860,8 +1870,10 @@ impl EditorShell {
                                 .insert_next_block_after(id)
                                 .map_or(pos, |_| DocPos::at(pos.block_idx + 1, 0));
                         }
+                        // Shift+Enter (and Enter in a code block) is a soft break: a literal
+                        // newline inside the same block, never the paste path's block split.
                         if shift || is_code {
-                            return d.insert_plain_text(pos, "\n");
+                            return d.replace_in_unit(pos, pos.offset..pos.offset, "\n", None);
                         }
                         match d.split_block_at(id, pos.offset) {
                             // An empty list item exits the list in place.
@@ -1884,36 +1896,7 @@ impl EditorShell {
             "escape" if !matches!(self.find, FindState::Closed) => {
                 self.close_find(window, cx);
             }
-            "tab" => {
-                if let Some((rows, cols)) = table_dims {
-                    let total = rows * cols;
-                    if shift {
-                        if cur_cell > 0 {
-                            let prev = cur_cell - 1;
-                            let len = self.document.blocks[cur_idx].cell_text(prev).len();
-                            self.move_cursor_to(DocPos::cell(cur_idx, prev, len), false, None, window, cx);
-                        }
-                    } else if cur_cell + 1 < total {
-                        let next = cur_cell + 1;
-                        let len = self.document.blocks[cur_idx].cell_text(next).len();
-                        self.move_cursor_to(DocPos::cell(cur_idx, next, len), false, None, window, cx);
-                    } else {
-                        // Tab on the final cell appends a new row.
-                        self.mutate_active_table(cx, |t| t.add_row());
-                        self.set_caret(DocPos::cell(cur_idx, total, 0), window, cx);
-                    }
-                } else if shift
-                    || (self.document.effective_list_kind(cur_idx) != ListKind::None && start.offset == 0)
-                {
-                    self.adjust_paragraph_indent(if shift { -1 } else { 1 }, window, cx);
-                } else {
-                    let caret = self.edit(EditGroup::Typing, cx, |d| {
-                        let pos = if start < end { d.delete_doc_range(start, end) } else { start };
-                        d.insert_plain_text(pos, "    ")
-                    });
-                    self.set_caret(caret, window, cx);
-                }
-            }
+            "tab" => self.handle_tab(shift, window, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -1943,17 +1926,7 @@ impl EditorShell {
             }
             "tab" => {
                 cx.stop_propagation();
-                let next_slot = if event.keystroke.modifiers.shift {
-                    slot.prev_in_band()
-                } else {
-                    slot.next_in_band()
-                };
-                self.edit_target = EditTarget::Band {
-                    page_idx,
-                    slot: next_slot,
-                };
-                self.band_caret = self.band_text(next_slot).len();
-                cx.notify();
+                self.band_step(page_idx, slot, !event.keystroke.modifiers.shift, cx);
             }
             "left" => {
                 cx.stop_propagation();
@@ -2057,6 +2030,55 @@ impl EditorShell {
         };
         self.move_cursor_to(target, shift, None, window, cx);
         cx.notify();
+    }
+
+    /// Tab in the editor: step a table cell (adding a row at the end), indent/outdent a list item,
+    /// or insert four spaces in running text. `shift` reverses the step/indent.
+    fn handle_tab(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let EditTarget::Band { page_idx, slot } = self.edit_target {
+            self.band_step(page_idx, slot, !shift, cx);
+            return;
+        }
+        if self.document.blocks.is_empty() {
+            return;
+        }
+        let head = self.sel_head;
+        let cur_idx = head.block_idx.min(self.document.blocks.len() - 1);
+        let cur_cell = head.cell_idx;
+        let (start, end) = self.ordered_selection();
+        let table_dims = match &self.document.blocks[cur_idx].kind {
+            BlockKind::Table(tbl) => Some((tbl.rows, tbl.cols)),
+            _ => None,
+        };
+        if let Some((rows, cols)) = table_dims {
+            let total = rows * cols;
+            if shift {
+                if cur_cell > 0 {
+                    let prev = cur_cell - 1;
+                    let len = self.document.blocks[cur_idx].cell_text(prev).len();
+                    self.move_cursor_to(DocPos::cell(cur_idx, prev, len), false, None, window, cx);
+                }
+            } else if cur_cell + 1 < total {
+                let next = cur_cell + 1;
+                let len = self.document.blocks[cur_idx].cell_text(next).len();
+                self.move_cursor_to(DocPos::cell(cur_idx, next, len), false, None, window, cx);
+            } else {
+                // Tab on the final cell appends a new row.
+                self.mutate_active_table(cx, |t| t.add_row());
+                self.set_caret(DocPos::cell(cur_idx, total, 0), window, cx);
+            }
+        } else if shift
+            || (self.document.effective_list_kind(cur_idx) != ListKind::None && start.offset == 0)
+        {
+            self.adjust_paragraph_indent(if shift { -1 } else { 1 }, window, cx);
+        } else {
+            let caret = self.edit(EditGroup::Typing, cx, |d| {
+                let pos = if start < end { d.delete_doc_range(start, end) } else { start };
+                d.insert_plain_text(pos, "    ")
+            });
+            self.set_caret(caret, window, cx);
+        }
+        self.caret_reveal = CaretReveal::Pending;
     }
 
     // ── Formatting & Style Operations ──────────────────────────────────────────
@@ -4672,6 +4694,8 @@ impl Render for EditorShell {
             .on_action(cx.listener(|this, _: &EditorSelectEnd, window, cx| this.nav_line_edge(true, false, true, window, cx)))
             .on_action(cx.listener(|this, _: &EditorDocHome, window, cx| this.nav_line_edge(false, true, false, window, cx)))
             .on_action(cx.listener(|this, _: &EditorDocEnd, window, cx| this.nav_line_edge(true, true, false, window, cx)))
+            .on_action(cx.listener(|this, _: &EditorTab, window, cx| this.handle_tab(false, window, cx)))
+            .on_action(cx.listener(|this, _: &EditorShiftTab, window, cx| this.handle_tab(true, window, cx)))
             .child(canvas(move |b, _, _| anchors.stage.set(b), |_, _, _, _| {}).absolute().inset_0())
             // The desk: the canvas runs under the bar and the docked panels. The context menu
             // wraps the ScrollView INSIDE the desk div: around the desk itself its wrapper
@@ -5084,6 +5108,10 @@ pub fn launch(cx: &mut App) {
         KeyBinding::new("shift-end", EditorSelectEnd, Some("Editor")),
         KeyBinding::new("ctrl-home", EditorDocHome, Some("Editor")),
         KeyBinding::new("ctrl-end", EditorDocEnd, Some("Editor")),
+        // Deeper than Root's focus-traversal binding: Tab means edit here (indent a list item,
+        // step a table cell, insert spaces), not move focus.
+        KeyBinding::new("tab", EditorTab, Some("Editor")),
+        KeyBinding::new("shift-tab", EditorShiftTab, Some("Editor")),
         KeyBinding::new("cmd-up", EditorDocHome, Some("Editor")),
         KeyBinding::new("cmd-down", EditorDocEnd, Some("Editor")),
         KeyBinding::new("cmd-left", EditorHome, Some("Editor")),
