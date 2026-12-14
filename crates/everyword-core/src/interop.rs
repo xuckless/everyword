@@ -98,6 +98,11 @@ fn zip_store(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
+/// Hard cap on any single decompression (ZIP entry, PDF stream, Snappy block): a hostile
+/// file claiming gigabytes must fail as corrupt input, never allocate its claim. 64 MiB is
+/// far beyond any real document part this editor imports.
+const MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Reads every entry of a ZIP from its central directory (stored and deflated entries).
 fn zip_entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
     let Some(eocd) = bytes.windows(4).rposition(|w| w == b"PK\x05\x06") else {
@@ -110,6 +115,7 @@ fn zip_entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
     };
     let mut at = at as usize;
     let mut out = Vec::new();
+    let mut total_bytes: u64 = 0;
     for _ in 0..count {
         if bytes.get(at..at + 4) != Some(b"PK\x01\x02".as_slice()) {
             break;
@@ -125,32 +131,63 @@ fn zip_entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
             break;
         };
         let name_at = at + 46;
-        let Some(name_bytes) = bytes.get(name_at..name_at + name_len as usize) else { break };
+        let Some(name_end) = name_at.checked_add(name_len as usize) else { break };
+        let Some(name_bytes) = bytes.get(name_at..name_end) else { break };
         let name = String::from_utf8_lossy(name_bytes).into_owned();
-        let data_at = offset as usize + 30 + name_len as usize
-            + u16le(offset as usize + 28).unwrap_or(0) as usize;
-        let raw = bytes.get(data_at..data_at + comp_len as usize).unwrap_or(&[]);
+        // Data follows the *local* header at `offset`, whose name/extra lengths may differ
+        // from the central directory's; every sum is checked so a crafted directory cannot
+        // wrap an offset past the buffer on 32-bit targets.
+        let offset = offset as usize;
+        let data_at = (|| {
+            let (local_name, local_extra) = (u16le(offset + 26)?, u16le(offset + 28)?);
+            offset
+                .checked_add(30)?
+                .checked_add(local_name as usize)?
+                .checked_add(local_extra as usize)
+        })();
+        let raw = data_at
+            .and_then(|start| {
+                let end = start.checked_add(comp_len as usize)?;
+                bytes.get(start..end)
+            })
+            .unwrap_or(&[]);
         let data = match method {
-            0 => raw.to_vec(),
+            0 if (raw.len() as u64) <= MAX_DECODED_BYTES => raw.to_vec(),
             8 => inflate(raw),
             _ => Vec::new(),
         };
+        // Stop once the running total passes the cap: entries may share one compressed blob,
+        // and the count alone does not bound the output.
+        if total_bytes + data.len() as u64 > MAX_DECODED_BYTES * 2 {
+            break;
+        }
+        total_bytes += data.len() as u64;
         out.push((name, data));
-        at = name_at + name_len as usize + extra_len as usize + comment_len as usize;
+        at = name_end + extra_len as usize + comment_len as usize;
     }
     let _ = &mut at;
     out
 }
 
+/// Inflates with a hard output cap: reading through `take` means a decompression bomb stops
+/// at the cap instead of growing to its claimed size. Overflow (or any decode error with no
+/// output) yields empty, which callers already treat as a corrupt/absent part.
 fn inflate(raw: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let _ = ZlibDecoder::new(raw).read_to_end(&mut out);
-    if out.is_empty() {
-        let mut retry = Vec::new();
-        let _ = DeflateDecoder::new(raw).read_to_end(&mut retry);
-        out = retry;
+    fn try_read<R: std::io::Read>(reader: R) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        match reader.take(MAX_DECODED_BYTES + 1).read_to_end(&mut out) {
+            Ok(_) if (out.len() as u64) <= MAX_DECODED_BYTES => Some(out),
+            _ => None,
+        }
     }
-    out
+    // Zlib first (PDF FlateDecode); a failed/empty zlib pass falls through to raw deflate
+    // (ZIP method 8), so a partial zlib decode cannot suppress the correct one.
+    if let Some(out) = try_read(ZlibDecoder::new(raw))
+        && !out.is_empty()
+    {
+        return out;
+    }
+    try_read(DeflateDecoder::new(raw)).unwrap_or_default()
 }
 
 fn zip_read<'a>(entries: &'a [(String, Vec<u8>)], name: &str) -> Option<&'a [u8]> {
@@ -572,7 +609,9 @@ fn pdf_streams(bytes: &[u8]) -> Vec<Vec<u8>> {
     while let Some(rel) = bytes[at..].windows(6).position(|w| w == b"stream") {
         let start = at + rel;
         let data_at = start + 6 + if bytes.get(start + 6) == Some(&b'\r') { 2 } else { 1 };
-        let Some(end_rel) = bytes[data_at..].windows(9).position(|w| w == b"endstream") else {
+        // A file truncated right after `stream` has no data region at all: stop, don't slice.
+        let Some(data) = bytes.get(data_at..) else { break };
+        let Some(end_rel) = data.windows(9).position(|w| w == b"endstream") else {
             break;
         };
         let dict_at = bytes[..start].windows(1).count().saturating_sub(600);
@@ -1778,8 +1817,18 @@ fn snappy_decode(block: &[u8], expected: usize) -> Option<Vec<u8>> {
     if len != expected && expected != 0 {
         // expected is a hint from the frame; trust the block's own length.
     }
-    let mut out: Vec<u8> = Vec::with_capacity(len);
+    // The length preamble is attacker-controlled: never allocate it unchecked (the claim can
+    // be 2^35 from a 6-byte input). Reject past the cap, and reserve fallibly.
+    if len as u64 > MAX_DECODED_BYTES {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve(len).ok()?;
     while i < block.len() {
+        // Copies can expand past the claimed length; stop before the buffer grows unbounded.
+        if out.len() > len {
+            return None;
+        }
         let tag = block[i];
         i += 1;
         match tag & 0x03 {
@@ -1842,7 +1891,8 @@ fn iwa_decompress(data: &[u8]) -> Vec<u8> {
         let chunk_type = data[i];
         let chunk_len = u32::from_le_bytes([data[i + 1], data[i + 2], data[i + 3], 0]) as usize;
         let body_at = i + 4;
-        let Some(body) = data.get(body_at..body_at + chunk_len) else { break };
+        let Some(body_end) = body_at.checked_add(chunk_len) else { break };
+        let Some(body) = data.get(body_at..body_end) else { break };
         match chunk_type {
             0x00 => {
                 framed = true;
@@ -1922,7 +1972,8 @@ fn protobuf_strings(data: &[u8], depth: usize, out: &mut Vec<String>) {
                     break;
                 }
                 let len = len as usize;
-                let Some(payload) = data.get(i..i + len) else { break };
+                let Some(payload_end) = i.checked_add(len) else { break };
+                let Some(payload) = data.get(i..payload_end) else { break };
                 if let Ok(text) = std::str::from_utf8(payload)
                     && text.chars().count() >= 2
                     && text.chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).count() * 10
@@ -2245,5 +2296,18 @@ mod tests {
         // Recompute: tag byte = (offset_high<<5) | ((copy_len-4)<<2) | 1
         block[5] = ((6 - 4) as u8) << 2 | 1;
         assert_eq!(snappy_decode(&block, 0).as_deref(), Some(b"abcabcabc".as_slice()));
+    }
+
+    #[test]
+    fn hostile_lengths_fail_as_corrupt_not_abort() {
+        // Snappy preamble claiming 2^35 bytes from a 6-byte block: rejected, never allocated.
+        assert_eq!(snappy_decode(&[0xFF, 0xFF, 0xFF, 0xFF, 0x7F], 0), None);
+        // A PDF truncated immediately after the `stream` keyword has no data region.
+        assert!(pdf_streams(b"%PDF-1.4\nstream").is_empty());
+        assert!(pdf_streams(b"%PDF-1.4\nstream\r").is_empty());
+        // A framed IWA chunk whose protobuf length varint is u64::MAX: no overflow wrap.
+        let mut framed = vec![0x01u8, 0x10, 0x00, 0x00]; // type 1, chunk len 16
+        framed.extend_from_slice(&[0xFF; 16]);
+        let _ = extract_pages_text(&framed); // any Result is fine; a panic/abort is not
     }
 }
