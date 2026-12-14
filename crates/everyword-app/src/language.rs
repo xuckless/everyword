@@ -77,9 +77,10 @@ pub enum AppGrammarEngine {
     /// linked this adapter honestly returns no diagnostics (the rule engine is the
     /// fallback the user can pick in the same menu).
     Native,
-    /// Lazy `ort` session over the grammar pack; created on first check once the
-    /// runtime is linked. `pack_ready` is the vault file's presence.
-    Onnx { pack_ready: bool },
+    /// Lazy `ort` session over the grammar pack; `None` until the pack is
+    /// installed and loaded, in which case this backend checks nothing (the
+    /// picker note says why; the user can fall back to Built-in rules).
+    Onnx { engine: Option<std::sync::Arc<crate::ai::GecOnnx>>, user_words: Vec<String> },
 }
 
 impl GrammarEngine for AppGrammarEngine {
@@ -95,8 +96,8 @@ impl GrammarEngine for AppGrammarEngine {
         match self {
             Self::Rules(engine) => engine.check_document(doc),
             Self::Native => native_check_document(doc),
-            // No runtime linked yet: a ready pack alone cannot produce corrections.
-            Self::Onnx { .. } => Vec::new(),
+            Self::Onnx { engine: Some(engine), user_words } => engine.check_document(doc, user_words),
+            Self::Onnx { engine: None, .. } => Vec::new(),
         }
     }
 }
@@ -261,13 +262,35 @@ impl crate::EditorShell {
             }
             GrammarBackend::Native => AppGrammarEngine::Native,
             GrammarBackend::Onnx => AppGrammarEngine::Onnx {
-                pack_ready: matches!(
-                    self.model_packs[pack_index(ModelPackId::Grammar)],
-                    ModelPackState::Ready
-                ),
+                engine: self.ensure_gec(),
+                user_words: self.user_words.clone(),
             },
         };
         self.diagnostics = engine.check_document(&self.document).into();
+    }
+
+    /// The grammar-pack session, loaded on first use once the pack is installed.
+    /// A load failure is remembered (and surfaced when the backend is picked)
+    /// instead of retrying a broken session on every keystroke.
+    fn ensure_gec(&mut self) -> Option<std::sync::Arc<crate::ai::GecOnnx>> {
+        if let Some(engine) = &self.gec {
+            return Some(engine.clone());
+        }
+        if self.gec_error.is_some() || !matches!(self.model_packs[pack_index(ModelPackId::Grammar)], ModelPackState::Ready) {
+            return None;
+        }
+        let dir = self.vault.as_ref().map(|vault| vault.model_pack_dir(ModelPackId::Grammar))?;
+        match crate::ai::GecOnnx::load(&dir) {
+            Ok(engine) => {
+                let engine = std::sync::Arc::new(engine);
+                self.gec = Some(engine.clone());
+                Some(engine)
+            }
+            Err(reason) => {
+                self.gec_error = Some(reason);
+                None
+            }
+        }
     }
 
     pub(crate) fn set_grammar_backend(
@@ -276,16 +299,19 @@ impl crate::EditorShell {
         cx: &mut parallax::gpui::Context<Self>,
     ) {
         self.grammar_backend = backend;
-        if matches!(backend, GrammarBackend::Onnx)
-            && !matches!(
+        if matches!(backend, GrammarBackend::Onnx) {
+            let _ = self.ensure_gec();
+            if let Some(reason) = &self.gec_error {
+                self.note(format!("The grammar pack could not start: {reason}"), cx);
+            } else if !matches!(
                 self.model_packs[pack_index(ModelPackId::Grammar)],
                 ModelPackState::Ready
-            )
-        {
-            self.note(
-                "The grammar pack is not installed yet — Built-in rules keep checking meanwhile",
-                cx,
-            );
+            ) {
+                self.note(
+                    "The grammar pack is not installed yet — Built-in rules keep checking meanwhile",
+                    cx,
+                );
+            }
         }
         self.refresh_diagnostics();
         cx.notify();
@@ -383,7 +409,7 @@ impl crate::EditorShell {
         self.note(format!("Downloading {} ({} MB)…", spec.label, spec.size_mb), cx);
         let (tx, rx) = std::sync::mpsc::channel::<crate::ai::DownloadMsg>();
         std::thread::spawn(move || crate::ai::download_pack(spec, &dir, &tx));
-        let mut rx = rx;
+        let rx = rx;
         self.pack_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let timer = cx.background_executor().timer(std::time::Duration::from_millis(200));
@@ -414,6 +440,8 @@ impl crate::EditorShell {
                     this.model_packs[ix] = transition_model_pack(std::mem::take(&mut this.model_packs[ix]), event);
                     match &finished {
                         Some(Ok(())) => {
+                            this.gec = None;
+                            this.gec_error = None;
                             this.refresh_diagnostics();
                             this.note(format!("{} installed", everyword_core::model_pack_spec(id).label), cx);
                         }
@@ -560,8 +588,8 @@ mod tests {
         let rules = AppGrammarEngine::Rules(RuleGrammarEngine::default());
         assert_eq!(rules.kind(), EngineKind::Rules);
         assert_eq!(rules.check_document(&doc).len(), 1, "the rule engine flags the misspelling");
-        for engine in [AppGrammarEngine::Native, AppGrammarEngine::Onnx { pack_ready: true }, AppGrammarEngine::Onnx { pack_ready: false }] {
-            assert!(engine.check_document(&doc).is_empty(), "{:?} is not linked yet", engine.kind());
+        for engine in [AppGrammarEngine::Native, AppGrammarEngine::Onnx { engine: None, user_words: Vec::new() }] {
+            assert!(engine.check_document(&doc).is_empty(), "{:?} checks nothing until its engine/pack is linked", engine.kind());
         }
     }
 

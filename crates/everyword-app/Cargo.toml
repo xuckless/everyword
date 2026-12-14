@@ -20,9 +20,11 @@ parallax.workspace = true
 parallax-system = "0.9"
 parallax-style = "0.9"
 uuid = { version = "1", features = ["v4", "js"] }
+serde_json.workspace = true
 
 [target.'cfg(not(any(target_os = "android", target_family = "wasm")))'.dependencies]
 env_logger = "0.11"
+ort = "2.0.0-rc.15"
 sha2 = "0.10"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 

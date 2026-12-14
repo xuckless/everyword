@@ -425,6 +425,11 @@ pub struct EditorShell {
     /// A pack download's poll loop, while one runs (replacing it cancels the loop;
     /// the download thread itself finishes or is abandoned with the window).
     pack_task: Option<parallax::gpui::Task<()>>,
+    /// The loaded grammar-pack session, created lazily the first time the Local
+    /// model backend actually checks with a ready pack.
+    gec: Option<std::sync::Arc<crate::ai::GecOnnx>>,
+    /// Why the grammar pack failed to load, shown once when the backend is picked.
+    gec_error: Option<String>,
     /// What the inspector widgets last showed; see [`EditorShell::sync_inspector_widgets`].
     inspector_synced: Option<InspectorInputs>,
     pub(crate) find_options: FindOptions,
@@ -1139,6 +1144,8 @@ impl EditorShell {
             tts: crate::language::OsTts::default(),
             stt: crate::language::OsStt::default(),
             pack_task: None,
+            gec: None,
+            gec_error: None,
             inspector_synced: None,
             find_options: FindOptions::default(),
             find_query: String::new(),
