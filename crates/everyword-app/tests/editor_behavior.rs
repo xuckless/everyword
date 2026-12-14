@@ -784,6 +784,12 @@ fn snapshot_click_burst_writes_one_version(cx: &mut TestAppContext) {
 #[parallax::gpui::test]
 fn figure_button_burst_keeps_one_staged_sheet(cx: &mut TestAppContext) {
     let (shell, vcx) = setup_editor(cx, showcase_document());
+    let figures = |vcx: &mut VisualTestContext| {
+        shell.read_with(vcx, |s, _| {
+            s.document().blocks.iter().filter(|b| matches!(b.kind, BlockKind::Image(_))).count()
+        })
+    };
+    let figures_before = figures(vcx);
     vcx.update(|window, cx| {
         shell.update(cx, |s, cx| {
             s.open_image_staging_for_test(ImageVisualKind::CircuitSchematic, window, cx);
@@ -807,6 +813,16 @@ fn figure_button_burst_keeps_one_staged_sheet(cx: &mut TestAppContext) {
         assert!(matches!(s.image_staging(), ImageStagingState::Staging { .. }), "the sheet stays open");
     });
     assert_eq!(staged_width(vcx), fitted, "the adjusted size is untouched");
+
+    // Mashing Place while the figure flies places it once; the closed sheet ignores the rest.
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            for _ in 0..10 {
+                s.commit_staged_image(window, cx);
+            }
+        });
+    });
+    assert_eq!(figures(vcx), figures_before + 1, "one staged figure places once");
 }
 
 /// A mashed "New style from this one" creates one custom style; after the cooldown it can create
