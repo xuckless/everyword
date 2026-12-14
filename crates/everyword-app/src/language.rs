@@ -625,9 +625,9 @@ impl GrammarEngine for AppGrammarEngine {
 /// this returns nothing rather than borrowing another engine's answers.
 fn native_check_document(_doc: &Document) -> Vec<TextDiagnostic> {
     #[cfg(target_os = "macos")]
-    return macos_native::check_document(doc);
+    return macos_native::check_document(_doc);
     #[cfg(target_os = "windows")]
-    return windows_native::check_document(doc);
+    return windows_native::check_document(_doc);
     #[allow(unreachable_code)]
     Vec::new()
 }
