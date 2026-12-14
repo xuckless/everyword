@@ -63,3 +63,28 @@ A strictly-typed, local-first document editor built with Rust and `xuckless/para
 - [x] Best-effort **Web** target via `cargo parallax run web`: the app compiles for `wasm32-unknown-unknown` with embedded fonts; the web has no filesystem, so documents live for the session (export to download) instead of a vault.
 - [x] Plugin API revisited (2026-12): **deferred by decision** — in-house typed blocks (code, checklist, math, image) keep proving the core pattern; a formal plugin API stays out until that architecture is stable for a release cycle.
 - [x] **Writing assistance, native-first (2026-12), completed end to end:** spell/grammar diagnostics as pure core data (`TextDiagnostic`, `DiagnosticKind`) with inline squiggles on the canvas (red spelling, blue grammar) and one-click fixes + "learn word" in Format ▸ More ▸ Writing. Engines are selected per platform from a declarative matrix (`NATIVE_SUPPORT` in `everyword-core::language`): macOS/Windows default to the OS checker, Linux/web to the 0 MB built-in rule engine (common misspellings, repeated words, `a`/`an`, sentence capitals — unknown words are never flagged), and any platform can switch to a downloadable ONNX pack. `GrammarEngine`/`TtsEngine`/`SttEngine` traits live in core; the app shells (`crates/everyword-app/src/language.rs` routing, `src/ai.rs` model IO) implement every row: Linux read-aloud via speech-dispatcher/espeak, the Web Speech API in the browser, macOS `NSSpellChecker`/`AVSpeechSynthesizer`/`SFSpeechRecognizer` and Windows COM `ISpellChecker`/`SpeechSynthesizer`/`SpeechRecognizer` (both cross-compile clean — `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` — runtime on real Mac/Windows hardware is the one remaining manual check), and all three ONNX packs live behind lazy `ort` sessions: GECToR grammar correction (iterative tagging, word-aligned suggestions), Phonon neural voice (flow+Mimi streaming to WAV, played by the OS player), and Moonshine offline dictation (OS recorder → transcription inserted at the caret). Packs (grammar ~125 MB, voice ~62 MB, dictation ~160 MB) download from Hugging Face into the vault's `models/` area behind the `ModelPackState` lifecycle, each file size- and SHA-256-verified against the core catalogue before it lands; speech runs on one `SpeechState` machine with the speaking range highlighted on the page. The dependency rule bends for exactly this: `ort`/`ureq`/`sha2` (desktop) plus `objc2`/`windows` bindings are the shell's AI surface, nowhere in core.
+
+## Phase 6 — Pages & Docs Parity, PDF Editing & v1.0 Shipping
+
+### Review & Editing Workflow
+- [ ] **Comments** (margin annotations anchored to typed block/span ranges, resolve/reopen, `.docx` comment round-trip).
+- [ ] **Track Changes / Suggesting mode** (insert/delete/format revisions with accept/reject per change or all, `.docx` revision round-trip).
+
+### Long-Form & Publishing Depth
+- [ ] **Footnotes & endnotes** (auto-numbered inline markers, bottom-of-page footnote area / end-of-document endnotes, DOCX/HTML/PDF export).
+- [ ] **Section breaks** (different first-page header/footer, mixing portrait & landscape pages, multi-column body sections).
+- [ ] **Real math typesetting** (rendered TeX/LaTeX equations instead of centered plain text).
+- [ ] **Table depth** (merged/split cells, draggable column widths, cell shading/borders, multi-page table splits with repeating header rows).
+
+### Everyday Muscle Memory & Native AI
+- [ ] **Native printing** (`Ctrl/Cmd+P` directly to the OS print dialog).
+- [ ] **Horizontal ruler** (draggable margins, first-line/hanging indents, tab stops).
+- [ ] **PDF → Editing Mode**:
+  - Upgraded digital PDF parser (`ToUnicode` CMaps, font size/weight/italic spans, column/table layout grouping, embedded image extraction).
+  - Native-first + compact ONNX OCR fallback (`OcrEngine` trait + `ModelPackId::Ocr`: macOS Vision `VNRecognizeTextRequest`, Windows `Windows.Media.Ocr.OcrEngine`, Linux/fallback PP-OCRv5 mobile ONNX ~20–30 MB; optional heavy layout VLM pack for scanned tables/math).
+- [ ] **Apple Writing Tools** (macOS 15.2+): attach `NSWritingToolsCoordinator` + `NSWritingToolsCoordinatorDelegate` (already available in `objc2-app-kit 0.3.2`) to the window's `NSView` for native Proofread, Rewrite, Tone, Summarize, Key Points, List, Table, and Compose over the GPUI canvas (plus optional `FoundationModels` Swift/C bridge on macOS 26+).
+- [ ] **Windows AI writing tools** (Copilot+ PCs): capability-probed headless `Microsoft.Windows.AI.Text` (`TextRewriter`, `TextSummarizer`, `TextToTableConverter`, `LanguageModel` / Phi Silica via Windows App SDK + `windows-bindgen`), surfaced in `everyword`'s own selection bar / Inspector with graceful fallback to built-in rules / ONNX grammar pack on non-NPU PCs.
+
+### Scale & Shipping (v1.0)
+- [ ] **Asset storage & schema durability**: move embedded image bytes out of monolithic `.ewd.json` into content-addressed vault blobs (for 100+ page image-heavy docs) and add explicit `.ewd.json` schema versioning & migrations.
+- [ ] **Distribution & verification**: GitHub Actions CI (`clippy` + `test`), `README.md`, `LICENSE`, signed desktop installers, and real-hardware macOS/Windows smoke tests (including native speech/spell/Writing Tools).

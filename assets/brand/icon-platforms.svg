@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Cross-platform">
+  <rect width="64" height="64" rx="14" fill="#14082D"/>
+  <rect x="10" y="16" width="32" height="22" rx="4" fill="#24134D" stroke="#BCADFF" stroke-width="2"/>
+  <line x1="20" y1="44" x2="32" y2="44" stroke="#9C85FC" stroke-width="2.5" stroke-linecap="round"/>
+  <rect x="38" y="24" width="16" height="26" rx="4" fill="#24134D" stroke="#2CCCEB" stroke-width="2"/>
+  <circle cx="46" cy="45" r="1.5" fill="#5ED6A2"/>
+</svg>

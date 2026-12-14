@@ -2,5 +2,16 @@
 name = "everyword"
 id = "io.github.xuckless.everyword"
 
+[app.icon]
+file = "../../assets/brand/app-icon-bg.svg"
+foreground = "../../assets/brand/app-icon-fg.svg"
+foreground_scale = 0.65
+color = "#24134D"
+
+[app.splash]
+file = "../../assets/brand/mark.svg"
+color = "#0B0C0F"
+base_size = [128, 128]
+
 [web]
 title = "everyword"

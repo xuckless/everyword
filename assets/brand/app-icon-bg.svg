@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="512" height="512" role="img" aria-label="everyword app icon background">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2A1759"/>
+      <stop offset="0.55" stop-color="#24134D"/>
+      <stop offset="1" stop-color="#14082D"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="72%" cy="50%" r="48%">
+      <stop offset="0" stop-color="#2CCCEB" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#2CCCEB" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="108" height="108" fill="url(#bg)"/>
+  <rect width="108" height="108" fill="url(#glow)"/>
+</svg>

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Writing AI">
+  <rect width="64" height="64" rx="14" fill="#14082D"/>
+  <path d="M16 26 H44" stroke="#BCADFF" stroke-width="3" stroke-linecap="round"/>
+  <path d="M16 36 H34" stroke="#9C85FC" stroke-width="3" stroke-linecap="round"/>
+  <path d="M16 42 q4 -3 8 0 t8 0 t8 0" fill="none" stroke="#2CCCEB" stroke-width="2.4" stroke-linecap="round"/>
+  <path d="M46 14 L48 20 L54 22 L48 24 L46 30 L44 24 L38 22 L44 20 Z" fill="#5ED6A2"/>
+</svg>
