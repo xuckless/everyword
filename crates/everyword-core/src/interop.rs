@@ -4,7 +4,7 @@
 //! `.pages` bundles. Everything here is pure bytes-in/bytes-out: no filesystem, no network.
 //!
 //! Honest limits, by format: PDF text uses the built-in Type1 fonts (WinAnsi; characters
-//! outside Latin-1 degrade to `?`), and PDF import reads text-showing operators only — real
+//! outside WinAnsi degrade to `?`), and PDF import reads text-showing operators only — real
 //! files arrive as structured paragraphs via a heading heuristic, never layout-perfect.
 //! `.pages` extraction recovers text strings from the IWA protobuf streams; styles, headers
 //! and media are not reconstructed (that format is undocumented and version-shifting).
@@ -318,6 +318,29 @@ fn push_obj(objects: &mut Vec<Vec<u8>>, body: Vec<u8>) -> usize {
     objects.len()
 }
 
+/// WinAnsi bytes 0x80..=0x9F: the punctuation block where WinAnsi and Latin-1 disagree
+/// (Latin-1 has C1 controls there; WinAnsi has €, curly quotes, dashes…). `None` is a byte
+/// WinAnsi leaves undefined. One table drives both directions: export escapes these chars
+/// as octal bytes, import maps the bytes back instead of emitting control characters.
+const WINANSI_HIGH: [Option<char>; 32] = [
+    Some('€'), None, Some('‚'), Some('ƒ'), Some('„'), Some('…'), Some('†'), Some('‡'),
+    Some('ˆ'), Some('‰'), Some('Š'), Some('‹'), Some('Œ'), None, Some('Ž'), None,
+    None, Some('‘'), Some('’'), Some('“'), Some('”'), Some('•'), Some('–'), Some('—'),
+    Some('˜'), Some('™'), Some('š'), Some('›'), Some('œ'), None, Some('ž'), Some('Ÿ'),
+];
+
+fn winansi_byte(c: char) -> Option<u8> {
+    // ASCII + Latin-1 supplement agree in WinAnsi and Latin-1; only the 0x80..=0x9F block
+    // needs the table.
+    if (c as u32) <= 0xFF && !(0x80..=0x9F).contains(&(c as u32)) {
+        return Some(c as u8);
+    }
+    WINANSI_HIGH
+        .iter()
+        .position(|&mapped| mapped == Some(c))
+        .map(|i| 0x80 + i as u8)
+}
+
 fn pdf_escape(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
@@ -327,8 +350,10 @@ fn pdf_escape(text: &str) -> String {
             ')' => out.push_str("\\)"),
             '\n' | '\r' => out.push(' '),
             c if (32..=126).contains(&(c as u32)) => out.push(c),
-            c if (c as u32) <= 0xFF => out.push_str(&format!("\\{:03o}", c as u32)),
-            _ => out.push('?'),
+            c => match winansi_byte(c) {
+                Some(byte) => out.push_str(&format!("\\{:03o}", byte)),
+                None => out.push('?'),
+            },
         }
     }
     out
@@ -651,7 +676,12 @@ fn pdf_text_bytes(raw: &[u8]) -> String {
         let units: Vec<u16> = raw[2..].chunks(2).filter(|c| c.len() == 2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
         return String::from_utf16_lossy(&units);
     }
-    raw.iter().map(|&b| b as char).collect()
+    raw.iter()
+        .map(|&b| match b {
+            0x80..=0x9F => WINANSI_HIGH[(b - 0x80) as usize].unwrap_or(b as char),
+            _ => b as char,
+        })
+        .collect()
 }
 
 /// Text lines of one content stream: `Tj`/`TJ` shows append to the current line,
@@ -2008,6 +2038,19 @@ mod tests {
         for needle in ["Spec Report", "plain bold text", "fn a() {}"] {
             assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pdf_winansi_punctuation_survives_both_directions() -> Result<(), crate::CoreError> {
+        // WinAnsi-only punctuation (€, curly quotes, dashes…) must round-trip, and raw
+        // 0x80..=0x9F bytes in a foreign PDF must decode to it, not to C1 controls.
+        let mut doc = rich_doc()?;
+        doc.push_paragraph("body", "“quoted” — it’s €5…")?;
+        let back = import_pdf(&export_pdf(&doc), "imp")?;
+        let text = back.blocks.iter().map(|b| b.plain_text()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("“quoted” — it’s €5…"), "missing WinAnsi text in:\n{text}");
+        assert!(!text.chars().any(|c| ('\u{80}'..='\u{9f}').contains(&c)), "C1 control leaked into:\n{text:?}");
         Ok(())
     }
 
