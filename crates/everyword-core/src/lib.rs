@@ -7,6 +7,7 @@ pub mod export;
 pub mod history;
 pub mod image;
 pub mod interop;
+pub mod language;
 pub mod search;
 pub mod style;
 pub mod syntax;
@@ -21,6 +22,12 @@ pub use editing::{DeleteUnit, next_char_boundary, prev_char_boundary};
 pub use export::ExportFormat;
 pub use history::{EditGroup, EditHistory};
 pub use interop::{export_docx, export_pdf, extract_pages_text, import_docx, import_html, import_pages, import_pdf};
+pub use language::{
+    Capability, DiagnosticKind, EngineKind, LanguageError, ModelPackEvent, ModelPackId, ModelPackSpec,
+    ModelPackState, MODEL_PACKS, NativeSupport, NATIVE_SUPPORT, Platform, RuleGrammarEngine, SpeechEvent,
+    SpeechState, TextDiagnostic, GrammarEngine, SttEngine, TtsEngine, apply_diagnostic, model_pack_spec,
+    native_support, transition_model_pack, transition_speech,
+};
 pub use image::{
     FitOutcome, ImageCrop, ImageDimensions, ImageStagingEvent, ImageStagingState, ImageVisualKind,
     SpaceBudget, check_image_fit, sniff_image, transition_image_staging,
