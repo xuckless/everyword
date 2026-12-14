@@ -410,10 +410,12 @@ impl DocumentLayout {
         };
         let bottom = page.body_bounds.origin.y + page.body_bounds.size.height;
         let used_bottom = row.row_bounds.origin.y + row.row_bounds.size.height;
-        let rem_px = (bottom - used_bottom).max(px(40.));
+        // Report the space there is: an invented minimum would let the fit check say
+        // "Fits" for a figure the page cannot hold (the staging sheet's whole promise).
+        let rem_px = (bottom - used_bottom).max(px(0.));
         everyword_core::SpaceBudget {
             available_width_pt,
-            remaining_height_pt: (rem_px.as_f32() / scale).max(40.0),
+            remaining_height_pt: (rem_px.as_f32() / scale).max(0.0),
         }
     }
 
@@ -2943,4 +2945,49 @@ pub fn word_range_at(text: &str, offset: usize) -> Range<usize> {
         .map(|(i, c)| clamped + i + c.len_utf8())
         .unwrap_or(clamped);
     start..end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // remaining_page_space_pt is the budget the image fit check trusts: it must report
+    // the space actually left on the caret's page, never an invented minimum.
+    #[test]
+    fn remaining_space_is_the_space_there_is() {
+        let doc = everyword_core::Document::new(
+            "t",
+            "T",
+            everyword_core::StyleSet::default_presets(),
+        );
+        let zero_rect = Bounds::new(point(px(0.), px(0.)), size(px(0.), px(0.)));
+        for (name, row_y, row_h, expected_pt) in [
+            ("five points left", 90.0_f32, 5.0_f32, 5.0_f32),
+            ("past the bottom", 95.0, 20.0, 0.0),
+        ] {
+            let layout = DocumentLayout {
+                scale: 1.0,
+                pages: vec![PageVisual {
+                    page_idx: 0,
+                    sheet_bounds: zero_rect,
+                    body_bounds: Bounds::new(point(px(0.), px(0.)), size(px(400.), px(100.))),
+                    header_cells: [zero_rect; 3],
+                    footer_cells: [zero_rect; 3],
+                }],
+                rows: vec![VisualRow {
+                    block_idx: 0,
+                    page_idx: 0,
+                    row_bounds: Bounds::new(point(px(0.), px(row_y)), size(px(400.), px(row_h))),
+                    line_height: px(row_h),
+                    doc_start: DocPos::at(0, 0),
+                    doc_end: DocPos::at(0, 10),
+                    is_soft_wrapped: false,
+                    kind: VisualRowKind::Divider { y_mid: px(row_y), x_start: px(0.), width: px(400.) },
+                }],
+                ..DocumentLayout::default()
+            };
+            let budget = layout.remaining_page_space_pt(DocPos::at(0, 5), &doc);
+            assert_eq!(budget.remaining_height_pt, expected_pt, "case: {name}");
+        }
+    }
 }
