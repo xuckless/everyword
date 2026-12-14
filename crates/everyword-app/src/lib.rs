@@ -3,6 +3,7 @@
 //! for what comes and goes (page counter, selection bar, figure sheet, find bar), and the design's
 //! widget vocabulary (`ui.rs`) for every control.
 
+pub mod ai;
 pub mod editor;
 mod find;
 pub mod language;
@@ -421,6 +422,9 @@ pub struct EditorShell {
     pub(crate) user_words: Vec<String>,
     tts: crate::language::OsTts,
     stt: crate::language::OsStt,
+    /// A pack download's poll loop, while one runs (replacing it cancels the loop;
+    /// the download thread itself finishes or is abandoned with the window).
+    pack_task: Option<parallax::gpui::Task<()>>,
     /// What the inspector widgets last showed; see [`EditorShell::sync_inspector_widgets`].
     inspector_synced: Option<InspectorInputs>,
     pub(crate) find_options: FindOptions,
@@ -1134,6 +1138,7 @@ impl EditorShell {
             user_words: initial_user_words,
             tts: crate::language::OsTts::default(),
             stt: crate::language::OsStt::default(),
+            pack_task: None,
             inspector_synced: None,
             find_options: FindOptions::default(),
             find_query: String::new(),

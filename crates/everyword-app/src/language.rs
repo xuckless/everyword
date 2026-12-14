@@ -337,68 +337,96 @@ impl crate::EditorShell {
         self.note(format!("“{word}” added to your dictionary"), cx);
     }
 
-    /// Installs (or starts installing) one ONNX pack. There is no bundled fetcher and
-    /// no model URL is invented: the pack folder is created and the lifecycle lands in
-    /// `Failed` with the exact destination, ready for a real download to fill.
+    /// Installs one ONNX pack: creates its vault folder, then downloads every
+    /// catalogue file from the pack's Hugging Face repo on a background thread
+    /// (verified size + SHA-256 before a file lands). Progress and completion
+    /// drive the one `ModelPackState` machine through a poll loop, so the
+    /// inspector button reads Downloading → Installed/Retry with no extra state.
     pub(crate) fn install_model_pack(
         &mut self,
         id: ModelPackId,
         cx: &mut parallax::gpui::Context<Self>,
     ) {
+        use everyword_core::{ModelPackEvent, transition_model_pack};
         let ix = pack_index(id);
         let Some(vault) = self.vault.clone() else {
-            self.model_packs[ix] = everyword_core::transition_model_pack(
+            self.model_packs[ix] = transition_model_pack(
                 std::mem::take(&mut self.model_packs[ix]),
-                everyword_core::ModelPackEvent::MarkedUnavailable {
+                ModelPackEvent::MarkedUnavailable {
                     reason: "No local storage in this build".to_string(),
                 },
             );
-            self.note(
-                "Model packs need a local vault, which this build does not have",
-                cx,
-            );
+            self.note("Model packs need a local vault, which this build does not have", cx);
             cx.notify();
             return;
         };
-        let spec = everyword_core::model_pack_spec(id);
-        let started = everyword_core::transition_model_pack(
-            std::mem::take(&mut self.model_packs[ix]),
-            everyword_core::ModelPackEvent::DownloadStarted,
-        );
-        let result = vault
-            .ensure_model_pack_dir(id)
-            .map(|dir| dir.join(spec.file_name()));
-        self.model_packs[ix] = match result {
-            Ok(destination) => {
-                let reason = format!(
-                    "Place {} ({} MB) in {}",
-                    spec.file_name(),
-                    spec.size_mb,
-                    destination.display()
-                );
-                self.note(
-                    format!(
-                        "Save the {} pack file to {}",
-                        spec.label,
-                        destination.display()
-                    ),
-                    cx,
-                );
-                everyword_core::transition_model_pack(
-                    started,
-                    everyword_core::ModelPackEvent::DownloadFailed { reason },
-                )
-            }
+        if matches!(self.model_packs[ix], ModelPackState::Ready) || matches!(self.model_packs[ix], ModelPackState::Downloading { .. }) {
+            return;
+        }
+        let dir = match vault.ensure_model_pack_dir(id) {
+            Ok(dir) => dir,
             Err(error) => {
+                self.model_packs[ix] = transition_model_pack(
+                    std::mem::take(&mut self.model_packs[ix]),
+                    ModelPackEvent::DownloadFailed { reason: error.to_string() },
+                );
                 self.note(format!("Could not create the model folder: {error}"), cx);
-                everyword_core::transition_model_pack(
-                    started,
-                    everyword_core::ModelPackEvent::DownloadFailed {
-                        reason: error.to_string(),
-                    },
-                )
+                cx.notify();
+                return;
             }
         };
+        self.model_packs[ix] = transition_model_pack(
+            std::mem::take(&mut self.model_packs[ix]),
+            ModelPackEvent::DownloadStarted,
+        );
+        let spec = everyword_core::model_pack_spec(id);
+        self.note(format!("Downloading {} ({} MB)…", spec.label, spec.size_mb), cx);
+        let (tx, rx) = std::sync::mpsc::channel::<crate::ai::DownloadMsg>();
+        std::thread::spawn(move || crate::ai::download_pack(spec, &dir, &tx));
+        let mut rx = rx;
+        self.pack_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let timer = cx.background_executor().timer(std::time::Duration::from_millis(200));
+                timer.await;
+                let mut pct: Option<u8> = None;
+                let mut finished: Option<Result<(), String>> = None;
+                loop {
+                    match rx.try_recv() {
+                        Ok(crate::ai::DownloadMsg::Progress(p)) => pct = Some(p),
+                        Ok(crate::ai::DownloadMsg::Done(result)) => finished = Some(result),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            finished = Some(Err("download stopped unexpectedly".to_string()));
+                            break;
+                        }
+                    }
+                }
+                if pct.is_none() && finished.is_none() {
+                    continue;
+                }
+                let done = finished.is_some();
+                let _ = this.update(cx, |this, cx| {
+                    let event = match &finished {
+                        Some(Ok(())) => ModelPackEvent::DownloadSucceeded,
+                        Some(Err(reason)) => ModelPackEvent::DownloadFailed { reason: reason.clone() },
+                        None => ModelPackEvent::Progress(pct.unwrap_or(0)),
+                    };
+                    this.model_packs[ix] = transition_model_pack(std::mem::take(&mut this.model_packs[ix]), event);
+                    match &finished {
+                        Some(Ok(())) => {
+                            this.refresh_diagnostics();
+                            this.note(format!("{} installed", everyword_core::model_pack_spec(id).label), cx);
+                        }
+                        Some(Err(reason)) => this.note(format!("Download failed: {reason}"), cx),
+                        None => {}
+                    }
+                    cx.notify();
+                });
+                if done {
+                    break;
+                }
+            }
+        }));
         cx.notify();
     }
 
