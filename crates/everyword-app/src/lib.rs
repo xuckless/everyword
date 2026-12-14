@@ -5,6 +5,7 @@
 
 pub mod editor;
 mod find;
+pub mod language;
 mod icons;
 mod inspector;
 mod menus;
