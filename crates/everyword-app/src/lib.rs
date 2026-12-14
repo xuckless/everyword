@@ -418,6 +418,8 @@ pub struct EditorShell {
     save_retry_pending: bool,
     /// The last snapshot save, so a burst of clicks writes one version instead of ten.
     last_snapshot: Option<std::time::Instant>,
+    /// The last custom style created, so a mashed button does not litter ten styles.
+    last_style_created: Option<std::time::Instant>,
     pub(crate) saved_style_sets: Vec<String>,
     pub(crate) status_note: Option<String>,
     /// The timer that clears the transient HUD note (a newer note replaces it).
@@ -1063,6 +1065,7 @@ impl EditorShell {
             last_journal: None,
             save_retry_pending: false,
             last_snapshot: None,
+            last_style_created: None,
             saved_style_sets,
             status_note: None,
             status_note_task: None,
@@ -2341,6 +2344,11 @@ impl EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let now = cx.background_executor().now();
+        if self.last_style_created.is_some_and(|at| now.duration_since(at) < Duration::from_millis(700)) {
+            return;
+        }
+        self.last_style_created = Some(now);
         let base = self.selected_style.clone();
         let next_num = self.document.styles.iter().filter(|s| !s.built_in).count() + 1;
         let name = format!("Custom Style {next_num}");
@@ -3212,6 +3220,11 @@ impl EditorShell {
     }
 
     fn flush_save(&mut self, cx: &mut Context<Self>) {
+        // A mashed Ctrl/Cmd+S on an unchanged document is a no-op, not ten whole-document
+        // serializations and fsyncs. The autosave path still commits every edit.
+        if matches!(self.save_state, SaveState::Saved { .. }) {
+            return;
+        }
         self.autosave = None;
         let rev = match self.save_state {
             SaveState::Saved { revision }
@@ -4746,9 +4759,14 @@ impl Render for EditorShell {
             .on_action(cx.listener(|this, _: &ImportPages, window, cx| menus::pick_import(this.vault.clone(), menus::ImportKind::Pages, window, cx)))
             .on_action(cx.listener(|this, _: &ImportHtml, window, cx| menus::pick_import(this.vault.clone(), menus::ImportKind::Html, window, cx)))
             .on_action(cx.listener(|this, _: &ImportImageFile, window, cx| this.pick_image_file(window, cx)))
-            .on_action(cx.listener(|this, _: &ShowVault, window, cx| match &this.vault {
-                Some(vault) => cx.reveal_path(&vault.root().join("documents")),
-                None => menus::show_error("Document vault unavailable", "The vault directory could not be opened.".into(), window, cx),
+            .on_action(cx.listener(|this, _: &ShowVault, window, cx| {
+                if !menus::reveal_allowed(cx) {
+                    return;
+                }
+                match &this.vault {
+                    Some(vault) => cx.reveal_path(&vault.root().join("documents")),
+                    None => menus::show_error("Document vault unavailable", "The vault directory could not be opened.".into(), window, cx),
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| {
                 this.inspector = this.inspector.toggled();

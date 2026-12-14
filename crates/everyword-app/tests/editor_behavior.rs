@@ -13,7 +13,7 @@
 //! - Predictable Image Staging overflow warning, `ShrinkToFit`, and `Commit`
 
 use everyword_app::{
-    EditorShell, PasteClipboard, Redo, SelectAll, ToggleBold, ToggleItalic, Undo, launch,
+    EditorShell, FormatTab, PasteClipboard, Redo, SelectAll, ToggleBold, ToggleItalic, Undo, launch,
     showcase_document,
 };
 use everyword_app::editor::VisualRowKind;
@@ -807,6 +807,47 @@ fn figure_button_burst_keeps_one_staged_sheet(cx: &mut TestAppContext) {
         assert!(matches!(s.image_staging(), ImageStagingState::Staging { .. }), "the sheet stays open");
     });
     assert_eq!(staged_width(vcx), fitted, "the adjusted size is untouched");
+}
+
+/// A mashed "New style from this one" creates one custom style; after the cooldown it can create
+/// the next (styles are global data, so ten accidental clones are real clutter).
+#[parallax::gpui::test]
+fn new_style_button_burst_creates_one_style(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup_editor(cx, showcase_document());
+    vcx.update(|_, cx| shell.update(cx, |s, _| s.format_tab = FormatTab::More));
+    let custom_styles = |vcx: &mut VisualTestContext| {
+        shell.read_with(vcx, |s, _| s.document().styles.iter().filter(|style| !style.built_in).count())
+    };
+    let before = custom_styles(vcx);
+    let at = a11y_center(vcx, "New style from this one");
+    for _ in 0..10 {
+        vcx.simulate_click(at, Modifiers::none());
+    }
+    assert_eq!(custom_styles(vcx), before + 1, "one burst, one style");
+    vcx.executor().advance_clock(std::time::Duration::from_secs(1));
+    vcx.simulate_click(at, Modifiers::none());
+    assert_eq!(custom_styles(vcx), before + 2, "a later press creates the next style");
+}
+
+/// A mashed Save on an unchanged document is a no-op: it does not rewrite the vault (ten whole
+/// document serializations and fsyncs) nor restart the save pulse.
+#[parallax::gpui::test]
+fn save_burst_on_a_clean_document_does_not_rewrite_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("temporary vault");
+    let vault = everyword_store::Vault::open(dir.path()).expect("vault opens");
+    let mut doc = Document::sample_assignment();
+    vault.save_document(&mut doc).expect("initial save");
+    let revision = vault.load_document(&doc.id).expect("saved copy").saved_revision;
+    let (_shell, vcx) = setup_editor_with_vault(cx, doc.clone(), Some(vault.clone()));
+    for _ in 0..10 {
+        vcx.dispatch_action(everyword_app::SaveDocument);
+    }
+    vcx.run_until_parked();
+    assert_eq!(
+        vault.load_document(&doc.id).expect("saved copy").saved_revision,
+        revision,
+        "a clean document is not written again"
+    );
 }
 
 /// Clipboard actions while editing a header/footer cell must target the band (paste) or be inert

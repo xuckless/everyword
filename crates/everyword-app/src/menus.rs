@@ -34,6 +34,7 @@ struct AppActions {
     flow_since: Option<std::time::Instant>,
     new_window_at: Option<std::time::Instant>,
     quit_at: Option<std::time::Instant>,
+    reveal_at: Option<std::time::Instant>,
 }
 
 impl parallax::gpui::Global for AppActions {}
@@ -82,6 +83,17 @@ fn quit_allowed(cx: &mut App) -> bool {
         return false;
     }
     slot.quit_at = Some(now);
+    true
+}
+
+/// Opening the vault folder in the OS file manager: a mashed shortcut opens one window, not ten.
+pub(super) fn reveal_allowed(cx: &mut App) -> bool {
+    let now = cx.background_executor().now();
+    let slot = cx.default_global::<AppActions>();
+    if !cooldown_elapsed(slot.reveal_at, now, QUIT_COOLDOWN) {
+        return false;
+    }
+    slot.reveal_at = Some(now);
     true
 }
 
