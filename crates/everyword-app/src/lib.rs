@@ -416,6 +416,10 @@ pub struct EditorShell {
     last_journal: Option<std::time::Instant>,
     /// A failed-save retry timer is already pending, so failures don't stack timers.
     save_retry_pending: bool,
+    /// The vault exists on this platform but failed to open (as opposed to the web's
+    /// intentionally vault-less session): unsaved work must warn once before close.
+    vault_failed_open: bool,
+    close_warned_without_vault: bool,
     /// The last snapshot save, so a burst of clicks writes one version instead of ten.
     last_snapshot: Option<std::time::Instant>,
     /// The last custom style created, so a mashed button does not litter ten styles.
@@ -468,7 +472,16 @@ impl EditorShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_vault(document, Vault::default_root().and_then(|root| Vault::open(root).ok()), window, cx)
+        let (vault, failed) = match Vault::default_root() {
+            Some(root) => match Vault::open(root) {
+                Ok(vault) => (Some(vault), false),
+                Err(_) => (None, true),
+            },
+            None => (None, false),
+        };
+        let mut shell = Self::with_vault(document, vault, window, cx);
+        shell.vault_failed_open = failed;
+        shell
     }
 
     pub fn with_vault(document: Document, vault: Option<Vault>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -1064,6 +1077,8 @@ impl EditorShell {
             dirty_since: None,
             last_journal: None,
             save_retry_pending: false,
+            vault_failed_open: false,
+            close_warned_without_vault: false,
             last_snapshot: None,
             last_style_created: None,
             saved_style_sets,
@@ -2590,12 +2605,11 @@ impl EditorShell {
     /// ten windows of the same document (and ten autosavers racing one vault file).
     pub(crate) fn open_vault_document(&mut self, doc_id: &str, cx: &mut Context<Self>) {
         let Some(vault) = self.vault.clone() else { return };
-        let this = cx.entity();
         let already_open = cx
             .try_global::<ShellRegistry>()
             .is_some_and(|registry| {
                 registry.0.iter().filter_map(parallax::gpui::WeakEntity::upgrade).any(|shell| {
-                    shell != this && shell.read(cx).document.id == doc_id
+                    shell.read(cx).document.id == doc_id
                 })
             });
         if already_open {
@@ -2603,7 +2617,12 @@ impl EditorShell {
             return;
         }
         match vault.load_document(doc_id) {
-            Ok(doc) => open_document_window(doc, Some(vault), None, |_, _, _| {}, cx),
+            Ok(saved) => {
+                // A journal newer than the saved copy holds edits a crash interrupted:
+                // reopen those, never silently discard them for the older saved revision.
+                let doc = vault.recoverable_document(doc_id).ok().flatten().unwrap_or(saved);
+                open_document_window(doc, Some(vault), None, |_, _, _| {}, cx);
+            }
             Err(error) => self.note(format!("Could not open document: {error}"), cx),
         }
     }
@@ -3074,6 +3093,9 @@ impl EditorShell {
         let wait = (since + Duration::from_secs(3)).saturating_duration_since(now)
             .min(Duration::from_millis(600));
         let timer = cx.background_executor().timer(wait);
+        // Replacing the autosave slot drops any pending retry task; clear its flag with it,
+        // or a later failure would see a stuck `true` and never schedule a retry again.
+        self.save_retry_pending = false;
         self.autosave = Some(cx.spawn(async move |this, cx| {
             timer.await;
             let Ok(Some((revision, snapshot, vault))) = this.update(cx, |this, cx| {
@@ -3235,6 +3257,7 @@ impl EditorShell {
             return;
         }
         self.autosave = None;
+        self.save_retry_pending = false;
         let rev = match self.save_state {
             SaveState::Saved { revision }
             | SaveState::Dirty { revision }
@@ -3291,9 +3314,24 @@ impl EditorShell {
     }
 
     fn can_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        // With no vault (the web, or vault open failed) there is nothing to flush to: the window
-        // must still be closable — blocking forever on an impossible save traps the user.
+        // The web has no vault by design and closes freely. But a vault that exists and
+        // failed to open means this session's edits were never saved anywhere: warn once
+        // (export first), then allow the close the user was promised they could retry.
         if self.vault.is_none() {
+            if self.vault_failed_open
+                && !matches!(self.save_state, SaveState::Saved { .. })
+                && !self.close_warned_without_vault
+            {
+                self.close_warned_without_vault = true;
+                menus::show_error(
+                    "Nothing has been saved",
+                    "The local vault could not be opened, so this document's edits exist only in this window. \
+                     Use File → Export Document to keep a copy, then close again.".to_string(),
+                    window,
+                    cx,
+                );
+                return false;
+            }
             return true;
         }
         if !matches!(self.save_state, SaveState::Saved { .. }) {
@@ -5373,21 +5411,21 @@ pub fn open_window(cx: &mut App) {
     let vault = Vault::default_root().map(Vault::open).transpose();
     let mut recovered_from_journal = false;
     let restored = match &vault {
+        // Resume the most recently active document — saved copy or its newer journal,
+        // including a never-saved document only its journal survived.
         Ok(Some(storage)) if scene.is_empty() => storage
-            .latest_document()
+            .resume_document()
             .map_err(|e| e.to_string())
-            .map(|latest| {
-                latest.map(|doc| {
-                    // A journal newer than the saved copy is the crashed session's last edits:
-                    // reopen those, not the older saved revision.
-                    let recovered = storage.recoverable_document(&doc.id).ok().flatten();
-                    recovered_from_journal = recovered.is_some();
-                    recovered.unwrap_or(doc)
-                })
+            .map(|document| {
+                recovered_from_journal = document.as_ref().is_some_and(|doc| {
+                    storage.recoverable_document(&doc.id).ok().flatten().is_some()
+                });
+                document
             }),
         Err(error) => Err(error.to_string()),
         _ => Ok(None),
     };
+    let vault_failed = vault.is_err();
     let (document, error) = match restored {
         Ok(doc) => (doc, None),
         Err(message) => (None, Some(message)),
@@ -5447,7 +5485,10 @@ pub fn open_window(cx: &mut App) {
             _ => {}
         }
     };
-    open_document_window(doc, vault.ok().flatten(), error, setup, cx);
+    open_document_window(doc, vault.ok().flatten(), error, move |s, window, cx| {
+        s.vault_failed_open = vault_failed;
+        setup(s, window, cx);
+    }, cx);
 }
 
 /// Opens an editor window on `document`; `setup` runs on the new editor before its first frame.

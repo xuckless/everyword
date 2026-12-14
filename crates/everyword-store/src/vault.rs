@@ -133,12 +133,21 @@ impl Vault {
         for (subdir, _) in [DOCUMENTS, STYLES, JOURNAL, HISTORY, SNAPSHOTS] {
             let dir = root.join(subdir);
             fs::create_dir_all(&dir).map_err(|source| VaultError::Io { path: dir.clone(), source })?;
-            // Sweep temp files a crash inside the prepare→commit window left behind: nothing is
-            // staged yet in this process, so every `.tmp*` file here is stale.
+            // Sweep temp files a crash inside the prepare→commit window left behind — but only
+            // stale ones: another live window/instance may have staged a temp seconds ago and
+            // be about to commit it, and this process opens the vault again for every new
+            // window while earlier windows are still saving.
             if let Ok(entries) = fs::read_dir(&dir) {
                 for entry in entries.flatten() {
                     let name = entry.file_name();
-                    if name.to_str().is_some_and(|n| n.starts_with(".tmp")) && entry.path().is_file() {
+                    let fresh = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < std::time::Duration::from_secs(60)));
+                    if !fresh
+                        && name.to_str().is_some_and(|n| n.starts_with(".tmp"))
+                        && entry.path().is_file()
+                    {
                         let _ = fs::remove_file(entry.path());
                     }
                 }
@@ -317,7 +326,7 @@ impl Vault {
     /// Path of entry `name` in vault area `(subdir, suffix)`; names that could escape the area
     /// (separators, drive colons, dot-only names) are rejected.
     fn entry_path(&self, (subdir, suffix): VaultArea, name: &str) -> Result<PathBuf, VaultError> {
-        if name.is_empty() || name.contains(['/', '\\', ':', '\0']) || name.chars().all(|c| c == '.') {
+        if name.trim().is_empty() || name.contains(['/', '\\', ':', '\0']) || name.chars().all(|c| c == '.') {
             return Err(VaultError::InvalidDocument(format!("Invalid vault name {name:?}")));
         }
         Ok(self.root.join(subdir).join(format!("{name}{suffix}")))
@@ -411,6 +420,66 @@ impl Vault {
             _ => false,
         };
         Ok(newer.then_some(journal))
+    }
+
+    /// The document to reopen on launch: the most recently *active* one (saved copy or its
+    /// newer journal), including a never-saved document whose journal is all that survived a
+    /// crash inside the first autosave debounce. Journal-only documents are invisible to
+    /// `latest_document`, which is why this walks both directories instead.
+    pub fn resume_document(&self) -> Result<Option<Document>, VaultError> {
+        fn mtime(path: &Path) -> std::time::SystemTime {
+            fs::metadata(path)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+        }
+        // Activity stamp, then journal-backed: at equal stamps (coarse fs timestamps) the
+        // candidate carrying unsaved crashed edits beats a merely-saved one.
+        let mut best: Option<(std::time::SystemTime, bool, Document)> = None;
+        let mut consider = |activity: std::time::SystemTime,
+                            from_journal: bool,
+                            doc: Document,
+                            best: &mut Option<(std::time::SystemTime, bool, Document)>| {
+            if best.as_ref().is_none_or(|(a, j, _)| (activity, from_journal) >= (*a, *j)) {
+                *best = Some((activity, from_journal, doc));
+            }
+        };
+        let mut saved_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for info in self.list_documents()? {
+            saved_ids.insert(info.id.clone());
+            let doc_path = self.entry_path(DOCUMENTS, &info.id)?;
+            let mut activity = mtime(&doc_path);
+            let mut doc = self.load_document(&info.id)?;
+            let mut from_journal = false;
+            if let Ok(Some(journal)) = self.recoverable_document(&info.id) {
+                if let Ok(journal_path) = self.entry_path(JOURNAL, &info.id) {
+                    activity = activity.max(mtime(&journal_path));
+                }
+                doc = journal;
+                from_journal = true;
+            }
+            consider(activity, from_journal, doc, &mut best);
+        }
+        // Journals with no saved copy: the session's edits exist only here.
+        let journal_dir = self.root.join(JOURNAL.0);
+        if let Ok(entries) = fs::read_dir(&journal_dir) {
+            for entry in entries.flatten() {
+                let Some(id) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.strip_suffix(JOURNAL.1))
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                if saved_ids.contains(&id) {
+                    continue;
+                }
+                if let Ok(Some(doc)) = self.recoverable_document(&id) {
+                    consider(mtime(&entry.path()), true, doc, &mut best);
+                }
+            }
+        }
+        Ok(best.map(|(_, _, doc)| doc))
     }
 
     /// Persists the undo/redo log for `id` so it survives closing and reopening the app.
@@ -752,17 +821,47 @@ mod tests {
     }
 
     #[test]
-    fn open_sweeps_stale_temp_files() -> Result<(), Box<dyn std::error::Error>> {
+    fn open_keeps_fresh_temp_files() -> Result<(), Box<dyn std::error::Error>> {
+        // A temp staged seconds ago may belong to a live window about to commit it (this
+        // process reopens the vault per new window), so only stale temps are swept.
         let dir = tempfile::tempdir()?;
         let vault = Vault::open(dir.path())?;
-        let stale = dir.path().join("documents/.tmpAbC123");
-        std::fs::write(&stale, b"half-written")?;
+        let fresh = dir.path().join("documents/.tmpAbC123");
+        std::fs::write(&fresh, b"half-written")?;
         let keep = dir.path().join("documents/keep.ewd.json");
         std::fs::write(&keep, b"{}")?;
         drop(vault);
         let _ = Vault::open(dir.path())?;
-        assert!(!stale.exists(), "stale temp swept");
+        assert!(fresh.exists(), "fresh temp kept for its live owner");
         assert!(keep.exists(), "real entries kept");
+        Ok(())
+    }
+
+    #[test]
+    fn resume_prefers_the_most_recently_active_document() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        let mut a = Document::new("a", "A", StyleSet::default_presets());
+        a.push_paragraph("body", "saved a")?;
+        vault.save_document(&mut a)?;
+        let mut b = Document::new("b", "B", StyleSet::default_presets());
+        b.push_paragraph("body", "saved b")?;
+        vault.save_document(&mut b)?;
+        // Session edits to A live only in its journal (crash inside the debounce window);
+        // B was saved after, so B is the newest *saved* — but A was active after its save.
+        let mut a_journal = a.clone();
+        let first = a_journal.blocks[0].id;
+        a_journal.replace_range(first, 0..usize::MAX, "crashed a edits")?;
+        vault.write_journal(&a_journal)?;
+        let resumed = vault.resume_document()?.expect("a resumable document");
+        assert_eq!(resumed.blocks[0].plain_text(), "crashed a edits", "journal copy of A resumes");
+
+        // A never-saved document exists only as a journal and must still resume.
+        let mut fresh = Document::new("fresh", "Fresh", StyleSet::default_presets());
+        fresh.push_paragraph("body", "never saved")?;
+        vault.write_journal(&fresh)?;
+        let resumed = vault.resume_document()?.expect("a resumable document");
+        assert_eq!(resumed.id, "fresh", "journal-only document resumes");
         Ok(())
     }
 

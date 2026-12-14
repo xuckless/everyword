@@ -179,7 +179,14 @@ pub(super) fn install(cx: &mut App) {
             everyword_core::StyleSet::default_presets(),
         );
         if doc.push_paragraph("body", "").is_ok() {
-            open_working_copy(doc, Vault::default_root().and_then(|root| Vault::open(root).ok()), cx);
+            let (vault, failed) = match Vault::default_root() {
+                Some(root) => match Vault::open(root) {
+                    Ok(vault) => (Some(vault), false),
+                    Err(_) => (None, true),
+                },
+                None => (None, false),
+            };
+            open_working_copy(doc, vault, failed, cx);
         }
     });
     cx.on_action(|_: &QuitEditor, cx| {
@@ -252,10 +259,13 @@ fn document_filter() -> PathFilter {
     PathFilter::new("everyword document").extensions(["json"])
 }
 
-fn open_working_copy(mut document: Document, vault: Option<Vault>, cx: &mut App) {
+fn open_working_copy(mut document: Document, vault: Option<Vault>, vault_failed_open: bool, cx: &mut App) {
     document.id = uuid::Uuid::new_v4().to_string();
     // A working copy is new to the vault: save it as soon as it opens.
-    open_document_window(document, vault, None, |editor, _, cx| editor.mark_dirty(cx), cx);
+    open_document_window(document, vault, None, move |editor, _, cx| {
+        editor.vault_failed_open = vault_failed_open;
+        editor.mark_dirty(cx);
+    }, cx);
 }
 
 pub(super) fn pick_document(vault: Option<Vault>, window: &mut Window, cx: &mut App) {
@@ -289,7 +299,7 @@ pub(super) fn pick_document(vault: Option<Vault>, window: &mut Window, cx: &mut 
             let _ = cx.update(|window, cx| {
                 end_flow(cx);
                 match result {
-                    Ok(Some(doc)) => open_working_copy(doc, vault, cx),
+                    Ok(Some(doc)) => open_working_copy(doc, vault, false, cx),
                     Ok(None) => {}
                     Err(error) => show_error("Couldn’t open document", error, window, cx),
                 }
@@ -391,7 +401,7 @@ pub(super) fn pick_import(vault: Option<Vault>, kind: ImportKind, window: &mut W
             let _ = cx.update(|window, cx| {
                 end_flow(cx);
                 match result {
-                    Ok(Some(doc)) => open_working_copy(doc, vault, cx),
+                    Ok(Some(doc)) => open_working_copy(doc, vault, false, cx),
                     Ok(None) => {}
                     Err(error) => show_error("Couldn’t import document", error, window, cx),
                 }
