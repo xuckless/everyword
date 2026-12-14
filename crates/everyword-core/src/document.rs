@@ -1096,8 +1096,10 @@ impl Document {
     ) -> Result<BlockId, CoreError> {
         let index = self.index_of(block_id)?;
         if matches!(self.blocks[index].kind, BlockKind::Checklist(_)) {
-            self.split_checklist_at(DocPos::at(index, byte_offset))?;
-            return Ok(block_id);
+            // Follow the caret split_checklist_at placed: splitting an empty item exits
+            // to a paragraph after the block, and callers derive the caret from our id.
+            let caret = self.split_checklist_at(DocPos::at(index, byte_offset))?;
+            return Ok(self.blocks.get(caret.block_idx).map_or(block_id, |b| b.id));
         }
         let current_style = self.blocks[index].style.clone();
         let active_list = self.effective_list_kind(index);
@@ -3318,6 +3320,23 @@ mod tests {
         };
         let got2: Vec<(&str, bool)> = list2.items.iter().map(|i| (i.text.as_str(), i.done)).collect();
         assert_eq!(got2, vec![("alpha", true), ("", false), ("beta", true)]);
+
+        // split_block_at on a checklist reports the block the caret actually landed in:
+        // splitting an empty middle item exits to a new paragraph after the checklist.
+        let mut doc3 = Document::new("cl3", "Checklist 3", StyleSet::default_presets());
+        doc3.push_paragraph("body", "Intro")?;
+        let id3 = doc3.insert_checklist_after(
+            0,
+            vec![
+                ChecklistItem::new("a", false),
+                ChecklistItem::new("", false),
+                ChecklistItem::new("b", false),
+            ],
+        );
+        let made = doc3.split_block_at(id3, 2)?;
+        assert_ne!(made, id3, "the returned id is the new paragraph, not the checklist");
+        assert!(matches!(doc3.blocks[2].kind, BlockKind::Paragraph { .. }));
+        assert_eq!(made, doc3.blocks[2].id);
 
         // Enter at the end of the last item starts a new empty one; Enter on it exits.
         let end = doc.blocks[1].plain_text().len();
