@@ -18,7 +18,7 @@ BIN="$ROOT_DIR/target/debug/everyword-app"
 mutter --headless --virtual-monitor "$MONITOR" -- bash -c '
     set -euo pipefail
     export WAYLAND_DISPLAY=""
-    for scene in default rich multipage staging find more document; do
+    for scene in default rich multipage staging find more document toc; do
         out_png="'"$OUT_DIR"'/${scene}.png"
         rm -f "$out_png"
         EVERYWORD_SCENE="$scene" "'"$BIN"'" >/dev/null 2>&1 &
@@ -38,7 +38,7 @@ mutter --headless --virtual-monitor "$MONITOR" -- bash -c '
     done
 ' >/dev/null 2>&1
 
-for scene in default rich multipage staging find more document; do
+for scene in default rich multipage staging find more document toc; do
     out_png="$OUT_DIR/${scene}.png"
     if [ ! -s "$out_png" ]; then
         echo "FAIL: missing screenshot for scene '$scene'" >&2

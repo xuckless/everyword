@@ -14,7 +14,7 @@ use everyword_core::{
     InlineRun, StyleDef, TextAlign as CoreAlign, highlight_code_line_for,
 };
 use parallax::gpui::{
-    App, BorderStyle, Bounds, CornerShape, CursorStyle, Hitbox, HitboxBehavior, Corners, Edges, Element, ElementId, ElementInputHandler,
+    App, BorderStyle, Bounds, ContentMask, CornerShape, CursorStyle, Hitbox, HitboxBehavior, Corners, Edges, Element, ElementId, ElementInputHandler,
     Entity, FocusHandle, Font, FontStyle, FontWeight as GpuiFontWeight, GlobalElementId, Hsla,
     InspectorElementId, LayoutId, PathBuilder, Pixels, Point, SharedString, ShapedLine, Size,
     StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, hsla, point, px, quad,
@@ -1303,14 +1303,11 @@ fn paint_band_cells(
         let inner_x = cell.origin.x + px(4.);
         let inner_w = (cell.size.width - px(8.)).max(px(10.));
         let inner_y = cell.origin.y + (cell.size.height - lh) * 0.5;
-        let _ = shaped[i].paint(
-            point(inner_x, inner_y),
-            lh,
-            aligns[i],
-            Some(inner_w),
-            window,
-            cx,
-        );
+        // A long header/footer string clips at its own cell instead of spilling over the
+        // neighbouring column (visible at phone widths, where columns are ~80px).
+        let _ = window.with_content_mask(Some(ContentMask { bounds: cell }), |window| {
+            shaped[i].paint(point(inner_x, inner_y), lh, aligns[i], Some(inner_w), window, cx)
+        });
 
         if is_this_active && show_caret {
             let clamped = band_caret.min(shaped[i].len());
@@ -1945,6 +1942,7 @@ fn layout_paragraph_or_code(
     let is_code = matches!(block.kind, BlockKind::Code(_));
     let is_checklist = matches!(block.kind, BlockKind::Checklist(_));
     let is_math = matches!(block.kind, BlockKind::Math(_));
+    let is_toc = matches!(block.kind, BlockKind::TableOfContents(_));
     let code_language = match &block.kind {
         BlockKind::Code(code) => code.language.clone(),
         _ => String::new(),
@@ -2142,7 +2140,7 @@ fn layout_paragraph_or_code(
                         strikethrough: None,
                     });
                 }
-            } else if is_checklist || is_math {
+            } else if is_checklist || is_math || is_toc {
                 let done = is_checklist
                     && match &block.kind {
                         BlockKind::Checklist(list) => list.items.get(raw_line_idx).is_some_and(|item| item.done),

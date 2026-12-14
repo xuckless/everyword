@@ -5696,6 +5696,22 @@ pub fn open_window(cx: &mut App) {
     };
     let doc = document.unwrap_or_else(|| {
         let mut doc = match scene.as_str() {
+                "toc" => {
+                    let mut d = Document::new("contents-demo", "Contents Demo", everyword_core::StyleSet::default_presets());
+                    let _ = d.push_paragraph("title", "Contents Demo");
+                    d.insert_toc_after(0, Default::default());
+                    for (style, text) in [
+                        ("heading-1", "Alpha — getting started"),
+                        ("body", "The opening section explains the layout, pagination and live contents."),
+                        ("heading-2", "Beta — details"),
+                        ("body", "Nested headings indent in the contents and the navigator alike."),
+                        ("heading-1", "Gamma — wrap-up"),
+                        ("body", "Clicking a contents line jumps straight to its heading."),
+                    ] {
+                        let _ = d.push_paragraph(style, text);
+                    }
+                    d
+                }
                 "rich" | "staging" | "find" | "more" | "document" => showcase_document(),
                 "multipage" => {
                     let mut d = showcase_document();
