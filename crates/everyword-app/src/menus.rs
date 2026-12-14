@@ -14,6 +14,8 @@ pub(super) enum FileFlow {
     Open,
     Import,
     Export,
+    /// A modal error alert is up: another press must not stack a second alert.
+    Alert,
 }
 
 /// A flow older than this is treated as abandoned (its window closed while the dialog was up),
@@ -215,14 +217,23 @@ pub(super) fn install(cx: &mut App) {
 }
 
 pub(super) fn show_error(title: &'static str, message: String, window: &mut Window, cx: &mut App) {
-    native::alert(
+    // One alert at a time: a mashed close/quit/export retry shows the failure once.
+    if !begin_flow(cx, FileFlow::Alert) {
+        return;
+    }
+    let task = native::alert(
         window,
         cx,
         native::Alert::new(title)
             .message(message)
             .button(native::AlertButton::new("OK")),
-    )
-    .detach();
+    );
+    window
+        .spawn(cx, async move |cx| {
+            let _ = task.await;
+            let _ = cx.update(|_, cx| end_flow(cx));
+        })
+        .detach();
 }
 
 fn document_filter() -> PathFilter {
@@ -539,6 +550,7 @@ mod tests {
             ("busy import", FileFlow::Import, Some(now), false),
             ("stale", FileFlow::Export, Some(now - FLOW_STALE), true),
             ("pending without a stamp", FileFlow::Open, None, true),
+            ("an alert blocks another alert", FileFlow::Alert, Some(now), false),
         ];
         for (name, flow, since, allowed) in cases {
             assert_eq!(flow_accepts(flow, since, now), allowed, "case: {name}");
