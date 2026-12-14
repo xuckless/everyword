@@ -666,14 +666,16 @@ fn pdf_streams(bytes: &[u8]) -> Vec<Vec<u8>> {
         let dict_at = bytes[..start].windows(1).count().saturating_sub(600);
         let dict = &bytes[dict_at..start];
         let raw = &bytes[data_at..data_at + end_rel];
-        let trimmed: &[u8] = {
-            let mut r = raw;
-            while r.last() == Some(&b'\n') || r.last() == Some(&b'\r') {
-                r = &r[..r.len() - 1];
-            }
-            r
+        // Strip at most the one EOL separator before `endstream`: compressed bytes may
+        // legitimately end in 0x0A/0x0D, and eating those corrupts the zlib trailer.
+        let trimmed: &[u8] = if raw.ends_with(b"\r\n") {
+            &raw[..raw.len() - 2]
+        } else if matches!(raw.last(), Some(b'\n' | b'\r')) {
+            &raw[..raw.len() - 1]
+        } else {
+            raw
         };
-        if dict.windows(12).any(|w| w == b"FlateDecode") {
+        if dict.windows(11).any(|w| w == b"FlateDecode") {
             let decoded = inflate(trimmed);
             if !decoded.is_empty() {
                 out.push(decoded);
@@ -3096,5 +3098,25 @@ mod tests {
         let mut framed = vec![0x01u8, 0x10, 0x00, 0x00]; // type 1, chunk len 16
         framed.extend_from_slice(&[0xFF; 16]);
         let _ = extract_pages_text(&framed); // any Result is fine; a panic/abort is not
+
+        // A FlateDecode stream whose compressed bytes end in 0x0A (some stream in every
+        // ~128 foreign PDFs): only the one separator EOL before `endstream` may be
+        // stripped, or the zlib trailer loses a data byte and the page's text vanishes.
+        use std::io::Write as _;
+        let mut payload = b"BT (hello) Tj ET".to_vec();
+        let compressed = loop {
+            let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            let _ = enc.write_all(&payload); // writing to a Vec cannot fail
+            let out = enc.finish().unwrap_or_default();
+            if out.last() == Some(&b'\n') {
+                break out;
+            }
+            payload.push(33 + (payload.len() % 90) as u8);
+            assert!(payload.len() < 10_000, "some padding puts the Adler byte at 0x0A");
+        };
+        let mut pdf = format!("<< /Filter /FlateDecode /Length {} >>\nstream\n", compressed.len()).into_bytes();
+        pdf.extend_from_slice(&compressed);
+        pdf.extend_from_slice(b"\nendstream");
+        assert_eq!(pdf_streams(&pdf), vec![payload], "the stream inflates intact");
     }
 }
