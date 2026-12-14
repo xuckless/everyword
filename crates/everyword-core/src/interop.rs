@@ -1496,16 +1496,22 @@ pub fn import_docx(bytes: &[u8], id: impl Into<String>) -> InteropResult<Documen
                         if let Some(data) = zip_read(&entries, &part) {
                             let (intrinsic, format) = sniff_image(data)
                                 .unwrap_or((ImageDimensions { width_px: 400, height_px: 300 }, "png"));
+                            // Never import a figure larger than the page it must live on: fit it
+                            // into the column and leave the caption room, without upscaling a
+                            // small logo to the full page.
+                            let (width, height) = intrinsic.scaled_to_fit(
+                                doc.page_setup.content_width_pt(),
+                                (doc.page_setup.content_height_pt() - 24.0).max(120.0),
+                            );
                             let at = doc.blocks.len().saturating_sub(1);
-                            let width = (doc.page_setup.content_width_pt()).min(400.0);
                             doc.insert_image_after(
                                 at,
                                 ImageBlock {
                                     asset_id: target.clone(),
                                     alt_text: text.clone(),
                                     intrinsic,
-                                    display_width_pt: width,
-                                    display_height_pt: width * intrinsic.height_px as f32 / intrinsic.width_px.max(1) as f32,
+                                    display_width_pt: width.max(1.0),
+                                    display_height_pt: height.max(1.0),
                                     visual: ImageVisualKind::External,
                                     align: TextAlign::Left,
                                     crop: Default::default(),
@@ -2112,6 +2118,42 @@ mod tests {
             matches!(&doc.blocks[1].kind, BlockKind::Paragraph { indent_level: 1, .. }),
             "a level-1 item keeps its indent"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn docx_import_scales_images_into_the_page_budget() -> Result<(), crate::CoreError> {
+        // A PNG header (sniffing reads IHDR only) describing a 2 000 × 20 000 image: far taller
+        // than any page. `sniff_image` only needs the first 24 bytes; decode is not exercised.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&2_000u32.to_be_bytes());
+        png.extend_from_slice(&20_000u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let document = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body><w:p><w:r><w:drawing><pic:pic><pic:blipFill><a:blip r:embed="rId5"/></pic:blipFill></pic:pic></w:drawing></w:r></w:p></w:body></w:document>"#;
+        let rels = r#"<Relationships><Relationship Id="rId5" Target="media/image1.png"/></Relationships>"#;
+        let bytes = zip_store(&[
+            ("word/document.xml", document.as_bytes()),
+            ("word/_rels/document.xml.rels", rels.as_bytes()),
+            ("word/media/image1.png", &png),
+        ]);
+        let doc = import_docx(&bytes, "imp")?;
+        let image = doc.blocks.iter().find_map(|block| match &block.kind {
+            BlockKind::Image(image) => Some(image),
+            _ => None,
+        });
+        let image = image.expect("the embedded image imports as a figure");
+        let setup = doc.page_setup;
+        assert!(image.display_width_pt > 0.0 && image.display_width_pt <= setup.content_width_pt());
+        assert!(
+            image.display_height_pt > 0.0
+                && image.display_height_pt <= (setup.content_height_pt() - 24.0).max(120.0),
+            "a tall image is scaled to the page: {}pt",
+            image.display_height_pt
+        );
+        let ratio = image.display_height_pt / image.display_width_pt.max(1.0);
+        assert!((ratio - 10.0).abs() < 0.2, "aspect is kept: {ratio}");
         Ok(())
     }
 

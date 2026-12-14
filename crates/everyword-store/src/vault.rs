@@ -516,7 +516,7 @@ impl Vault {
     }
 }
 
-/// Pure vault-browser filter: case-insensitive substring over title/id/tags (the `query`),
+/// Pure vault-browser filter: case-insensitive substring over title/id/tags/folder (the `query`),
 /// plus optional exact tag and folder matches. Empty everything lists all, newest first
 /// (callers pass `list_documents` output, already sorted).
 pub fn browser_filter<'a>(infos: &'a [DocumentInfo], query: &str, tag: Option<&str>, folder: Option<&str>) -> Vec<&'a DocumentInfo> {
@@ -527,6 +527,7 @@ pub fn browser_filter<'a>(infos: &'a [DocumentInfo], query: &str, tag: Option<&s
             let text_ok = q.is_empty()
                 || info.title.to_ascii_lowercase().contains(&q)
                 || info.id.to_ascii_lowercase().contains(&q)
+                || info.folder.to_ascii_lowercase().contains(&q)
                 || info.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q));
             let tag_ok = tag.is_none_or(|t| info.tags.iter().any(|x| x == t));
             let folder_ok = folder.is_none_or(|f| info.folder == f);
@@ -853,6 +854,7 @@ mod tests {
         assert_eq!(all.len(), 2);
         let ids = |v: Vec<&DocumentInfo>| v.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(browser_filter(&all, "alpha", None, None)), vec![a.id.clone()]);
+        assert_eq!(ids(browser_filter(&all, "projects", None, None)), vec![a.id.clone()], "folder matches the query");
         assert_eq!(ids(browser_filter(&all, "", Some("work"), None)), vec![a.id.clone()]);
         assert_eq!(ids(browser_filter(&all, "", None, Some("Personal"))), vec!["beta-notes".to_string()]);
         assert!(browser_filter(&all, "missing", None, None).is_empty());
