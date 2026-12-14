@@ -1150,6 +1150,13 @@ impl EditorShell {
         self.load_template(template, window, cx);
     }
 
+    /// The reopen path marks a journal-recovered document dirty so its edits are written to the
+    /// vault (a `Saved`-state recovered copy would be journal-cleared on close without a save).
+    pub fn note_recovered_session(&mut self, cx: &mut Context<Self>) {
+        self.mark_dirty(cx);
+        self.status_note = Some("Recovered unsaved edits from the last session".to_string());
+    }
+
     fn build_next_style_items(doc: &Document) -> Vec<SelectItem> {
         let mut items = vec![SelectItem::new("Same Style")];
         for s in doc.styles.ordered_styles() {
@@ -5197,18 +5204,19 @@ pub fn showcase_document() -> Document {
 pub fn open_window(cx: &mut App) {
     let scene = std::env::var("EVERYWORD_SCENE").unwrap_or_default();
     let vault = Vault::default_root().map(Vault::open).transpose();
+    let mut recovered_from_journal = false;
     let restored = match &vault {
         Ok(Some(storage)) if scene.is_empty() => storage
             .latest_document()
             .map_err(|e| e.to_string())
-            .map(|latest| match latest {
-                // A journal newer than the saved copy is the crashed session's last edits:
-                // reopen those, not the older saved revision.
-                Some(doc) => {
+            .map(|latest| {
+                latest.map(|doc| {
+                    // A journal newer than the saved copy is the crashed session's last edits:
+                    // reopen those, not the older saved revision.
                     let recovered = storage.recoverable_document(&doc.id).ok().flatten();
-                    Some(recovered.unwrap_or(doc))
-                }
-                None => None,
+                    recovered_from_journal = recovered.is_some();
+                    recovered.unwrap_or(doc)
+                })
             }),
         Err(error) => Err(error.to_string()),
         _ => Ok(None),
@@ -5250,6 +5258,11 @@ pub fn open_window(cx: &mut App) {
     });
     // Capture scenes (scripts/visual_capture.sh) open the editor in a staged state.
     let setup = move |s: &mut EditorShell, window: &mut Window, cx: &mut Context<EditorShell>| {
+        // Recovered journal edits start dirty: the next save commits them, and closing the window
+        // saves instead of clearing the journal with the recovered text still only in memory.
+        if recovered_from_journal {
+            s.note_recovered_session(cx);
+        }
         // The showcase scenes start in its first question, so the inspector shows paragraph styling.
         if matches!(scene.as_str(), "rich" | "staging" | "find" | "more" | "document") {
             s.set_caret(DocPos { block_idx: 0, cell_idx: 0, offset: 3 }, window, cx);

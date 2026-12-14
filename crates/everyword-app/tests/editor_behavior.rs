@@ -28,13 +28,21 @@ fn setup_editor(
     cx: &mut TestAppContext,
     doc: Document,
 ) -> (Entity<EditorShell>, &mut VisualTestContext) {
+    setup_editor_with_vault(cx, doc, None)
+}
+
+fn setup_editor_with_vault(
+    cx: &mut TestAppContext,
+    doc: Document,
+    vault: Option<everyword_store::Vault>,
+) -> (Entity<EditorShell>, &mut VisualTestContext) {
     cx.update(|cx| {
         launch(cx);
         cx.set_reduce_motion(true);
     });
     let mut shell_slot: Option<Entity<EditorShell>> = None;
     let (_, vcx) = cx.add_window_view(|window, cx| {
-        let shell = cx.new(|cx| EditorShell::with_vault(doc, None, window, cx));
+        let shell = cx.new(|cx| EditorShell::with_vault(doc, vault, window, cx));
         shell_slot = Some(shell.clone());
         Root::new(shell, window, cx)
     });
@@ -481,22 +489,7 @@ fn template_load_keeps_vault_identity_and_keeps_saving(cx: &mut TestAppContext) 
     let revision = doc.saved_revision;
     assert!(revision > 0);
 
-    cx.update(|cx| {
-        launch(cx);
-        cx.set_reduce_motion(true);
-    });
-    let mut shell_slot: Option<Entity<EditorShell>> = None;
-    let doc_for_window = doc.clone();
-    let (_, vcx) = cx.add_window_view(|window, cx| {
-        let shell = cx.new(|cx| {
-            EditorShell::with_vault(doc_for_window.clone(), Some(vault.clone()), window, cx)
-        });
-        shell_slot = Some(shell.clone());
-        Root::new(shell, window, cx)
-    });
-    vcx.simulate_resize(size(px(1280.), px(900.)));
-    vcx.run_until_parked();
-    let shell = shell_slot.expect("EditorShell initialized");
+    let (shell, vcx) = setup_editor_with_vault(cx, doc.clone(), Some(vault.clone()));
 
     vcx.update(|window, cx| {
         shell.update(cx, |s, cx| s.load_template_for_test(TemplateKind::Essay, window, cx));
@@ -562,6 +555,34 @@ fn imported_image_bytes_become_a_paintable_source(cx: &mut TestAppContext) {
         let expected = px(120. * s.doc_layout().scale);
         assert_eq!(image_bounds.size.width, expected, "the display width is honoured");
     });
+}
+
+/// Crash recovery must end in a save, never in the journal being cleared with the recovered text
+/// still only in memory: a reopened journal session starts dirty, so releasing the window writes
+/// it to the vault.
+#[parallax::gpui::test]
+fn recovered_journal_edits_are_saved_on_close(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("temporary vault");
+    let vault = everyword_store::Vault::open(dir.path()).expect("vault opens");
+    let mut base = Document::sample_assignment();
+    vault.save_document(&mut base).expect("base save");
+    let mut edited = base.clone();
+    edited.title = "Typed just before the crash".into();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    vault.write_journal(&edited).expect("journal written");
+    let recovered = vault
+        .recoverable_document(&base.id)
+        .expect("journal reads")
+        .expect("the journal is newer than the save");
+
+    let (shell, vcx) = setup_editor_with_vault(cx, recovered, Some(vault.clone()));
+    vcx.update(|_, cx| shell.update(cx, |s, cx| s.note_recovered_session(cx)));
+    drop(shell);
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+
+    let saved = vault.load_document(&base.id).expect("recovered copy reached the vault");
+    assert_eq!(saved.title, "Typed just before the crash");
 }
 
 /// Clipboard actions while editing a header/footer cell must target the band (paste) or be inert
