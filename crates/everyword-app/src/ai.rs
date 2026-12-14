@@ -331,16 +331,32 @@ impl BpeTokenizer {
     fn encode_chunk(&self, chunk: &str) -> Vec<u32> {
         let mut symbols: Vec<String> = chunk.bytes().map(|b| self.alphabet[b as usize].to_string()).collect();
         while symbols.len() >= 2 {
-            let mut best: Option<(u32, usize)> = None;
+            let mut best_rank: Option<u32> = None;
             for at in 0..symbols.len() - 1 {
                 if let Some(rank) = self.ranks.get(&(symbols[at].clone(), symbols[at + 1].clone()))
-                    && best.is_none_or(|(best_rank, _)| *rank < best_rank)
+                    && best_rank.is_none_or(|b| *rank < b)
                 {
-                    best = Some((*rank, at));
+                    best_rank = Some(*rank);
                 }
             }
-            let Some((_, at)) = best else { break };
-            symbols.splice(at..at + 2, [format!("{}{}", symbols[at], symbols[at + 1])]);
+            let Some(rank) = best_rank else { break };
+            // Merge every occurrence of the best pair in one left-to-right pass (the
+            // canonical BPE step, same segmentation as merging one at a time): a long
+            // repetitive chunk halves per round instead of rescanning per merge.
+            let mut merged: Vec<String> = Vec::with_capacity(symbols.len());
+            let mut iter = symbols.into_iter().peekable();
+            while let Some(left) = iter.next() {
+                let pairs = iter
+                    .peek()
+                    .is_some_and(|right| self.ranks.get(&(left.clone(), right.clone())) == Some(&rank));
+                if pairs {
+                    let right = iter.next().unwrap_or_default();
+                    merged.push(format!("{left}{right}"));
+                } else {
+                    merged.push(left);
+                }
+            }
+            symbols = merged;
         }
         symbols.iter().map(|s| self.vocab.get(s).copied().unwrap_or(self.unk_id)).collect()
     }
@@ -1497,6 +1513,20 @@ mod tests {
         assert_eq!(tokenizer.encode(" the").0, vec![17]);
         assert_eq!(tokenizer.encode("the").0, vec![11, 12, 13], "no leading space, no merges apply");
         assert_eq!(tokenizer.encode("").0, Vec::<i64>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn bpe_encoding_a_long_repetitive_chunk_is_not_quadratic() -> Result<(), Box<dyn std::error::Error>> {
+        // One-at-a-time merging rescanned a 100k chunk per merge; merging all occurrences
+        // of the best pair per pass halves it per round (a->aa->aaaa: 100k -> 25k tokens).
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("vocab.json"), r#"{"a":1,"aa":2,"aaaa":3}"#)?;
+        std::fs::write(dir.path().join("merges.txt"), "a a\naa aa\n")?;
+        let tokenizer = BpeTokenizer::load(&dir.path().join("vocab.json"), &dir.path().join("merges.txt"))?;
+        let (ids, _) = tokenizer.encode(&"a".repeat(100_000));
+        assert_eq!(ids.len(), 25_000);
+        assert!(ids.iter().all(|id| *id == 3));
         Ok(())
     }
 
