@@ -1722,61 +1722,81 @@ fn build_document_layout_once(
                             (cell_idx, shape_wrapped(text, font_size, runs, col_w - pad_x * 2.0, window))
                         })
                         .collect();
-                    let lines = cells.iter().map(|(_, l)| l.len()).max().unwrap_or(1).max(1);
-                    let row_h = cell_lh * (lines as f32) + pad_y * 2.0;
-
-                    let page_bot =
-                        pages[cur_page].body_bounds.origin.y + pages[cur_page].body_bounds.size.height;
-                    if cursor_y + row_h > page_bot && cursor_y > pages[cur_page].body_bounds.origin.y {
-                        advance_page(&mut pages, &mut cur_page, &mut cursor_y);
-                    }
-                    let table_x = pages[cur_page].body_bounds.origin.x;
-                    let cols_vis = cells
-                        .into_iter()
-                        .enumerate()
-                        .map(|(c, (cell_idx, wrapped))| {
-                            let cell_bounds = Bounds::new(
-                                point(table_x + col_w * (c as f32), cursor_y),
-                                size(col_w, row_h),
-                            );
-                            let lines = wrapped
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, (span, shaped))| {
-                                    // Header cells are centred, body cells start at the padding.
-                                    let slack = (col_w - pad_x * 2.0 - shaped.width).max(px(0.));
-                                    let x = cell_bounds.origin.x + pad_x + if is_header { slack * 0.5 } else { px(0.) };
-                                    let y = cursor_y + pad_y + cell_lh * (i as f32);
-                                    CellLine { start: span.start, origin: point(x, y), shaped }
-                                })
-                                .collect();
-                            TableCellVisual {
-                                cell_idx,
-                                cell_bounds,
-                                text_len: table.cell_text(cell_idx).len(),
-                                line_height: cell_lh,
-                                lines,
-                            }
-                        })
-                        .collect();
-
+                    let lines_total = cells.iter().map(|(_, l)| l.len()).max().unwrap_or(1).max(1);
                     let first_cell = r * table.cols;
                     let last_cell = r * table.cols + table.cols.saturating_sub(1);
                     let last_len = table.cell_text(last_cell).len();
-                    rows.push(VisualRow {
-                        block_idx,
-                        page_idx: cur_page,
-                        row_bounds: Bounds::new(point(table_x, cursor_y), size(table_w, row_h)),
-                        line_height: cell_lh,
-                        doc_start: DocPos::cell(block_idx, first_cell, 0),
-                        doc_end: DocPos::cell(block_idx, last_cell, last_len),
-                        is_soft_wrapped: false,
-                        kind: VisualRowKind::TableRow {
-                            cols: cols_vis,
-                            is_header,
-                        },
-                    });
-                    cursor_y += row_h;
+
+                    // Emit the row in page-sized chunks: each chunk takes the cell lines
+                    // that fit the current page, so a row taller than a page slices
+                    // across pages instead of painting past the sheet.
+                    let mut line_start = 0usize;
+                    while line_start < lines_total {
+                        let body = pages[cur_page].body_bounds;
+                        let page_bot = body.origin.y + body.size.height;
+                        let avail = page_bot - cursor_y - pad_y * 2.0;
+                        let mut take = if avail < cell_lh {
+                            0
+                        } else {
+                            (avail / cell_lh).floor() as usize
+                        };
+                        if take == 0 {
+                            if cursor_y > body.origin.y {
+                                advance_page(&mut pages, &mut cur_page, &mut cursor_y);
+                                continue;
+                            }
+                            take = 1; // at a page top one line always lands
+                        }
+                        let take = take.min(lines_total - line_start);
+                        let chunk_h = cell_lh * (take as f32) + pad_y * 2.0;
+                        let table_x = body.origin.x;
+                        let cols_vis = cells
+                            .iter()
+                            .enumerate()
+                            .map(|(c, (cell_idx, wrapped))| {
+                                let cell_bounds = Bounds::new(
+                                    point(table_x + col_w * (c as f32), cursor_y),
+                                    size(col_w, chunk_h),
+                                );
+                                let lines = wrapped
+                                    .iter()
+                                    .skip(line_start)
+                                    .take(take)
+                                    .enumerate()
+                                    .map(|(i, (span, shaped))| {
+                                        // Header cells are centred, body cells start at the padding.
+                                        let slack = (col_w - pad_x * 2.0 - shaped.width).max(px(0.));
+                                        let x = cell_bounds.origin.x + pad_x + if is_header { slack * 0.5 } else { px(0.) };
+                                        let y = cursor_y + pad_y + cell_lh * (i as f32);
+                                        CellLine { start: span.start, origin: point(x, y), shaped: shaped.clone() }
+                                    })
+                                    .collect();
+                                TableCellVisual {
+                                    cell_idx: *cell_idx,
+                                    cell_bounds,
+                                    text_len: table.cell_text(*cell_idx).len(),
+                                    line_height: cell_lh,
+                                    lines,
+                                }
+                            })
+                            .collect();
+
+                        rows.push(VisualRow {
+                            block_idx,
+                            page_idx: cur_page,
+                            row_bounds: Bounds::new(point(table_x, cursor_y), size(table_w, chunk_h)),
+                            line_height: cell_lh,
+                            doc_start: DocPos::cell(block_idx, first_cell, 0),
+                            doc_end: DocPos::cell(block_idx, last_cell, last_len),
+                            is_soft_wrapped: false,
+                            kind: VisualRowKind::TableRow {
+                                cols: cols_vis,
+                                is_header,
+                            },
+                        });
+                        cursor_y += chunk_h;
+                        line_start += take;
+                    }
                 }
             }
             BlockKind::Image(img) => {

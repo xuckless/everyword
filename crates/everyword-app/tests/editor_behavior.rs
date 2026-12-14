@@ -1286,6 +1286,58 @@ fn writing_diagnostics_fix_and_learn_live(cx: &mut TestAppContext) {
     });
 }
 
+#[parallax::gpui::test]
+fn table_row_taller_than_a_page_splits_across_pages(cx: &mut TestAppContext) {
+    // One cell holding far more lines than a page: the row must slice across pages —
+    // every chunk (and every line in it) inside its own page's body — and the caret at
+    // the cell's end must locate on a real page, not past the sheet.
+    let mut doc = Document::new("tall", "Tall", StyleSet::default_presets());
+    let _ = doc.push_paragraph("body", "before");
+    let t = doc.insert_table_after(0, 1, 1, false);
+    let text = "word ".repeat(3000);
+    let _ = doc.replace_table_cell_range(t, 0, 0..0, &text);
+    let (shell, vcx) = setup_editor(cx, doc);
+    shell.read_with(vcx, |s, _| {
+        let layout = s.doc_layout();
+        let mut chunks = 0usize;
+        let mut pages_seen: Vec<usize> = Vec::new();
+        let mut last_start = 0usize;
+        for row in &layout.rows {
+            let body = &layout.pages[row.page_idx].body_bounds;
+            if let VisualRowKind::TableRow { cols, .. } = &row.kind {
+                chunks += 1;
+                if !pages_seen.contains(&row.page_idx) {
+                    pages_seen.push(row.page_idx);
+                }
+                assert!(
+                    row.row_bounds.origin.y >= body.origin.y && row.row_bounds.bottom() <= body.bottom(),
+                    "table chunk inside its page body: row {:?} body {:?}",
+                    row.row_bounds,
+                    body
+                );
+                for col in cols {
+                    for line in &col.lines {
+                        assert!(
+                            line.origin.y >= body.origin.y && line.origin.y < body.bottom(),
+                            "cell line inside its page body"
+                        );
+                        last_start = last_start.max(line.start);
+                    }
+                }
+            }
+        }
+        assert!(chunks >= 2, "the tall row sliced into page chunks, got {chunks}");
+        assert!(pages_seen.len() >= 2, "chunks span pages: {pages_seen:?}");
+        assert!(last_start > 0 && last_start < text.len(), "later cell lines are locatable");
+        let (row_idx, point_out, _) = layout.locate_caret(DocPos::cell(1, 0, text.len()));
+        let body = &layout.pages[layout.rows[row_idx].page_idx].body_bounds;
+        assert!(
+            point_out.y >= body.origin.y && point_out.y < body.bottom(),
+            "end-of-cell caret locates inside a page body"
+        );
+    });
+}
+
 const fn build_png_1x1() -> [u8; 70] {
     // Placeholder replaced below by a real encoder-free literal where possible.
     let mut out = [0u8; 70];
