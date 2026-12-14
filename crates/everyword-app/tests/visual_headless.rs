@@ -125,6 +125,94 @@ fn headless_real_font_shaper_paginates_multi_page_document_without_margin_overfl
     });
 }
 
+/// Pasted/hand-edited extremes — a figure larger than the page, an unbreakable 400-char
+/// token, a 500-char code line, a wide table — must stay inside the sheet's body box at
+/// desktop, laptop and phone widths alike. Nothing may escape the white workspace.
+#[test]
+fn oversized_figures_and_unbroken_tokens_stay_on_the_sheet() {
+    let platform = parallax::platform::current_platform(true).expect("headless platform available");
+    for width in [1280f32, 900., 390.] {
+        let mut hcx = HeadlessAppContext::new(platform.text_system());
+        hcx.update(|cx| {
+            launch(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let mut doc = Document::new("wild", "Wild Paste", StyleSet::default_presets());
+        let _ = doc.push_paragraph("body", &"x".repeat(400));
+        doc.insert_image_after(
+            0,
+            everyword_core::ImageBlock {
+                asset_id: "huge".into(),
+                alt_text: "a caption far longer than the figure is wide, going on and on and on and on".into(),
+                intrinsic: everyword_core::ImageDimensions { width_px: 5000, height_px: 4000 },
+                display_width_pt: 5000.0,
+                display_height_pt: 4000.0,
+                visual: ImageVisualKind::External,
+                align: TextAlign::Center,
+                crop: Default::default(),
+                page_break_before: false,
+                asset_bytes: Vec::new(),
+                asset_format: "png".into(),
+            },
+        );
+        let _ = doc.push_code_block("rust", &format!("let s = \"{}\";", "y".repeat(500)), true);
+        doc.insert_table_after(2, 2, 8, true);
+
+        let mut shell_slot = None;
+        let win = hcx
+            .open_window(size(px(width), px(800.)), |window, cx| {
+                let shell = cx.new(|cx| EditorShell::with_vault(doc, None, window, cx));
+                shell_slot = Some(shell.clone());
+                cx.new(|cx| Root::new(shell, window, cx))
+            })
+            .expect("headless window opened");
+        hcx.run_until_parked();
+        let _ = hcx.update_window(win.into(), |_, window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        hcx.run_until_parked();
+
+        let shell = shell_slot.expect("shell entity");
+        hcx.read_entity(&shell, |s, _| {
+            let layout = s.doc_layout();
+            assert!(!layout.pages.is_empty(), "{width}px: pages laid out");
+            for (r_idx, row) in layout.rows.iter().enumerate() {
+                let body = layout.pages[row.page_idx].body_bounds;
+                let right = row.row_bounds.origin.x + row.row_bounds.size.width;
+                let bottom = row.row_bounds.origin.y + row.row_bounds.size.height;
+                assert!(
+                    row.row_bounds.origin.x >= body.origin.x - px(1.)
+                        && right <= body.origin.x + body.size.width + px(1.),
+                    "{width}px row {r_idx} escaped the body box horizontally: {:?}",
+                    row.row_bounds
+                );
+                assert!(
+                    row.row_bounds.origin.y >= body.origin.y - px(1.)
+                        && bottom <= body.origin.y + body.size.height + px(2.),
+                    "{width}px row {r_idx} escaped the body box vertically: {:?} body {:?}",
+                    row.row_bounds,
+                    body
+                );
+                if let VisualRowKind::Image { image_bounds, .. } = &row.kind {
+                    let i_right = image_bounds.origin.x + image_bounds.size.width;
+                    let i_bottom = image_bounds.origin.y + image_bounds.size.height;
+                    assert!(
+                        image_bounds.origin.x >= body.origin.x - px(1.)
+                            && i_right <= body.origin.x + body.size.width + px(1.)
+                            && image_bounds.origin.y >= body.origin.y - px(1.)
+                            && i_bottom <= body.origin.y + body.size.height + px(1.),
+                        "{width}px oversized figure escaped the sheet: {:?} body {:?}",
+                        image_bounds,
+                        body
+                    );
+                }
+            }
+        });
+    }
+}
+
 #[parallax::gpui::test]
 fn accessibility_tree_exposes_pages_toolbar_and_inspector_controls(cx: &mut TestAppContext) {
     cx.update(|cx| {

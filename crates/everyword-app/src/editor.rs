@@ -1758,8 +1758,17 @@ fn build_document_layout_once(
                 }
             }
             BlockKind::Image(img) => {
-                let img_w = px(img.display_width_pt * scale).min(body_w);
-                let img_h = px(img.display_height_pt * scale);
+                // One aspect-preserving factor fits the figure inside the body box on both
+                // axes: a display size from a wider page (or a hand-edited vault file) must
+                // never paint past the sheet or stretch when only the width clamps.
+                let raw_w = px(img.display_width_pt * scale);
+                let raw_h = px(img.display_height_pt * scale);
+                let body_h = pages[cur_page].body_bounds.size.height;
+                let fit = (body_w / raw_w.max(px(1.)))
+                    .min(body_h / raw_h.max(px(1.)))
+                    .min(1.0);
+                let img_w = raw_w * fit;
+                let img_h = raw_h * fit;
                 let cap_extra = if img.alt_text.is_empty() {
                     px(0.)
                 } else {
@@ -1799,12 +1808,26 @@ fn build_document_layout_once(
                         underline: None,
                         strikethrough: None,
                     }];
-                    let shaped = Arc::new(window.text_system().shape_line(
-                        SharedString::from(img.alt_text.clone()),
+                    // Wrapped to the figure width: a long caption truncates at a word
+                    // boundary instead of spilling past the page edges.
+                    let shaped = shape_wrapped(
+                        &img.alt_text,
                         px(12.5 * scale),
                         &cap_runs,
-                        None,
-                    ));
+                        img_w.max(px(40.)),
+                        window,
+                    )
+                    .into_iter()
+                    .next()
+                    .map(|(_, line)| line)
+                    .unwrap_or_else(|| {
+                        Arc::new(window.text_system().shape_line(
+                            SharedString::from(img.alt_text.clone()),
+                            px(12.5 * scale),
+                            &cap_runs,
+                            None,
+                        ))
+                    });
                     (point(ix, image_bounds.origin.y + img_h + px(3.0 * scale)), shaped)
                 });
                 // Imported bytes become an image source once per layout (its hash is the cache
