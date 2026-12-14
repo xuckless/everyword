@@ -142,10 +142,12 @@ impl Vault {
             if let Ok(entries) = fs::read_dir(&dir) {
                 for entry in entries.flatten() {
                     let name = entry.file_name();
-                    let fresh = entry
-                        .metadata()
-                        .and_then(|m| m.modified())
-                        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < std::time::Duration::from_secs(60)));
+                    // A future mtime (clock stepped back after staging) errors from
+                    // `elapsed()`; unknown age reads as fresh — never sweep a live temp.
+                    let fresh = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| match t.elapsed() {
+                        Ok(age) => age < std::time::Duration::from_secs(60),
+                        Err(_) => true,
+                    });
                     if !fresh
                         && name.to_str().is_some_and(|n| n.starts_with(".tmp"))
                         && entry.path().is_file()
@@ -198,13 +200,24 @@ impl Vault {
     /// sorted JSON list in the dictionary area.
     pub fn save_user_words(&self, words: &[String]) -> Result<PathBuf, VaultError> {
         let path = self.entry_path(DICTIONARY, "user-words")?;
+        // Never overwrite a dictionary that does not decode: the corrupt bytes are the
+        // user's taught vocabulary until a human repairs them, not an empty list.
+        if let Ok(bytes) = fs::read(&path)
+            && serde_json::from_slice::<Vec<String>>(&bytes).is_err()
+        {
+            return Err(VaultError::InvalidDocument(
+                "The saved user dictionary does not decode; refusing to overwrite it. \
+                 Repair or remove <vault>/dictionary/user-words.json, then teach words again."
+                    .to_string(),
+            ));
+        }
         Self::stage(path, &serde_json::to_vec_pretty(words)?)?.commit()
     }
 
     pub fn load_user_words(&self) -> Result<Vec<String>, VaultError> {
         let path = self.entry_path(DICTIONARY, "user-words")?;
         match fs::read(&path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(source) => Err(VaultError::Io { path, source }),
         }
@@ -573,7 +586,7 @@ impl Vault {
     pub fn load_history(&self, id: &str) -> Result<Option<EditHistory>, VaultError> {
         let path = self.entry_path(HISTORY, id)?;
         match fs::read(&path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(VaultError::Io { path, source }),
         }
@@ -922,12 +935,40 @@ mod tests {
         let vault = Vault::open(dir.path())?;
         let fresh = dir.path().join("documents/.tmpAbC123");
         std::fs::write(&fresh, b"half-written")?;
+        // A clock stepped backwards after staging puts the temp's mtime in the future:
+        // `elapsed()` errors there, and unknown age must read as fresh, not stale.
+        let future = dir.path().join("documents/.tmpFuture");
+        std::fs::write(&future, b"half-written")?;
+        let f = std::fs::OpenOptions::new().write(true).open(&future)?;
+        f.set_times(std::fs::FileTimes::new().set_modified(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+        ))?;
+        drop(f);
         let keep = dir.path().join("documents/keep.ewd.json");
         std::fs::write(&keep, b"{}")?;
         drop(vault);
         let _ = Vault::open(dir.path())?;
         assert!(fresh.exists(), "fresh temp kept for its live owner");
+        assert!(future.exists(), "future-mtime temp kept: unknown age is not stale");
         assert!(keep.exists(), "real entries kept");
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_user_dictionary_is_surfaced_and_never_overwritten() -> Result<(), Box<dyn std::error::Error>> {
+        // A truncated/hand-edited dictionary used to decode as an empty list, and the next
+        // learned word then saved a one-word list over the whole taught vocabulary.
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        let path = vault.entry_path(DICTIONARY, "user-words")?;
+        std::fs::write(&path, b"[\"zorblax\", \"xuck")?;
+        assert!(matches!(vault.load_user_words(), Err(VaultError::Json(_))), "corrupt dictionary is an error, not an empty list");
+        assert!(vault.save_user_words(&["new-word".to_string()]).is_err(), "saving must not overwrite the corrupt file");
+        assert_eq!(std::fs::read(&path)?, b"[\"zorblax\", \"xuck", "the corrupt file survives untouched");
+        // A corrupt history file surfaces the same way instead of reading as "no history".
+        let history_path = vault.entry_path(HISTORY, "some-doc")?;
+        std::fs::write(&history_path, b"{ truncated")?;
+        assert!(matches!(vault.load_history("some-doc"), Err(VaultError::Json(_))));
         Ok(())
     }
 
