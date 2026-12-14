@@ -475,8 +475,9 @@ pub fn apply_gec_edits(text: &str, edits: Vec<GecEdit>) -> (String, Vec<GecEdit>
 }
 
 /// Sentence ranges in one text unit (byte ranges, spaces trimmed): a sentence ends
-/// after `.`/`!`/`?` plus whitespace, or at a newline. The grammar tagger and the
-/// voice pack both work a sentence at a time; the rule engine does not need this.
+/// after `.`/`!`/`?` plus whitespace, or at a newline — except a dot that ends an
+/// abbreviation or an initial. The grammar tagger and the voice pack both work a
+/// sentence at a time; the rule engine does not need this.
 pub fn split_sentences(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
@@ -484,7 +485,18 @@ pub fn split_sentences(text: &str) -> Vec<std::ops::Range<usize>> {
         if start.is_none() && !ch.is_whitespace() {
             start = Some(byte);
         }
-        let sentence_end = (".!?".contains(ch) && text[byte + ch.len_utf8()..].starts_with(|c: char| c.is_whitespace() || c == '\0'))
+        // A dot ending an abbreviation (`Mr.`, `e.g.`, an initial `J.`) is not a terminator:
+        // splitting there would feed the tagger/voice the fragment `Mr.` as a sentence.
+        let abbrev_dot = ch == '.' && {
+            let before = &text[..byte];
+            let word_start = before.rfind(|c: char| !c.is_alphabetic());
+            let word = word_start.map_or(before, |s| &before[s + before[s..].chars().next().map_or(0, char::len_utf8)..]);
+            let lower = before.to_lowercase();
+            ABBREVIATIONS.contains(&word.to_lowercase().as_str())
+                || lower.ends_with("e.g") || lower.ends_with("i.e")
+                || (word.chars().count() == 1 && word.chars().next().is_some_and(char::is_uppercase))
+        };
+        let sentence_end = (".!?".contains(ch) && !abbrev_dot && text[byte + ch.len_utf8()..].starts_with(|c: char| c.is_whitespace() || c == '\0'))
             || ch == '\n';
         if sentence_end && let Some(s) = start.take() {
             let end = if ch == '\n' { byte } else { byte + ch.len_utf8() };
@@ -1033,6 +1045,10 @@ mod tests {
             ("   ", vec![]),
             ("Line one\nLine two here", vec!["Line one", "Line two here"]),
             ("Wait... really? Yes.", vec!["Wait...", "really?", "Yes."]),
+            ("Mr. Smith went home. He slept.", vec!["Mr. Smith went home.", "He slept."]),
+            ("Use e.g. this one. Done now.", vec!["Use e.g. this one.", "Done now."]),
+            ("Dr. No is here! Really?", vec!["Dr. No is here!", "Really?"]),
+            ("Initials stay together. J. R. R. Tolkien wrote.", vec!["Initials stay together.", "J. R. R. Tolkien wrote."]),
         ];
         for (name, (text, expected)) in cases.iter().enumerate() {
             let got: Vec<&str> = split_sentences(text).into_iter().map(|r| &text[r]).collect();
